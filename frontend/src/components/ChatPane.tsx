@@ -1059,7 +1059,20 @@ export const ChatPane = memo(function ChatPane({
   }
 
   // Auto-scroll durante el streaming: solo si el usuario sigue al pie.
+  // scrollPendingSendRef: el usuario acaba de enviar un mensaje; hay que
+  // bajar al pie DESPUES de que el mensaje nuevo este renderizado (este
+  // efecto corre tras el commit del DOM, a diferencia de hacerlo en
+  // submitDraft, que ejecutaba antes de que el mensaje entrara al chat).
   useEffect(() => {
+    if (scrollPendingSendRef.current) {
+      scrollPendingSendRef.current = false;
+      shouldAutoScrollRef.current = true;
+      const el = scrollContainerRef.current;
+      if (el) {
+        el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+      }
+      return;
+    }
     if (!shouldAutoScrollRef.current) return;
     const el = scrollContainerRef.current;
     if (el) {
@@ -1070,6 +1083,7 @@ export const ChatPane = memo(function ChatPane({
   // Al recibir la respuesta final (isRunning pasa de true a false) se hace
   // UN SOLO scroll suave al final del chat. No se repite despues, asi el
   // usuario puede scrollear libremente hacia arriba sin que la UI lo fuerce.
+  const scrollPendingSendRef = useRef(false);
   const prevRunningRef = useRef(isRunning);
   useEffect(() => {
     const wasRunning = prevRunningRef.current;
@@ -1230,16 +1244,10 @@ export const ChatPane = memo(function ChatPane({
     setComposerTrigger(null);
     setDraft('');
     onSendMessage(trimmed);
-    // Llevar el scroll al pie al enviar: el usuario debe ver su mensaje
-    // aunque la barra estuviera en medio del historial. Doble pasada
-    // (inmediata + rAF) porque el mensaje entra tras el re-render.
-    const el = scrollContainerRef.current;
-    if (el) {
-      el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
-      window.requestAnimationFrame(() => {
-        el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
-      });
-    }
+    // Marcar que el proximo cambio de `messages` (cuando el mensaje ya este
+    // en el DOM) debe llevar el scroll al pie. El scroll real lo hace el
+    // efecto de auto-scroll, que corre despues del render.
+    scrollPendingSendRef.current = true;
   }
 
   function handleKeyDown(e: React.KeyboardEvent<HTMLTextAreaElement>) {
