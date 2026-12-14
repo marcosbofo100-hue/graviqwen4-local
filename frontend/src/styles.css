@@ -1602,34 +1602,69 @@ button:disabled {
 }
 
 .thinking-box {
+  margin: 2px 0 4px;
+  border: none;
+  background: transparent;
+  border-radius: 6px;
+  overflow: visible;
+}
+
+.thinking-box.is-compacted {
   margin-bottom: 10px;
-  border: 1px solid rgba(245, 158, 11, 0.35);
-  background: rgba(245, 158, 11, 0.06);
+  border: 1px solid rgba(139, 92, 246, 0.42);
+  background: rgba(139, 92, 246, 0.08);
   border-radius: 8px;
   overflow: hidden;
 }
 
 .thinking-toggle {
-  width: 100%;
-  display: flex;
+  display: inline-flex;
   align-items: center;
+  gap: 6px;
+  padding: 2px 6px 2px 2px;
+  margin-left: -2px;
+  border-radius: 5px;
+  font-size: 12.5px;
+  font-weight: 400;
+  color: var(--text-muted);
+  text-align: left;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.thinking-toggle:hover {
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--text-secondary);
+}
+
+.thinking-box.is-compacted .thinking-toggle {
+  width: 100%;
   justify-content: space-between;
   padding: 6px 10px;
-  font-size: 12px;
+  margin-left: 0;
   font-weight: 500;
-  color: #fcd34d;
-  text-align: left;
 }
 
 .thinking-body {
-  padding: 8px 12px;
-  border-top: 1px solid rgba(245, 158, 11, 0.2);
-  font-family: var(--font-mono);
-  font-size: 12px;
-  color: var(--text-secondary);
+  margin: 4px 0 4px 6px;
+  padding: 6px 12px;
+  border-left: 1.5px solid var(--border);
+  font-family: var(--font-sans);
+  font-size: 12.2px;
+  line-height: 1.5;
+  color: var(--text-muted);
   white-space: pre-wrap;
   max-height: 240px;
   overflow-y: auto;
+}
+
+.thinking-box.is-compacted .thinking-body {
+  margin: 0;
+  padding: 8px 12px;
+  border-left: none;
+  border-top: 1px solid rgba(139, 92, 246, 0.22);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-secondary);
 }
 
 .tool-box {
@@ -1667,7 +1702,7 @@ button:disabled {
 @keyframes antigravity-block-reveal {
   from {
     opacity: 0;
-    transform: translateY(7px);
+    transform: translateY(6px);
     filter: blur(1.5px);
   }
   to {
@@ -1675,6 +1710,22 @@ button:disabled {
     transform: translateY(0);
     filter: blur(0);
   }
+}
+
+/* Acordeon fluido estilo Antigravity */
+.ag-collapse {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition: grid-template-rows 240ms cubic-bezier(0.16, 1, 0.3, 1), opacity 190ms ease;
+}
+.ag-collapse.is-open {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+.ag-collapse-inner {
+  overflow: hidden;
+  min-height: 0;
 }
 
 .markdown-body {
@@ -1686,27 +1737,42 @@ button:disabled {
   max-width: 100%;
 }
 
+.markdown-body.streaming-live {
+  animation: antigravity-block-reveal 260ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.markdown-body.streaming-live > * {
+  animation: antigravity-block-reveal 320ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
 .markdown-body.final-response-reveal {
   animation: antigravity-block-reveal 360ms cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 
 .markdown-body.final-response-reveal > * {
   opacity: 0;
-  animation: antigravity-block-reveal 380ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  animation: antigravity-block-reveal 400ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
 
 .markdown-body.final-response-reveal > *:nth-child(1) { animation-delay: 20ms; }
-.markdown-body.final-response-reveal > *:nth-child(2) { animation-delay: 65ms; }
-.markdown-body.final-response-reveal > *:nth-child(3) { animation-delay: 110ms; }
-.markdown-body.final-response-reveal > *:nth-child(4) { animation-delay: 155ms; }
-.markdown-body.final-response-reveal > *:nth-child(5) { animation-delay: 200ms; }
-.markdown-body.final-response-reveal > *:nth-child(6) { animation-delay: 245ms; }
-.markdown-body.final-response-reveal > *:nth-child(7) { animation-delay: 285ms; }
-.markdown-body.final-response-reveal > *:nth-child(n + 8) { animation-delay: 320ms; }
+.markdown-body.final-response-reveal > *:nth-child(2) { animation-delay: 60ms; }
+.markdown-body.final-response-reveal > *:nth-child(3) { animation-delay: 100ms; }
+.markdown-body.final-response-reveal > *:nth-child(4) { animation-delay: 140ms; }
+.markdown-body.final-response-reveal > *:nth-child(5) { animation-delay: 180ms; }
+.markdown-body.final-response-reveal > *:nth-child(6) { animation-delay: 220ms; }
+.markdown-body.final-response-reveal > *:nth-child(7) { animation-delay: 260ms; }
+.markdown-body.final-response-reveal > *:nth-child(8) { animation-delay: 300ms; }
+.markdown-body.final-response-reveal > *:nth-child(9) { animation-delay: 340ms; }
+.markdown-body.final-response-reveal > *:nth-child(10) { animation-delay: 380ms; }
+.markdown-body.final-response-reveal > *:nth-child(11) { animation-delay: 420ms; }
+.markdown-body.final-response-reveal > *:nth-child(12) { animation-delay: 460ms; }
+.markdown-body.final-response-reveal > *:nth-child(n + 13) { animation-delay: 500ms; }
 
 @media (prefers-reduced-motion: reduce) {
   .markdown-body.final-response-reveal,
   .markdown-body.final-response-reveal > *,
+  .markdown-body.streaming-live,
+  .markdown-body.streaming-live > *,
   .msg-footer-actions.final-footer-reveal {
     animation: none !important;
     opacity: 1 !important;
@@ -2841,6 +2907,17 @@ button:disabled {
 }
 
 /* Antigravity-style Task Steps & Modified Files Summary */
+@keyframes step-row-enter {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
 .task-steps-card {
   margin-bottom: 6px;
   border: none;
@@ -2851,14 +2928,15 @@ button:disabled {
 .task-steps-toggle {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
-  padding: 3px 6px 3px 2px;
-  margin-left: -2px;
+  gap: 6px;
+  padding: 3px 7px 3px 3px;
+  margin-left: -3px;
   max-width: 100%;
-  font-size: 13px;
+  font-size: 12.5px;
   color: var(--text-muted);
   text-align: left;
   border-radius: 6px;
+  transition: background 140ms ease, color 140ms ease;
 }
 
 .task-steps-toggle:hover {
@@ -2871,31 +2949,48 @@ button:disabled {
   text-overflow: ellipsis;
   white-space: nowrap;
   font-family: var(--font-sans);
-  font-size: 13px;
+  font-size: 12.5px;
   color: var(--text-muted);
 }
 
-.task-steps-summary.active-shimmer {
+.task-steps-meta-dot {
+  color: var(--text-muted);
+  opacity: 0.65;
+  flex-shrink: 0;
+}
+
+.task-steps-progress-pill {
+  font-size: 12px;
+  color: var(--text-muted);
+  opacity: 0.88;
+  flex-shrink: 0;
+}
+
+.task-steps-summary.active-shimmer,
+.active-shimmer {
   color: var(--text-secondary);
   background: linear-gradient(
     90deg,
-    var(--text-secondary) 40%,
-    var(--text-muted) 50%,
-    var(--text-secondary) 60%
+    var(--text-muted) 0%,
+    var(--text-muted) 34%,
+    var(--text-primary) 50%,
+    var(--text-muted) 66%,
+    var(--text-muted) 100%
   );
-  background-size: 200% 100%;
+  background-size: 220% 100%;
   -webkit-background-clip: text;
   background-clip: text;
   -webkit-text-fill-color: transparent;
-  animation: shimmer 2s ease-in-out infinite;
+  animation: shimmer 1.85s linear infinite;
+  will-change: background-position;
 }
 
 @keyframes shimmer {
   0% {
-    background-position: 200% 0;
+    background-position: 180% 0;
   }
   100% {
-    background-position: -200% 0;
+    background-position: -120% 0;
   }
 }
 
@@ -2905,20 +3000,21 @@ button:disabled {
 
 .task-steps-elapsed {
   font-family: var(--font-sans);
-  font-size: 12.5px;
+  font-size: 12px;
   color: var(--text-muted);
   flex-shrink: 0;
 }
 
 .task-steps-body {
-  margin-top: 4px;
-  padding: 4px 4px 6px 8px;
-  border: none;
-  border-radius: 0;
+  position: relative;
+  margin-top: 3px;
+  margin-left: 5px;
+  padding: 2px 4px 4px 12px;
+  border-left: 1px solid var(--border-subtle);
   background: transparent;
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 2px;
   max-height: 360px;
   overflow-y: auto;
 }
@@ -2926,27 +3022,50 @@ button:disabled {
 .task-step-item {
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 2px;
 }
 
 .task-step-note {
-  font-size: 12px;
+  font-size: 12.2px;
+  line-height: 1.5;
   color: var(--text-secondary);
-  padding: 3px 8px;
-  border-left: 2px solid var(--border);
+  padding: 2px 0 4px;
   white-space: pre-wrap;
+  animation: step-row-enter 220ms cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 
-.task-steps-footer {
-  margin-top: 4px;
-  padding: 2px 0;
+.task-steps-live-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 3px 2px;
   font-size: 12.5px;
-  color: var(--text-muted);
+  animation: step-row-enter 220ms cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 
 .tool-step-row-wrap {
   display: flex;
   flex-direction: column;
+  animation: step-row-enter 220ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.tool-step-diamond {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 11px;
+  height: 11px;
+  font-size: 9px;
+  line-height: 1;
+  color: var(--accent);
+  opacity: 0.78;
+  flex-shrink: 0;
+}
+
+.tool-step-row-wrap.is-running .tool-step-diamond {
+  color: var(--text-primary);
+  opacity: 1;
+  animation: pulse 1.2s ease-in-out infinite;
 }
 
 .tool-step-row {
@@ -3111,9 +3230,10 @@ button:disabled {
 .task-summary-card {
   background: var(--bg-surface);
   border: 1px solid var(--border);
-  border-radius: 9px;
+  border-radius: 10px;
   overflow: hidden;
   min-width: 0;
+  animation: antigravity-block-reveal 260ms cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 
 .task-summary-header {
@@ -4433,6 +4553,7 @@ button:disabled {
   padding: 0 14px 6px;
   background: transparent;
   z-index: 17;
+  animation: antigravity-block-reveal 220ms cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 
 .pending-files-card {
@@ -4841,6 +4962,7 @@ button:disabled {
   border-radius: 10px;
   background: var(--bg-chrome);
   border: 1px solid var(--border);
+  animation: antigravity-block-reveal 240ms cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 
 .task-checklist-row {
@@ -4849,6 +4971,7 @@ button:disabled {
   gap: 9px;
   font-size: 12.5px;
   line-height: 1.35;
+  transition: opacity 200ms ease, color 200ms ease;
 }
 
 .task-checklist-icon {
@@ -4859,6 +4982,11 @@ button:disabled {
   justify-content: center;
   flex-shrink: 0;
   color: var(--text-muted);
+  transition: color 200ms ease, transform 200ms ease;
+}
+
+.task-checklist-title {
+  transition: color 200ms ease;
 }
 
 .task-checklist-row.status-done .task-checklist-icon {

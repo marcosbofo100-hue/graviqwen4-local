@@ -237,7 +237,9 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
             "description": (
                 "Muestra y actualiza la lista de etapas del trabajo en curso para que el usuario vea el avance "
                 "(3 a 8 pasos cortos). Llamalo al inicio en paralelo con tus primeras herramientas y CADA VEZ "
-                "que cambies de etapa (en paralelo con la herramienta de la nueva etapa), marcando todo 'done' al terminar."
+                "que cambies de etapa (en paralelo con la herramienta de la nueva etapa), marcando todo 'done' al terminar. "
+                "IMPORTANTE: conserva exactamente los mismos titulos iniciales al ir cambiando su 'status' "
+                "(no reescribas ni borres pasos ya completados; solo agrega o ajusta un paso si surge un bloqueo real imprevisto)."
             ),
             "parameters": {
                 "type": "object",
@@ -1542,7 +1544,7 @@ class ToolExecutor:
 
         self.storage.update_session_steps(self.session_id, cleaned)
         await self.emit_event({"type": "task_steps_updated", "steps": cleaned})
-        return {"ok": True, "steps_count": len(cleaned)}
+        return {"ok": True, "steps_count": len(cleaned), "steps": cleaned}
 
     async def _ask_question(self, args: dict[str, Any]) -> dict[str, Any]:
         raw_questions = args.get("questions")

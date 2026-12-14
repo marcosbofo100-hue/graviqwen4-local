@@ -185,7 +185,15 @@ function joinDraftText(prefix: string, spoken: string): string {
 }
 
 // Fase 1: memoizado para evitar re-renders cuando el texto de pensamiento no cambia.
-const ThinkingBlock = memo(function ThinkingBlock({ text, streaming = false }: { text: string; streaming?: boolean }) {
+const ThinkingBlock = memo(function ThinkingBlock({
+  text,
+  streaming = false,
+  elapsedSec,
+}: {
+  text: string;
+  streaming?: boolean;
+  elapsedSec?: number;
+}) {
   const [open, setOpen] = useState(streaming);
 
   useEffect(() => {
@@ -194,14 +202,24 @@ const ThinkingBlock = memo(function ThinkingBlock({ text, streaming = false }: {
 
   return (
     <div className="thinking-box">
-      <button type="button" className="thinking-toggle" onClick={() => setOpen((v) => !v)}>
-        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
-          {streaming ? <span className="pulse-dot" /> : <Brain size={13} />}
-          <span>{streaming ? 'Razonando...' : `Pensamiento (${text.length} caracteres)`}</span>
+      <button
+        type="button"
+        className="thinking-toggle"
+        onClick={() => setOpen((v) => !v)}
+        aria-expanded={open}
+      >
+        <span className={streaming ? 'active-shimmer' : undefined}>
+          {streaming
+            ? `Pensando${elapsedSec && elapsedSec > 0 ? ` ${formatDuration(elapsedSec)}` : ''}`
+            : `Pensó (${text.length} car.)`}
         </span>
-        {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+        {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
       </button>
-      {open && <div className="thinking-body">{text}</div>}
+      <div className={`ag-collapse ${open ? 'is-open' : ''}`}>
+        <div className="ag-collapse-inner">
+          <div className="thinking-body">{text}</div>
+        </div>
+      </div>
     </div>
   );
 });
@@ -210,10 +228,7 @@ const CompactedContextBlock = memo(function CompactedContextBlock({ summary }: {
   const [open, setOpen] = useState(false);
 
   return (
-    <div
-      className="thinking-box"
-      style={{ borderColor: 'rgba(139, 92, 246, 0.45)', background: 'rgba(139, 92, 246, 0.08)' }}
-    >
+    <div className="thinking-box is-compacted">
       <button
         type="button"
         className="thinking-toggle"
@@ -226,7 +241,11 @@ const CompactedContextBlock = memo(function CompactedContextBlock({ summary }: {
         </span>
         {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
       </button>
-      {open && <div className="thinking-body">{summary}</div>}
+      <div className={`ag-collapse ${open ? 'is-open' : ''}`}>
+        <div className="ag-collapse-inner">
+          <div className="thinking-body">{summary}</div>
+        </div>
+      </div>
     </div>
   );
 });
@@ -305,9 +324,9 @@ const ToolCallCard = memo(function ToolCallCard({
   const lineRange =
     readStart && readEnd ? `#L${readStart}-${readEnd}` : readStart ? `#L${readStart}` : '';
 
-  let editVerb = name === 'edit_file' ? 'Edited' : 'Created';
+  let editVerb = name === 'edit_file' ? 'Editó' : 'Creó';
   if (typeof out.existed_before === 'boolean') {
-    editVerb = out.existed_before ? 'Edited' : 'Created';
+    editVerb = out.existed_before ? 'Editó' : 'Creó';
   }
   const rawDiff = typeof out.diff === 'string' ? out.diff : '';
   let addedCount = typeof out.additions === 'number' ? out.additions : null;
@@ -344,46 +363,50 @@ const ToolCallCard = memo(function ToolCallCard({
 
   if (isRead) {
     verb = name === 'inspect_image'
-      ? (running ? 'Inspecting' : 'Inspected')
+      ? (running ? 'Inspeccionando' : 'Inspeccionó')
       : name === 'file_outline'
-        ? (running ? 'Mapping' : 'Mapped')
-        : (running ? 'Analyzing' : 'Analyzed');
-    targetText = baseName || relPath || 'file';
+        ? (running ? 'Mapeando' : 'Mapeó')
+        : (running ? 'Analizando' : 'Analizó');
+    targetText = baseName || relPath || 'archivo';
     iconNode = <FileTypeIcon name={targetText} size={13} />;
   } else if (isEdit) {
-    verb = running ? (name === 'edit_file' ? 'Editing' : 'Creating') : editVerb;
-    targetText = baseName || relPath || 'file';
+    verb = running ? (name === 'edit_file' ? 'Editando' : 'Creando') : editVerb;
+    targetText = baseName || relPath || 'archivo';
     iconNode = <FileTypeIcon name={targetText} size={13} />;
   } else if (isCommand) {
-    verb = running ? 'Running' : 'Ran';
+    verb = running ? 'Ejecutando' : 'Ejecutó';
     targetText = commandLabel;
     iconNode = <Terminal size={12} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />;
   } else if (name === 'grep_search') {
-    verb = running ? 'Searching' : 'Searched';
+    verb = running ? 'Buscando' : 'Buscó';
     const q = String(args.query ?? '').trim();
-    const p = args.path && String(args.path) !== '.' ? ` in ${shortName(args.path)}` : '';
+    const p = args.path && String(args.path) !== '.' ? ` en ${shortName(args.path)}` : '';
     targetText = `${q ? `"${q.slice(0, 40)}"` : 'codigo'}${p}`;
     iconNode = <Search size={12} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />;
   } else if (name === 'find_files') {
-    verb = running ? 'Finding' : 'Found';
+    verb = running ? 'Localizando' : 'Localizó';
     targetText = String(args.pattern ?? '*').trim();
     iconNode = <Search size={12} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />;
   } else if (name === 'list_dir') {
-    verb = running ? 'Listing' : 'Listed';
+    verb = running ? 'Listando' : 'Listó';
     targetText = String(args.path ?? '.').trim() || '.';
     iconNode = <FileTypeIcon name={targetText} size={13} />;
   } else if (name === 'save_artifact') {
-    verb = running ? 'Creating' : 'Created';
+    verb = running ? 'Guardando' : 'Guardó';
     targetText = String(args.filename ?? 'artifact.md');
     iconNode = <FileTypeIcon name={targetText} size={13} />;
   } else if (name === 'run_subagent') {
-    verb = running ? 'Running subagent' : 'Subagent';
+    verb = running ? 'Subagente' : 'Subagente';
     targetText = String(args.role ?? 'worker');
     iconNode = <Sparkles size={12} style={{ color: 'var(--accent)', flexShrink: 0 }} />;
+  } else if (name === 'ask_question') {
+    verb = running ? 'Consultando' : 'Consultó';
+    targetText = 'al usuario';
+    iconNode = <Brain size={12} style={{ color: 'var(--accent)', flexShrink: 0 }} />;
   }
 
   return (
-    <div className={`tool-step-row-wrap ${okState === false ? 'has-error' : ''}`}>
+    <div className={`tool-step-row-wrap ${okState === false ? 'has-error' : ''} ${running ? 'is-running' : ''}`}>
       <div className="tool-step-row">
         <button
           type="button"
@@ -397,11 +420,16 @@ const ToolCallCard = memo(function ToolCallCard({
                 : 'Ver detalle de ejecucion'
           }
         >
-          {running && <span className="pulse-dot" style={{ marginRight: '2px' }} />}
-          <span className="tool-step-verb">{verb}</span>
+          {isRead && <span className="tool-step-diamond" aria-hidden="true">◆</span>}
+          {!isRead && running && <span className="pulse-dot" style={{ marginRight: '2px' }} />}
+          <span className={`tool-step-verb ${running ? 'active-shimmer' : ''}`}>{verb}</span>
           {(isRead || isEdit || name === 'save_artifact') && iconNode}
           {!isRead && !isEdit && !isCommand && name !== 'save_artifact' && iconNode}
-          <span className={`tool-step-target ${(isRead || isEdit || name === 'save_artifact') ? 'is-file' : ''}`}>
+          <span
+            className={`tool-step-target ${(isRead || isEdit || name === 'save_artifact') ? 'is-file' : ''} ${
+              running ? 'active-shimmer' : ''
+            }`}
+          >
             {targetText}
           </span>
           {isRead && lineRange && <span className="tool-step-meta">{lineRange}</span>}
@@ -415,7 +443,7 @@ const ToolCallCard = memo(function ToolCallCard({
             <>
               <Shield size={11} className="tool-step-shield" />
               {exitCode !== null && exitCode !== 0 && (
-                <span className="tool-step-exit-err">· Exited with code {exitCode}</span>
+                <span className="tool-step-exit-err">· Código {exitCode}</span>
               )}
             </>
           )}
@@ -442,56 +470,47 @@ const ToolCallCard = memo(function ToolCallCard({
         )}
       </div>
 
-      {open && (
-        <div className="tool-step-detail">
-          {isCommand && commandText ? (
-            <>
-              <div className="tool-step-detail-label">Comando:</div>
-              <pre className="tool-step-detail-pre">{commandText}</pre>
-              {typeof out.stdout === 'string' && out.stdout.trim() && (
-                <>
-                  <div className="tool-step-detail-label">Salida:</div>
-                  <pre className="tool-step-detail-pre">{out.stdout}</pre>
-                </>
-              )}
-              {typeof out.stderr === 'string' && out.stderr.trim() && (
-                <>
-                  <div className="tool-step-detail-label" style={{ color: 'var(--rose)' }}>Error:</div>
-                  <pre className="tool-step-detail-pre">{out.stderr}</pre>
-                </>
-              )}
-              {typeof out.error === 'string' && out.error.trim() && (
-                <div style={{ color: 'var(--rose)' }}>{out.error}</div>
-              )}
-            </>
-          ) : (
-            <>
-              <div className="tool-step-detail-label">Argumentos:</div>
-              <pre className="tool-step-detail-pre">{argsText}</pre>
-              {outputText && (
-                <>
-                  <div className="tool-step-detail-label">Resultado:</div>
-                  <pre className="tool-step-detail-pre">{outputText}</pre>
-                </>
-              )}
-            </>
-          )}
+      <div className={`ag-collapse ${open ? 'is-open' : ''}`}>
+        <div className="ag-collapse-inner">
+          <div className="tool-step-detail">
+            {isCommand && commandText ? (
+              <>
+                <div className="tool-step-detail-label">Comando:</div>
+                <pre className="tool-step-detail-pre">{commandText}</pre>
+                {typeof out.stdout === 'string' && out.stdout.trim() && (
+                  <>
+                    <div className="tool-step-detail-label">Salida:</div>
+                    <pre className="tool-step-detail-pre">{out.stdout}</pre>
+                  </>
+                )}
+                {typeof out.stderr === 'string' && out.stderr.trim() && (
+                  <>
+                    <div className="tool-step-detail-label" style={{ color: 'var(--rose)' }}>Error:</div>
+                    <pre className="tool-step-detail-pre">{out.stderr}</pre>
+                  </>
+                )}
+                {typeof out.error === 'string' && out.error.trim() && (
+                  <div style={{ color: 'var(--rose)' }}>{out.error}</div>
+                )}
+              </>
+            ) : (
+              <>
+                <div className="tool-step-detail-label">Argumentos:</div>
+                <pre className="tool-step-detail-pre">{argsText}</pre>
+                {outputText && (
+                  <>
+                    <div className="tool-step-detail-label">Resultado:</div>
+                    <pre className="tool-step-detail-pre">{outputText}</pre>
+                  </>
+                )}
+              </>
+            )}
+          </div>
         </div>
-      )}
+      </div>
     </div>
   );
 });
-
-function summarizeToolNames(names: string[]): string {
-  if (names.length === 0) return '';
-  const counts = new Map<string, number>();
-  for (const n of names) {
-    counts.set(n, (counts.get(n) ?? 0) + 1);
-  }
-  return Array.from(counts.entries())
-    .map(([name, cnt]) => (cnt > 1 ? `${name} ×${cnt}` : name))
-    .join(', ');
-}
 
 function shortName(pathVal: unknown): string {
   const s = String(pathVal ?? '').trim();
@@ -521,7 +540,7 @@ function formatActiveAction(
     const fname = shortName(args.path ?? args.filename);
     switch (activeTool.name) {
       case 'read_file':
-        return fname ? `Leyendo ${fname}` : 'Leyendo archivo';
+        return fname ? `Analizando ${fname}` : 'Analizando archivo';
       case 'file_outline':
         return fname ? `Mapeando ${fname}` : 'Mapeando simbolos';
       case 'inspect_image':
@@ -531,15 +550,17 @@ function formatActiveAction(
       case 'edit_file':
         return fname ? `Editando ${fname}` : 'Editando archivo';
       case 'write_file':
-        return fname ? `Escribiendo ${fname}` : 'Escribiendo archivo';
+        return fname ? `Creando ${fname}` : 'Creando archivo';
       case 'grep_search':
         return args.query ? `Buscando "${String(args.query).slice(0, 28)}"` : 'Buscando en codigo';
       case 'find_files':
-        return args.pattern ? `Buscando ${String(args.pattern)}` : 'Buscando archivos';
+        return args.pattern ? `Localizando ${String(args.pattern)}` : 'Localizando archivos';
       case 'list_dir':
-        return args.path ? `Explorando ${shortName(args.path)}` : 'Explorando carpeta';
-      case 'run_command':
-        return 'Ejecutando comando';
+        return args.path ? `Listando ${shortName(args.path)}` : 'Listando carpeta';
+      case 'run_command': {
+        const summary = String(args.summary ?? '').trim();
+        return summary ? `Ejecutando ${summary}` : 'Ejecutando comando';
+      }
       case 'save_artifact':
         return fname ? `Guardando ${fname}` : 'Guardando plan';
       case 'run_subagent':
@@ -554,9 +575,9 @@ function formatActiveAction(
       case 'edit_file':
         return 'Editando archivo...';
       case 'write_file':
-        return 'Escribiendo archivo...';
+        return 'Creando archivo...';
       case 'read_file':
-        return 'Leyendo archivo...';
+        return 'Analizando archivo...';
       case 'run_command':
         return 'Preparando comando...';
       default:
@@ -567,13 +588,13 @@ function formatActiveAction(
     case 'prefill':
       return 'Analizando contexto';
     case 'thinking':
-      return 'Razonando';
+      return 'Pensando';
     case 'responding':
       return 'Escribiendo respuesta';
     case 'tool_exec':
-      return 'Ejecutando herramienta';
+      return 'Trabajando';
     default:
-      return 'Procesando';
+      return 'Trabajando';
   }
 }
 
@@ -643,6 +664,7 @@ const TaskChecklistCard = memo(function TaskChecklistCard({
 const TaskStepsCard = memo(function TaskStepsCard({
   stepMessages,
   toolResultById,
+  checklistSteps = [],
   isRunning,
   runPhase,
   elapsedSec,
@@ -656,6 +678,7 @@ const TaskStepsCard = memo(function TaskStepsCard({
 }: {
   stepMessages: Message[];
   toolResultById: Map<string, string>;
+  checklistSteps?: TaskStepItem[];
   isRunning: boolean;
   runPhase: RunPhase;
   elapsedSec: number;
@@ -667,41 +690,69 @@ const TaskStepsCard = memo(function TaskStepsCard({
   onOpenFile?: (path: string, line?: number) => void;
   onOpenDiff?: (relPath: string, diffText?: string) => void;
 }) {
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(isRunning);
+  const wasRunningRef = useRef(isRunning);
+
+  // Replica Antigravity: expande el timeline en vivo mientras trabaja y colapsa al terminar.
+  useEffect(() => {
+    if (isRunning && !wasRunningRef.current) {
+      setOpen(true);
+    } else if (!isRunning && wasRunningRef.current) {
+      setOpen(false);
+    }
+    wasRunningRef.current = isRunning;
+  }, [isRunning]);
 
   const persistedToolCalls = stepMessages.flatMap((m) => m.tool_calls ?? []);
+  const visiblePersistedTools = persistedToolCalls.filter((tc) => tc.function.name !== 'update_steps');
+  const visibleLiveTools = liveTools.filter((lt) => lt.name !== 'update_steps');
+  const visibleDraftingTools = draftingTools.filter((dt) => dt.name !== 'update_steps');
+
   const allToolNames = [
-    ...persistedToolCalls.map((tc) => tc.function.name),
-    ...liveTools.map((lt) => lt.name),
-    ...draftingTools.map((dt) => dt.name),
-  ].filter((name) => name !== 'update_steps');
-  const toolSummary = summarizeToolNames(allToolNames);
+    ...visiblePersistedTools.map((tc) => tc.function.name),
+    ...visibleLiveTools.map((lt) => lt.name),
+    ...visibleDraftingTools.map((dt) => dt.name),
+  ];
   const totalTools = allToolNames.length;
   const hasThinking = stepMessages.some((m) => Boolean(m.reasoning_content)) || Boolean(streamThinking);
+  const hasTimelineItems =
+    stepMessages.some(
+      (sm) =>
+        Boolean(sm.reasoning_content) ||
+        Boolean((sm.tool_calls ?? []).some((tc) => tc.function.name !== 'update_steps')) ||
+        Boolean(sm.content),
+    ) ||
+    visibleLiveTools.length > 0 ||
+    visibleDraftingTools.length > 0 ||
+    Boolean(streamThinking);
 
   const activeLiveTool =
-    liveTools.find((lt) => lt.status === 'running') ??
-    liveTools[liveTools.length - 1] ??
+    visibleLiveTools.find((lt) => lt.status === 'running') ??
+    visibleLiveTools[visibleLiveTools.length - 1] ??
     null;
+
+  const doneSteps = checklistSteps.filter((st) => st.status === 'done').length;
+  const checklistCounter =
+    checklistSteps.length > 0 ? `${doneSteps}/${checklistSteps.length} pasos` : '';
+
+  const shownDuration = isRunning ? elapsedSec : (blockDurationSec ?? null);
+  const durationLabel = shownDuration !== null && shownDuration > 0 ? formatDuration(shownDuration) : '';
 
   let rawLabel = '';
   if (isRunning) {
-    rawLabel = formatActiveAction(activeLiveTool, draftingTools, runPhase, subagentStatus);
+    rawLabel = formatActiveAction(activeLiveTool, visibleDraftingTools, runPhase, subagentStatus);
+  } else if (totalTools > 0 || stepMessages.some((m) => Boolean(m.content))) {
+    rawLabel = durationLabel ? `Trabajó ${durationLabel}` : `Trabajó (${totalTools} acciones)`;
+  } else if (hasThinking) {
+    rawLabel = durationLabel ? `Pensó ${durationLabel}` : 'Pensó';
   } else {
-    const parts: string[] = [];
-    if (totalTools > 0) {
-      parts.push(`${totalTools} ${totalTools === 1 ? 'paso' : 'pasos'}`);
-    } else if (hasThinking) {
-      parts.push('Pensamiento');
-    }
-    if (toolSummary) parts.push(toolSummary);
-    rawLabel = parts.join(' · ') || 'Pasos de ejecucion';
+    rawLabel = 'Pasos de ejecución';
   }
 
   // Anti-gravity: truncar labels largos a maximo 60 chars para mantener textos cortos.
   const truncatedLabel = rawLabel.length > 60 ? rawLabel.slice(0, 57) + '...' : rawLabel;
 
-  // Debounce: evita parpadeo cuando runPhase cambia muy rapido (thinking -> responding -> tool_exec).
+  // Debounce breve (180ms) para evitar parpadeo en micro-transiciones sin frenar el vivo.
   const [labelText, setLabelText] = useState(truncatedLabel);
   const debounceRef = useRef<number | null>(null);
   useEffect(() => {
@@ -711,7 +762,7 @@ const TaskStepsCard = memo(function TaskStepsCard({
     debounceRef.current = window.setTimeout(() => {
       setLabelText(truncatedLabel);
       debounceRef.current = null;
-    }, 600);
+    }, 180);
     return () => {
       if (debounceRef.current !== null) {
         window.clearTimeout(debounceRef.current);
@@ -719,7 +770,11 @@ const TaskStepsCard = memo(function TaskStepsCard({
     };
   }, [truncatedLabel]);
 
-  const shownDuration = isRunning ? elapsedSec : (blockDurationSec ?? null);
+  const showExpandedBody = open && hasTimelineItems;
+  const headerText = isRunning && hasTimelineItems
+    ? (durationLabel ? `Trabajando ${durationLabel}` : 'Trabajando')
+    : labelText;
+  const headerIsShimmering = isRunning && !showExpandedBody && runPhase !== 'waiting_approval';
 
   return (
     <div className={`task-steps-card ${isRunning ? 'running' : ''}`}>
@@ -727,73 +782,80 @@ const TaskStepsCard = memo(function TaskStepsCard({
         type="button"
         className="task-steps-toggle"
         onClick={() => setOpen((v) => !v)}
-        aria-expanded={open}
+        aria-expanded={showExpandedBody}
         title={labelText}
       >
         <span
           className={`task-steps-summary ${
-            isRunning && runPhase === 'waiting_approval' ? 'waiting' : isRunning ? 'active-shimmer' : ''
+            isRunning && runPhase === 'waiting_approval' ? 'waiting' : headerIsShimmering ? 'active-shimmer' : ''
           }`}
         >
-          {labelText}
+          {headerText}
         </span>
-        {shownDuration !== null && shownDuration > 0 && (
-          <span className="task-steps-elapsed">{formatDuration(shownDuration)}</span>
+        {isRunning && !hasTimelineItems && durationLabel && (
+          <span className="task-steps-elapsed">{durationLabel}</span>
         )}
-        {open ? (
-          <ChevronDown size={13} style={{ flexShrink: 0, color: 'var(--text-muted)' }} />
-        ) : (
-          <ChevronRight size={13} style={{ flexShrink: 0, color: 'var(--text-muted)' }} />
+        {hasTimelineItems && (
+          showExpandedBody ? (
+            <ChevronDown size={13} style={{ flexShrink: 0, color: 'var(--text-muted)' }} />
+          ) : (
+            <ChevronRight size={13} style={{ flexShrink: 0, color: 'var(--text-muted)' }} />
+          )
+        )}
+        {!isRunning && checklistCounter && (
+          <>
+            <span className="task-steps-meta-dot" aria-hidden="true">·</span>
+            <span className="task-steps-progress-pill">{checklistCounter}</span>
+          </>
         )}
       </button>
 
-      {open && (
-        <div className="task-steps-body">
-          {stepMessages.map((sm) => {
-            const visibleCalls = (sm.tool_calls ?? []).filter((tc) => tc.function.name !== 'update_steps');
-            if (!sm.reasoning_content && !(sm.content && visibleCalls.length > 0) && visibleCalls.length === 0) {
-              return null;
-            }
-            return (
-              <div key={sm.id} className="task-step-item">
-                {sm.reasoning_content && <ThinkingBlock text={sm.reasoning_content} />}
-                {sm.content && visibleCalls.length > 0 && (
-                  <div className="task-step-note">{sm.content}</div>
-                )}
-                {visibleCalls.map((tc) => (
-                  <ToolCallCard
-                    key={tc.id}
-                    name={tc.function.name}
-                    argsText={tc.function.arguments}
-                    outputText={toolResultById.get(tc.id)}
-                    onOpenFile={onOpenFile}
-                    onOpenDiff={onOpenDiff}
-                  />
-                ))}
-              </div>
-            );
-          })}
+      <div className={`ag-collapse ${showExpandedBody ? 'is-open' : ''}`}>
+        <div className="ag-collapse-inner">
+          <div className="task-steps-body">
+            {stepMessages.map((sm) => {
+              const visibleCalls = (sm.tool_calls ?? []).filter((tc) => tc.function.name !== 'update_steps');
+              if (!sm.reasoning_content && !(sm.content && visibleCalls.length > 0) && visibleCalls.length === 0) {
+                return null;
+              }
+              return (
+                <div key={sm.id} className="task-step-item">
+                  {sm.reasoning_content && <ThinkingBlock text={sm.reasoning_content} />}
+                  {sm.content && visibleCalls.length > 0 && (
+                    <div className="task-step-note">{sm.content}</div>
+                  )}
+                  {visibleCalls.map((tc) => (
+                    <ToolCallCard
+                      key={tc.id}
+                      name={tc.function.name}
+                      argsText={tc.function.arguments}
+                      outputText={toolResultById.get(tc.id)}
+                      onOpenFile={onOpenFile}
+                      onOpenDiff={onOpenDiff}
+                    />
+                  ))}
+                </div>
+              );
+            })}
 
-          {isRunning && (
-            <>
-              {streamThinking && <ThinkingBlock text={streamThinking} streaming />}
-              {draftingTools
-                .filter((dt) => dt.name !== 'update_steps')
-                .map((dt) => (
-                  <div key={dt.index} className="tool-step-row-wrap">
+            {isRunning && (
+              <>
+                {streamThinking && (
+                  <ThinkingBlock text={streamThinking} streaming elapsedSec={elapsedSec} />
+                )}
+                {visibleDraftingTools.map((dt) => (
+                  <div key={dt.index} className="tool-step-row-wrap is-running">
                     <div className="tool-step-row">
                       <span className="tool-step-btn">
                         <span className="pulse-dot" style={{ marginRight: '2px' }} />
-                        <span className="tool-step-verb">Preparing</span>
-                        <span className="tool-step-target">{dt.name}</span>
+                        <span className="tool-step-verb active-shimmer">Preparando</span>
+                        <span className="tool-step-target active-shimmer">{dt.name}</span>
                         <span className="tool-step-meta">({(dt.chars / 1024).toFixed(1)} KB...)</span>
                       </span>
                     </div>
                   </div>
                 ))}
-              {liveTools
-                .filter((lt) => lt.name !== 'update_steps')
-                .map((lt) => (
+                {visibleLiveTools.map((lt) => (
                   <ToolCallCard
                     key={lt.tool_call_id}
                     name={lt.name}
@@ -804,11 +866,18 @@ const TaskStepsCard = memo(function TaskStepsCard({
                     onOpenDiff={onOpenDiff}
                   />
                 ))}
-              <div className="task-steps-footer">{labelText}</div>
-            </>
-          )}
+                {activeLiveTool?.status !== 'running' && visibleDraftingTools.length === 0 && (
+                  <div className="task-steps-live-row">
+                    <span className={runPhase === 'waiting_approval' ? 'task-steps-summary waiting' : 'active-shimmer'}>
+                      {labelText}
+                    </span>
+                  </div>
+                )}
+              </>
+            )}
+          </div>
         </div>
-      )}
+      </div>
     </div>
   );
 });
@@ -1102,12 +1171,14 @@ export const ChatPane = memo(function ChatPane({
   const seededSessionRef = useRef<string | null>(null);
   const seenFinalMsgIdsRef = useRef<Set<string>>(new Set());
   const freshFinalMsgIdsRef = useRef<Set<string>>(new Set());
+  const streamedBlockKeysRef = useRef<Set<string>>(new Set());
   useEffect(() => {
     seenBlockKeysRef.current = new Set();
     animatedBlockKeysRef.current = new Set();
     seededSessionRef.current = null;
     seenFinalMsgIdsRef.current = new Set();
     freshFinalMsgIdsRef.current = new Set();
+    streamedBlockKeysRef.current = new Set();
   }, [projectId, sessionId]);
 
   function handleChatScroll() {
@@ -1578,6 +1649,9 @@ export const ChatPane = memo(function ChatPane({
                 isInterruptedBlock ||
                 (isLatestBlock && hasIncompleteChecklist);
 
+              if (isActiveBlock && streamContent.trim().length > 0) {
+                streamedBlockKeysRef.current.add(blk.key);
+              }
               let isFreshFinalMsg = false;
               if (finalMsg?.id) {
                 if (!seenFinalMsgIdsRef.current.has(finalMsg.id)) {
@@ -1586,6 +1660,8 @@ export const ChatPane = memo(function ChatPane({
                 }
                 isFreshFinalMsg = freshFinalMsgIdsRef.current.has(finalMsg.id);
               }
+              const shouldCascadeFinal =
+                isFreshFinalMsg && !streamedBlockKeysRef.current.has(blk.key);
 
               const showAssistantBubble =
                 blockChecklist.length > 0 ||
@@ -1736,6 +1812,7 @@ export const ChatPane = memo(function ChatPane({
                           <TaskStepsCard
                             stepMessages={stepMsgsForCard}
                             toolResultById={toolResultById}
+                            checklistSteps={blockChecklist}
                             isRunning={isActiveBlock}
                             runPhase={runPhase}
                             elapsedSec={elapsedSec}
@@ -1753,7 +1830,7 @@ export const ChatPane = memo(function ChatPane({
                           <>
                             <div
                               className={`markdown-body${
-                                isFreshFinalMsg ? ' final-response-reveal' : ''
+                                shouldCascadeFinal ? ' final-response-reveal' : ''
                               }`}
                             >
                               <MarkdownView content={finalMsg.content} onOpenFile={onOpenFile} />
@@ -1796,8 +1873,8 @@ export const ChatPane = memo(function ChatPane({
                           </>
                         )}
 
-                        {isActiveBlock && streamContent && !showStepsCard && (
-                          <div className="markdown-body">
+                        {isActiveBlock && streamContent && (
+                          <div className="markdown-body streaming-live">
                             <MarkdownView content={streamContent} onOpenFile={onOpenFile} />
                           </div>
                         )}
@@ -1897,6 +1974,7 @@ export const ChatPane = memo(function ChatPane({
                   <TaskStepsCard
                     stepMessages={[]}
                     toolResultById={toolResultById}
+                    checklistSteps={liveTaskSteps}
                     isRunning
                     runPhase={runPhase}
                     elapsedSec={elapsedSec}
@@ -1907,7 +1985,11 @@ export const ChatPane = memo(function ChatPane({
                     onOpenFile={onOpenFile}
                     onOpenDiff={onOpenPendingDiff}
                   />
-                  {/* streamContent oculto cuando hay TaskStepsCard activa (anti-gravity: solo textos cortos) */}
+                  {streamContent && (
+                    <div className="markdown-body streaming-live">
+                      <MarkdownView content={streamContent} onOpenFile={onOpenFile} />
+                    </div>
+                  )}
                 </div>
               </div>
             )}

@@ -84,62 +84,64 @@ export const PendingFilesDock = memo(function PendingFilesDock({
   return (
     <div className="pending-files-dock" role="region" aria-label="Archivos con cambios pendientes de revision">
       <div className="pending-files-card">
-        {expanded && (
-          <div className="pending-files-list">
-            {groups.map((g) => {
-              const filename = getBasename(g.relPath);
-              const fullPath = projectRootPath
-                ? `${projectRootPath.replace(/[\\/]+$/, '')}\\${g.relPath.replace(/\//g, '\\')}`
-                : g.relPath;
-              const isRowBusy = busyTarget === '__all__' || busyTarget === g.relPath;
+        <div className={`ag-collapse ${expanded ? 'is-open' : ''}`}>
+          <div className="ag-collapse-inner">
+            <div className="pending-files-list">
+              {groups.map((g) => {
+                const filename = getBasename(g.relPath);
+                const fullPath = projectRootPath
+                  ? `${projectRootPath.replace(/[\\/]+$/, '')}\\${g.relPath.replace(/\//g, '\\')}`
+                  : g.relPath;
+                const isRowBusy = busyTarget === '__all__' || busyTarget === g.relPath;
 
-              return (
-                <div key={g.relPath} className="pending-file-row">
-                  <button
-                    type="button"
-                    className="pending-file-main"
-                    onClick={() => onOpenFile?.(g.relPath, g.diffTexts.join('\n\n'))}
-                    title={`Ver modificaciones en ${g.relPath}`}
-                  >
-                    <span
-                      className={`pending-file-indicator ${g.existedBefore ? 'modified' : 'added'}`}
-                      aria-hidden="true"
-                    />
-                    <span className="pending-file-stats">
-                      <span className="diff-stat-add">+{g.added}</span>{' '}
-                      <span className="diff-stat-del">-{g.removed}</span>
-                    </span>
-                    <span className="pending-file-name">{filename}</span>
-                    <span className="pending-file-path">{fullPath}</span>
-                  </button>
-
-                  <div className="pending-file-row-actions">
+                return (
+                  <div key={g.relPath} className="pending-file-row">
                     <button
                       type="button"
-                      className="btn-icon-subtle"
-                      disabled={isRowBusy}
-                      onClick={() => void triggerReview('reject', g.relPath)}
-                      title={`Rechazar y revertir ${filename}`}
-                      aria-label={`Rechazar ${filename}`}
+                      className="pending-file-main"
+                      onClick={() => onOpenFile?.(g.relPath, g.diffTexts.join('\n\n'))}
+                      title={`Ver modificaciones en ${g.relPath}`}
                     >
-                      <X size={12} />
+                      <span
+                        className={`pending-file-indicator ${g.existedBefore ? 'modified' : 'added'}`}
+                        aria-hidden="true"
+                      />
+                      <span className="pending-file-stats">
+                        <span className="diff-stat-add">+{g.added}</span>{' '}
+                        <span className="diff-stat-del">-{g.removed}</span>
+                      </span>
+                      <span className="pending-file-name">{filename}</span>
+                      <span className="pending-file-path">{fullPath}</span>
                     </button>
-                    <button
-                      type="button"
-                      className="btn-icon-subtle"
-                      disabled={isRowBusy}
-                      onClick={() => void triggerReview('accept', g.relPath)}
-                      title={`Aceptar cambios en ${filename}`}
-                      aria-label={`Aceptar ${filename}`}
-                    >
-                      <Check size={12} />
-                    </button>
+
+                    <div className="pending-file-row-actions">
+                      <button
+                        type="button"
+                        className="btn-icon-subtle"
+                        disabled={isRowBusy}
+                        onClick={() => void triggerReview('reject', g.relPath)}
+                        title={`Rechazar y revertir ${filename}`}
+                        aria-label={`Rechazar ${filename}`}
+                      >
+                        <X size={12} />
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-icon-subtle"
+                        disabled={isRowBusy}
+                        onClick={() => void triggerReview('accept', g.relPath)}
+                        title={`Aceptar cambios en ${filename}`}
+                        aria-label={`Aceptar ${filename}`}
+                      >
+                        <Check size={12} />
+                      </button>
+                    </div>
                   </div>
-                </div>
-              );
-            })}
+                );
+              })}
+            </div>
           </div>
-        )}
+        </div>
 
         <div className="pending-files-bar">
           <button

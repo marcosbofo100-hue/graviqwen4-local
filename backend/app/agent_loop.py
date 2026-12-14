@@ -452,7 +452,7 @@ def build_system_prefix(project_root: Path) -> str:
         "6. Al crear codigo nuevo, divide modulos grandes (>250 lineas) en archivos mas pequenos y modulares en lugar de una sola llamada enorme a `write_file`.\n"
         "7. Cuando la especificacion este clara, implementa directamente lo solicitado hasta completarlo y verificarlo; NO sugieras prompts de continuacion ni frases como 'Pideme: ...'.\n"
         "8. Las imagenes o capturas adjuntas son contexto visual para resolver la peticion escrita del usuario: no describas la captura paso a paso salvo que el usuario lo pida. Cuando repliques una UI larga dividida en franjas (`franja 1/N..N/N`), respeta textos, colores, bordes y jerarquia de cada seccion de arriba hacia abajo (trabajando por secciones modulares si es extensa). Si generas capturas de verificacion en disco, mide la altura real del documento antes de capturar y usa `inspect_image(path=...)` para validar; si el usuario menciona un adjunto previo no cargado ahora, usa `inspect_image(attachment_id=...)`.\n"
-        "9. En tareas no triviales (3 o mas pasos), llama a `update_steps` al inicio en paralelo con tus primeras herramientas (marcando el paso 1 en `in_progress`), ve actualizando el progreso y marca todo `done` antes de tu respuesta final. En preguntas directas o de 1-2 pasos, omite `update_steps`.\n"
+        "9. En tareas no triviales (3 o mas pasos), llama a `update_steps` al inicio en paralelo con tus primeras herramientas (marcando el paso 1 en `in_progress`), conserva exactamente esos mismos titulos al ir cambiando su `status` en cada etapa (solo agrega un paso si surge un bloqueo real nuevo, sin reescribir ni borrar pasos ya en `done`) y marca todo `done` antes de tu respuesta final. En preguntas directas o de 1-2 pasos, omite `update_steps`.\n"
         "10. Si al analizar la peticion y el codigo real detectas discrepancias, reglas de negocio ambiguas o multiples arquitecturas/flujos validos (que no deban adivinarse), llama a `ask_question` con 1 a 4 preguntas y opciones concretas (marcando la recomendada con `(Recomendada)`) antes de editar, y continua la tarea en cuanto el usuario responda. Si todo es inequivoco o trivial, actua sin preguntar.\n"
         "11. Si necesitas analisis numerico o multimedia en Python (cv2, ffprobe, JSON), ejecuta UN solo script completo que imprima todas las metricas juntas en lugar de multiples llamadas cortas y no dejes scripts temporales `_tmp_*` sin borrar en el proyecto. Antes de cerrar tu respuesta final, verifica sintaxis/tests y marca todos los pasos de `update_steps` como `done`.\n"
         "12. En modo Ejecutar, `run_subagent(..., mode='readonly')` esta disponible SOLO para aislar investigacion extensa o diagnosticos pesados (multiples modulos o scripts largos) exigiendo rutas, lineas, simbolos y cifras exactas; para tareas directas sobre 1-3 archivos actua directo, y aplica siempre tu mismo todas las ediciones de codigo."
@@ -952,6 +952,19 @@ class AgentOrchestrator:
                 txt += f" [tool_calls: {[t['function']['name'] for t in m['tool_calls']]}]"
             transcript_lines.append(f"{m['role'].upper()}: {txt}")
 
+        active_steps = [
+            s
+            for s in (session.get("steps") or [])
+            if isinstance(s, dict) and str(s.get("title") or "").strip()
+        ]
+        checklist_block = ""
+        if active_steps:
+            checklist_block = "\n".join(
+                f"{idx}. [{str(s.get('status') or 'pending')}] {str(s.get('title') or '').strip()}"
+                for idx, s in enumerate(active_steps, start=1)
+            )
+            transcript_lines.append(f"CHECKLIST ACTIVO DEL TURNO (update_steps):\n{checklist_block}")
+
         header = (
             "Resume de forma tecnica y estructurada el progreso previo de esta sesion de ingenieria SIN perder detalles verificados. "
             "Incluye secciones claras para: (1) Archivos leidos/modificados con rutas y rangos de lineas, "
@@ -987,6 +1000,12 @@ class AgentOrchestrator:
                 if snippet:
                     fallback_parts.append(f"- {m['role']}: {snippet}")
             summary_text = "\n".join(fallback_parts).strip() or "Contexto previo compactado automaticamente."
+        if checklist_block:
+            summary_text = (
+                f"{summary_text}\n\n"
+                "[Checklist activo del turno (conserva estos titulos exactos en `update_steps`)]:\n"
+                f"{checklist_block}"
+            )
 
         self.storage.update_session_settings(
             session["id"],
@@ -1363,9 +1382,9 @@ class AgentOrchestrator:
             attachment_ids = user_msg.get("attachments") or []
             if attachment_ids:
                 user_msg["attachment_previews"] = self.storage.get_attachment_previews(attachment_ids)
-            await emit_event({"type": "user_message_saved", "message": user_msg})
             self.storage.update_session_steps(session_id, [])
             await emit_event({"type": "task_steps_updated", "steps": []})
+            await emit_event({"type": "user_message_saved", "message": user_msg})
 
             def _allowed_prefixes_cb() -> list[str]:
                 raw_cfg = load_ui_settings(self.settings.ui_settings_path).get("allowed_command_prefixes")
@@ -1575,9 +1594,16 @@ class AgentOrchestrator:
                         None,
                     )
                     step_label = str(active_step.get("title")) if active_step else "paso actual"
+                    checklist_lines = "\n".join(
+                        f"  {idx}. [{str(s.get('status') or 'pending')}] {str(s.get('title') or '').strip()}"
+                        for idx, s in enumerate(current_steps, start=1)
+                        if isinstance(s, dict) and str(s.get("title") or "").strip()
+                    )
                     extra_ephemeral_notes.append(
                         f"[RECORDATORIO DE CHECKLIST: llevas varias iteraciones con '{step_label}' en progreso. "
-                        "Si ya pasaste a otra etapa, actualiza `update_steps` en paralelo con tu siguiente herramienta.]"
+                        "Si ya pasaste a otra etapa, actualiza `update_steps` en paralelo con tu siguiente herramienta "
+                        "conservando exactamente estos titulos y pasos `done` salvo bloqueo real:\n"
+                        f"{checklist_lines}]"
                     )
                     steps_stale_iters = 0
                 if self.settings.max_iterations >= 12 and iteration == self.settings.max_iterations - 4:

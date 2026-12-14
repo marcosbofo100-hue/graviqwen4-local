@@ -3174,3 +3174,97 @@ def test_auto_reasoning_subagent_readonly_low_vs_edit_high(tmp_path: Path) -> No
 
     assert [c["reasoning_effort"] for c in fake.calls] == ["high", "low", "high", "high", "high"]
 
+
+def test_checklist_preserved_across_stale_reminder_and_compaction(tmp_path: Path) -> None:
+    """Conserva el checklist exacto tanto en compactacion como en el recordatorio tras 3 iteraciones."""
+    def tc(cid: str, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "id": cid,
+            "type": "function",
+            "function": {"name": name, "arguments": json.dumps(args)},
+        }
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    for fname in ("a.txt", "b.txt", "c.txt", "d.txt"):
+        (ws / fname).write_text(f"contenido {fname}\n", encoding="utf-8")
+
+    fake = FakeLlamaClient(
+        [
+            [
+                {
+                    "type": "done",
+                    "result": StreamResult(
+                        tool_calls=[
+                            tc(
+                                "st_1",
+                                "update_steps",
+                                {
+                                    "steps": [
+                                        {"title": "Paso A exacto", "status": "done"},
+                                        {"title": "Paso B exacto", "status": "in_progress"},
+                                    ]
+                                },
+                            ),
+                            tc("r1", "read_file", {"path": "a.txt"}),
+                        ],
+                        usage={"prompt_tokens": 200, "completion_tokens": 15},
+                    ),
+                }
+            ],
+            [{"type": "done", "result": StreamResult(tool_calls=[tc("r2", "read_file", {"path": "b.txt"})], usage={"prompt_tokens": 400, "completion_tokens": 10})}],
+            [{"type": "done", "result": StreamResult(tool_calls=[tc("r3", "read_file", {"path": "c.txt"})], usage={"prompt_tokens": 600, "completion_tokens": 10})}],
+            [{"type": "done", "result": StreamResult(tool_calls=[tc("r4", "read_file", {"path": "d.txt"})], usage={"prompt_tokens": 25000, "completion_tokens": 10})}],
+            # Compactacion (_maybe_compact) en iteracion 5
+            [{"type": "done", "result": StreamResult(content="Resumen tecnico.", usage={"prompt_tokens": 300, "completion_tokens": 10})}],
+            # Respuesta final en iteracion 5
+            [{"type": "done", "result": StreamResult(content="Completado con checklist intacto.", usage={"prompt_tokens": 700, "completion_tokens": 10})}],
+        ]
+    )
+
+    cfg = Settings(
+        repo_root=tmp_path,
+        llama_base_url="http://127.0.0.1:8080",
+        db_path=tmp_path / "agent.sqlite",
+        uploads_dir=tmp_path / "uploads",
+        ctx_size=32768,
+        compaction_threshold=0.75,
+        max_iterations=12,
+        default_image_max_px=1280,
+        default_video_max_frames=8,
+        command_timeout_s=20,
+        profile={"n_cpu_moe": 28, "mtp_enabled": False},
+        ui_settings_path=tmp_path / "ui_settings.json",
+    )
+    app = create_app(settings=cfg, llama_client=fake)  # type: ignore[arg-type]
+
+    with TestClient(app) as client:
+        proj = client.post("/api/projects", json={"root_path": str(ws)}).json()
+        sess = client.post(f"/api/projects/{proj['id']}/sessions", json={"mode": "execute"}).json()
+        res = client.post(
+            f"/api/sessions/{sess['id']}/messages",
+            json={"content": "Ejecuta pasos y verifica", "mode": "execute", "reasoning_effort": "auto"},
+        )
+        assert res.status_code == 200
+        assert res.json()["message"]["content"] == "Completado con checklist intacto."
+        detail = client.get(f"/api/sessions/{sess['id']}").json()
+
+    # Llamada de compactacion (idx 4) recibio el checklist activo en su transcripcion
+    compact_prompt = str(fake.calls[4]["messages"][0]["content"])
+    assert "CHECKLIST ACTIVO DEL TURNO" in compact_prompt
+    assert "1. [done] Paso A exacto" in compact_prompt
+    assert "2. [in_progress] Paso B exacto" in compact_prompt
+
+    # Sesion compactada conserva literalmente el checklist en compacted_summary
+    saved_summary = detail["session"].get("compacted_summary") or ""
+    assert "[Checklist activo del turno" in saved_summary
+    assert "1. [done] Paso A exacto" in saved_summary
+
+    # Llamada 5 (tras compactacion + 3 iters sin update_steps) recibio la lista exacta en el recordatorio
+    final_call_msgs = fake.calls[5]["messages"]
+    reminder_text = str(final_call_msgs[-1]["content"])
+    assert "[RECORDATORIO DE CHECKLIST:" in reminder_text
+    assert "1. [done] Paso A exacto" in reminder_text
+    assert "2. [in_progress] Paso B exacto" in reminder_text
+
+
