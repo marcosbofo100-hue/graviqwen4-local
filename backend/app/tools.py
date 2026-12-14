@@ -235,11 +235,11 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
         "function": {
             "name": "update_steps",
             "description": (
-                "Muestra y actualiza la lista de etapas del trabajo en curso para que el usuario vea el avance "
-                "(3 a 8 pasos cortos). Llamalo al inicio en paralelo con tus primeras herramientas y CADA VEZ "
-                "que cambies de etapa (en paralelo con la herramienta de la nueva etapa), marcando todo 'done' al terminar. "
-                "IMPORTANTE: conserva exactamente los mismos titulos iniciales al ir cambiando su 'status' "
-                "(no reescribas ni borres pasos ya completados; solo agrega o ajusta un paso si surge un bloqueo real imprevisto)."
+                "Muestra y actualiza la lista de etapas de la peticion ACTUAL para que el usuario vea el avance "
+                "(3 a 8 pasos cortos). Cada nueva peticion del usuario empieza un checklist NUEVO desde cero "
+                "(NUNCA incluyas ni arrastres pasos 'done' de peticiones o turnos anteriores). "
+                "Llamalo al inicio del turno en paralelo con tus primeras herramientas y CADA VEZ que cambies "
+                "de etapa dentro de ese mismo turno, conservando sus titulos hasta marcar todo 'done'."
             ),
             "parameters": {
                 "type": "object",
@@ -769,6 +769,7 @@ class ToolExecutor:
         allowed_prefixes_provider: Callable[[], list[str]] | None = None,
         command_timeout_s: int = 60,
         subagent_runner: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
+        prior_done_step_titles: set[str] | None = None,
     ) -> None:
         self.project_id = project_id
         self.project_root = project_root.resolve()
@@ -783,6 +784,10 @@ class ToolExecutor:
         self.allowed_prefixes_provider = allowed_prefixes_provider
         self.command_timeout_s = command_timeout_s
         self.subagent_runner = subagent_runner
+        self._prior_done_step_titles = {
+            str(t).strip().lower() for t in (prior_done_step_titles or set()) if str(t).strip()
+        }
+        self._turn_steps_updated = False
 
     async def execute(self, name: str, args: dict[str, Any]) -> str:
         if self.mode == "plan" and name not in READONLY_TOOL_NAMES:
@@ -1531,7 +1536,7 @@ class ToolExecutor:
             return {"ok": False, "error": "'steps' debe ser una lista."}
         valid_statuses = {"pending", "in_progress", "done", "failed", "skipped"}
         cleaned: list[dict[str, str]] = []
-        for item in raw_steps[:10]:
+        for item in raw_steps:
             if not isinstance(item, dict):
                 continue
             title = str(item.get("title") or "").strip()[:120]
@@ -1541,6 +1546,22 @@ class ToolExecutor:
             if status not in valid_statuses:
                 status = "pending"
             cleaned.append({"title": title, "status": status})
+
+        # Evita que el primer update_steps de una nueva peticion herede pasos 'done' de turnos previos
+        if not self._turn_steps_updated and self._prior_done_step_titles:
+            non_inherited = [
+                it
+                for it in cleaned
+                if not (
+                    it["status"] == "done"
+                    and it["title"].strip().lower() in self._prior_done_step_titles
+                )
+            ]
+            if non_inherited:
+                cleaned = non_inherited
+
+        cleaned = cleaned[:10]
+        self._turn_steps_updated = True
 
         self.storage.update_session_steps(self.session_id, cleaned)
         await self.emit_event({"type": "task_steps_updated", "steps": cleaned})

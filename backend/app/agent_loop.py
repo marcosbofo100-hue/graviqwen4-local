@@ -452,7 +452,7 @@ def build_system_prefix(project_root: Path) -> str:
         "6. Al crear codigo nuevo, divide modulos grandes (>250 lineas) en archivos mas pequenos y modulares en lugar de una sola llamada enorme a `write_file`.\n"
         "7. Cuando la especificacion este clara, implementa directamente lo solicitado hasta completarlo y verificarlo; NO sugieras prompts de continuacion ni frases como 'Pideme: ...'.\n"
         "8. Las imagenes o capturas adjuntas son contexto visual para resolver la peticion escrita del usuario: no describas la captura paso a paso salvo que el usuario lo pida. Cuando repliques una UI larga dividida en franjas (`franja 1/N..N/N`), respeta textos, colores, bordes y jerarquia de cada seccion de arriba hacia abajo (trabajando por secciones modulares si es extensa). Si generas capturas de verificacion en disco, mide la altura real del documento antes de capturar y usa `inspect_image(path=...)` para validar; si el usuario menciona un adjunto previo no cargado ahora, usa `inspect_image(attachment_id=...)`.\n"
-        "9. En tareas no triviales (3 o mas pasos), llama a `update_steps` al inicio en paralelo con tus primeras herramientas (marcando el paso 1 en `in_progress`), conserva exactamente esos mismos titulos al ir cambiando su `status` en cada etapa (solo agrega un paso si surge un bloqueo real nuevo, sin reescribir ni borrar pasos ya en `done`) y marca todo `done` antes de tu respuesta final. En preguntas directas o de 1-2 pasos, omite `update_steps`.\n"
+        "9. En tareas no triviales (3 o mas pasos), llama a `update_steps` al inicio de cada nueva peticion en paralelo con tus primeras herramientas (crea un checklist NUEVO solo para la peticion actual con el paso 1 en `in_progress`, NUNCA arrastres pasos `done` de peticiones previas). Dentro del mismo turno, conserva exactamente esos titulos al ir cambiando su `status` (solo agrega un paso si surge un bloqueo real nuevo) y marca todo `done` antes de tu respuesta final. En preguntas directas o de 1-2 pasos, omite `update_steps`.\n"
         "10. Si al analizar la peticion y el codigo real detectas discrepancias, reglas de negocio ambiguas o multiples arquitecturas/flujos validos (que no deban adivinarse), llama a `ask_question` con 1 a 4 preguntas y opciones concretas (marcando la recomendada con `(Recomendada)`) antes de editar, y continua la tarea en cuanto el usuario responda. Si todo es inequivoco o trivial, actua sin preguntar.\n"
         "11. Si necesitas analisis numerico o multimedia en Python (cv2, ffprobe, JSON), ejecuta UN solo script completo que imprima todas las metricas juntas en lugar de multiples llamadas cortas y no dejes scripts temporales `_tmp_*` sin borrar en el proyecto. Antes de cerrar tu respuesta final, verifica sintaxis/tests y marca todos los pasos de `update_steps` como `done`.\n"
         "12. En modo Ejecutar, `run_subagent(..., mode='readonly')` esta disponible SOLO para aislar investigacion extensa o diagnosticos pesados (multiples modulos o scripts largos) exigiendo rutas, lineas, simbolos y cifras exactas; para tareas directas sobre 1-3 archivos actua directo, y aplica siempre tu mismo todas las ediciones de codigo."
@@ -1361,6 +1361,51 @@ class AgentOrchestrator:
                 for found_p in re.findall(r"\[Outline automatico:\s+([^\s(]+)\s+\(", cn):
                     prior_outlined_paths.add(found_p)
 
+            prev_session_steps = session.get("steps") or []
+            req_norm = (req.content or "").strip().lower().translate(str.maketrans("áéíóúüñ", "aeiouun"))
+            req_words = re.findall(r"[a-z0-9_]+", req_norm)
+            is_short_continue = (
+                bool(req_words)
+                and len(req_words) <= 3
+                and set(req_words).issubset(_AUTO_SIMPLE_CONTINUATIONS)
+            )
+            had_incomplete_prev_steps = any(
+                isinstance(s, dict) and s.get("status") in ("in_progress", "pending")
+                for s in prev_session_steps
+            )
+            is_checklist_continuation = is_short_continue and had_incomplete_prev_steps
+
+            prior_done_step_titles: set[str] = set()
+            if not is_checklist_continuation:
+                for st in prev_session_steps:
+                    if isinstance(st, dict) and str(st.get("status") or "").lower() == "done":
+                        t = str(st.get("title") or "").strip().lower()
+                        if t:
+                            prior_done_step_titles.add(t)
+                for pm in prior_msgs:
+                    for tc in pm.get("tool_calls") or []:
+                        if isinstance(tc, dict) and tc.get("function", {}).get("name") == "update_steps":
+                            try:
+                                parsed_sa = json.loads(tc["function"].get("arguments") or "{}")
+                            except (TypeError, ValueError):
+                                parsed_sa = {}
+                            for st in parsed_sa.get("steps") or []:
+                                if isinstance(st, dict) and str(st.get("status") or "").lower() == "done":
+                                    t = str(st.get("title") or "").strip().lower()
+                                    if t:
+                                        prior_done_step_titles.add(t)
+                comp_sum = str(session.get("compacted_summary") or "")
+                marker = "[Checklist activo del turno (conserva estos titulos exactos en `update_steps`)]:"
+                if marker in comp_sum:
+                    before_marker, after_marker = comp_sum.split(marker, 1)
+                    for m_title in re.findall(r"^\s*\d+\.\s+\[[^\]]+\]\s+(.+)$", after_marker, re.MULTILINE):
+                        t = m_title.strip().lower()
+                        if t:
+                            prior_done_step_titles.add(t)
+                    cleaned_sum = before_marker.rstrip()
+                    self.storage.update_session_settings(session_id, compacted_summary=cleaned_sum)
+                    session = {**session, "compacted_summary": cleaned_sum}
+
             user_context_note = await asyncio.to_thread(
                 self._build_turn_context_note,
                 mode=req.mode,
@@ -1424,6 +1469,7 @@ class AgentOrchestrator:
                 allowed_prefixes_provider=_allowed_prefixes_cb,
                 command_timeout_s=self.settings.command_timeout_s,
                 subagent_runner=_subagent_cb if req.mode in ("execute", "orchestrator") else None,
+                prior_done_step_titles=prior_done_step_titles,
             )
             if req.mode == "plan":
                 active_tools = PLAN_TOOLS_SCHEMA

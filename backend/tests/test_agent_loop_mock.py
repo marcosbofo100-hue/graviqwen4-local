@@ -3268,3 +3268,86 @@ def test_checklist_preserved_across_stale_reminder_and_compaction(tmp_path: Path
     assert "2. [in_progress] Paso B exacto" in reminder_text
 
 
+def test_new_turn_clears_prior_checklist_and_filters_inherited_done_steps(tmp_path: Path) -> None:
+    """Una nueva peticion limpia el checklist heredado del summary compactado y filtra pasos done de turnos previos."""
+    def tc(cid: str, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "id": cid,
+            "type": "function",
+            "function": {"name": name, "arguments": json.dumps(args)},
+        }
+
+    old_steps = [{"title": f"Paso viejo {i}", "status": "done"} for i in range(1, 9)]
+    new_steps = [
+        {"title": "Nuevo paso A", "status": "in_progress"},
+        {"title": "Nuevo paso B", "status": "pending"},
+        {"title": "Nuevo paso C", "status": "pending"},
+        {"title": "Nuevo paso D", "status": "pending"},
+    ]
+    fake = FakeLlamaClient(
+        [
+            # Turno 1: crea 8 pasos done y cierra
+            [
+                {
+                    "type": "done",
+                    "result": StreamResult(
+                        tool_calls=[tc("t1_st", "update_steps", {"steps": old_steps})],
+                        usage={"prompt_tokens": 100, "completion_tokens": 10},
+                    ),
+                }
+            ],
+            [{"type": "done", "result": StreamResult(content="Turno 1 listo.", usage={"prompt_tokens": 120, "completion_tokens": 5})}],
+            # Turno 2 (nueva peticion): modelo arrastra erróneamente 8 viejos done + 4 nuevos (12 items)
+            [
+                {
+                    "type": "done",
+                    "result": StreamResult(
+                        tool_calls=[tc("t2_st", "update_steps", {"steps": [*old_steps, *new_steps]})],
+                        usage={"prompt_tokens": 140, "completion_tokens": 10},
+                    ),
+                }
+            ],
+            [{"type": "done", "result": StreamResult(content="Turno 2 con checklist limpio.", usage={"prompt_tokens": 160, "completion_tokens": 5})}],
+        ]
+    )
+
+    ws, app = make_test_app(tmp_path, fake)
+    with TestClient(app) as client:
+        proj = client.post("/api/projects", json={"root_path": str(ws)}).json()
+        sess = client.post(f"/api/projects/{proj['id']}/sessions", json={"mode": "execute"}).json()
+
+        r1 = client.post(
+            f"/api/sessions/{sess['id']}/messages",
+            json={"content": "Primera tarea larga", "mode": "execute"},
+        )
+        assert r1.status_code == 200
+
+        # Simula compacted_summary con bloque heredado de Turno 1 en DB antes de Turno 2
+        app.state.storage.update_session_settings(
+            sess["id"],
+            compacted_summary=(
+                "Resumen previo.\n\n"
+                "[Checklist activo del turno (conserva estos titulos exactos en `update_steps`)]:\n"
+                "1. [done] Paso viejo 1"
+            ),
+        )
+
+        r2 = client.post(
+            f"/api/sessions/{sess['id']}/messages",
+            json={"content": "Ahora haz una tarea completamente nueva sin musica", "mode": "execute"},
+        )
+        assert r2.status_code == 200
+        assert r2.json()["message"]["content"] == "Turno 2 con checklist limpio."
+
+        detail = client.get(f"/api/sessions/{sess['id']}").json()
+
+    # Turno 2 no debe ver el bloque [Checklist activo del turno...] heredado en compacted_summary
+    t2_msgs_text = "\n".join(str(m.get("content") or "") for m in fake.calls[2]["messages"])
+    assert "[Checklist activo del turno" not in t2_msgs_text
+    assert "[Checklist activo del turno" not in (detail["session"].get("compacted_summary") or "")
+
+    # Solo deben conservarse los 4 pasos nuevos (sin truncar C y D ni mostrar los 8 viejos)
+    assert detail["session"]["steps"] == new_steps
+
+
+
