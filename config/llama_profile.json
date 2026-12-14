@@ -1,15 +1,18 @@
 {
   "llama_server_exe": "C:\\tools\\llama.cpp\\llama-server.exe",
-  "model_path": "C:\\models\\qwen4\\UD-IQ3_XXS\\Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf",
+  "model_path": "C:\\models\\qwen4\\UD-Q6_K_XL\\Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf",
   "mmproj_path": "C:\\models\\qwen4\\mmproj-F16.gguf",
   "host": "127.0.0.1",
   "port": 8080,
-  "ctx_size": 32768,
+  "ctx_size": 65536,
   "parallel": 1,
   "n_gpu_layers": 99,
-  "n_cpu_moe": 28,
-  "load_mode": "mmap",
-  "lazy_mode": "on",
+  "n_cpu_moe": 27,
+  "threads": 6,
+  "cache_type_k": "q8_0",
+  "cache_type_v": "q8_0",
+  "load_mode": "none",
+  "lazy_mode": "off",
   "override_tensor": "per_layer_token_embd=CPU",
   "flash_attn": "on",
   "mtp_enabled": false,
@@ -23,19 +26,20 @@
     "total_mib": 16303
   },
   "baseline_ram": {
-    "total_gb": 31.76,
-    "used_gb": 12.66,
-    "available_gb": 19.1
+    "total_gb": 61.64,
+    "used_gb": 43.64,
+    "available_gb": 18.0
   },
   "calibration_selected": {
-    "n_cpu_moe": 28,
+    "n_cpu_moe": 25,
+    "load_mode": "none",
     "ok": true,
-    "peak_vram_used_mib": 13699,
-    "min_vram_free_mib": 2297,
-    "min_ram_avail_gb": 6.67,
-    "prompt_tps": 51.21,
-    "gen_tps": 54.85,
-    "log": "C:\\Users\\educa\\Documents\\qwen4\\logs\\calibrate_ncmoe_28.log"
+    "peak_vram_used_mib": 13864,
+    "min_vram_free_mib": 2132,
+    "min_ram_avail_gb": 35.85,
+    "prompt_tps": 1304.5,
+    "gen_tps": 59.27,
+    "log": "logs/bench_q4km_25_none.log"
   },
   "calibration_all": [
     {
@@ -58,5 +62,6 @@
       "gen_tps": 54.85,
       "log": "logs/calibrate_ncmoe_28.log"
     }
-  ]
+  ],
+  "active_model_name": "Qwen4-35B-A3B-UD-Q6_K_XL"
 }

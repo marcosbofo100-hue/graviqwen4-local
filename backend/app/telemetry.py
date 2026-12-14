@@ -1,9 +1,12 @@
-"""Recoleccion de telemetria local: VRAM (nvidia-smi), RAM (psutil) y salud de llama-server."""
+"""Recoleccion de telemetria local: VRAM (NVML/nvidia-smi), RAM (psutil) y salud de llama-server."""
 
 from __future__ import annotations
 
 import asyncio
 import subprocess
+import threading
+import time
+from typing import Any
 
 import psutil
 
@@ -11,8 +14,50 @@ from .config import Settings
 from .llm_client import LlamaClient
 from .models import TelemetryOut
 
+_GPU_CACHE_TTL_S = 8.0
+_NVML_CACHE_TTL_S = 1.5
+_gpu_cache_ts: float = 0.0
+_gpu_cache_val: tuple[int | None, int | None, int | None] = (None, None, None)
 
-def _query_nvidia_smi() -> tuple[int | None, int | None, int | None]:
+_nvml_lock = threading.Lock()
+_nvml_handle: Any = None
+_nvml_failed = False
+
+
+def _query_nvml() -> tuple[int, int, int] | None:
+    """Consulta VRAM en memoria (<1 ms) mediante nvidia-ml-py sin lanzar subprocesos."""
+    global _nvml_handle, _nvml_failed
+    if _nvml_failed:
+        return None
+    try:
+        import pynvml
+
+        with _nvml_lock:
+            if _nvml_handle is None:
+                pynvml.nvmlInit()
+                _nvml_handle = pynvml.nvmlDeviceGetHandleByIndex(0)
+            info = pynvml.nvmlDeviceGetMemoryInfo(_nvml_handle)
+        mib = 1024 * 1024
+        return (int(info.used // mib), int(info.free // mib), int(info.total // mib))
+    except Exception:
+        _nvml_failed = True
+        return None
+
+
+def _query_gpu_memory() -> tuple[int | None, int | None, int | None]:
+    global _gpu_cache_ts, _gpu_cache_val
+    now = time.monotonic()
+
+    nvml_cached_ttl = _NVML_CACHE_TTL_S if (_nvml_handle is not None and not _nvml_failed) else _GPU_CACHE_TTL_S
+    if now - _gpu_cache_ts < nvml_cached_ttl and _gpu_cache_val != (None, None, None):
+        return _gpu_cache_val
+
+    nvml_res = _query_nvml()
+    if nvml_res is not None:
+        _gpu_cache_val = nvml_res
+        _gpu_cache_ts = now
+        return _gpu_cache_val
+
     try:
         out = subprocess.check_output(
             [
@@ -24,9 +69,11 @@ def _query_nvidia_smi() -> tuple[int | None, int | None, int | None]:
             timeout=5,
         ).strip()
         used, free, total = [int(x.strip()) for x in out.splitlines()[0].split(",")]
-        return used, free, total
+        _gpu_cache_val = (used, free, total)
+        _gpu_cache_ts = now
+        return _gpu_cache_val
     except (OSError, subprocess.SubprocessError, ValueError, IndexError):
-        return None, None, None
+        return _gpu_cache_val if _gpu_cache_ts > 0 else (None, None, None)
 
 
 async def collect_telemetry(settings: Settings, llama_client: LlamaClient) -> TelemetryOut:
@@ -34,7 +81,7 @@ async def collect_telemetry(settings: Settings, llama_client: LlamaClient) -> Te
     health, slots, gpu_mem = await asyncio.gather(
         llama_client.health(),
         llama_client.slots_status(),
-        asyncio.to_thread(_query_nvidia_smi),
+        asyncio.to_thread(_query_gpu_memory),
     )
     vm = psutil.virtual_memory()
     gb = 1024**3

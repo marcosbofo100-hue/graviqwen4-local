@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -172,3 +173,661 @@ def test_clean_child_env_strips_backend_venv_and_exposes_system_pip(tmp_path: Pa
     code, out, err = execute_powershell_command(tmp_path, ".", "python -m pip --version", timeout_s=20)
     assert code == 0, f"pip fallo: {err}"
     assert "pip" in out.lower()
+
+
+def test_execute_powershell_does_not_hang_on_background_child(tmp_path: Path) -> None:
+    """Regresion: Start-Process no debe bloquear execute_powershell_command esperando pipes heredados."""
+    import time
+    from app.tools import execute_powershell_command
+
+    cmd = (
+        "Start-Process -FilePath 'powershell' -ArgumentList '-NoProfile','-Command','Start-Sleep -Seconds 12' "
+        "-WindowStyle Hidden; Write-Output 'SPAWNED_OK'"
+    )
+    t0 = time.monotonic()
+    code, out, err = execute_powershell_command(tmp_path, ".", cmd, timeout_s=8)
+    elapsed = time.monotonic() - t0
+    assert code == 0, f"Fallo inesperado: {err}"
+    assert "SPAWNED_OK" in out
+    assert elapsed < 6.0, f"Tardo {elapsed:.2f}s; se quedo esperando al proceso hijo"
+
+
+def test_execute_powershell_enforces_timeout_cleanly(tmp_path: Path) -> None:
+    from app.tools import execute_powershell_command
+
+    code, _out, err = execute_powershell_command(tmp_path, ".", "Start-Sleep -Seconds 10", timeout_s=1)
+    assert code == -1
+    assert "Timeout" in err
+
+
+def test_tool_diff_stats_and_command_summary(tmp_path: Path) -> None:
+    """Verifica metadatos existed_before/additions/deletions y summary de run_command."""
+    _ws, st, proj, sess, _ap, events, _ex = make_executor(tmp_path)
+    from app.tools import ToolExecutor
+
+    ex_auto = ToolExecutor(
+        project_root=tmp_path,
+        project_id=proj["id"],
+        session_id=sess["id"],
+        storage=st,
+        approvals=_ap,
+        emit_event=lambda ev: _collect(events, ev),
+        diff_policy="auto",
+    )
+
+    async def _collect(lst: list[dict], ev: dict) -> None:
+        lst.append(ev)
+
+    created = json.loads(
+        asyncio.run(ex_auto.execute("write_file", {"path": "nuevo.ts", "content": "a\nb\nc\n"}))
+    )
+    assert created["ok"] is True
+    assert created["existed_before"] is False
+    assert created["additions"] == 3
+    assert created["deletions"] == 0
+
+    edited = json.loads(
+        asyncio.run(ex_auto.execute("edit_file", {"path": "nuevo.ts", "target": "b\n", "replacement": "B1\nB2\n"}))
+    )
+    assert edited["ok"] is True
+    assert edited["existed_before"] is True
+    assert edited["additions"] == 2
+    assert edited["deletions"] == 1
+
+    cmd_res = json.loads(
+        asyncio.run(
+            ex_auto.execute(
+                "run_command",
+                {"command": "python --version", "summary": "Consultar version de Python"},
+            )
+        )
+    )
+    assert cmd_res["ok"] is True
+    assert cmd_res["command"] == "python --version"
+    assert cmd_res["summary"] == "Consultar version de Python"
+
+
+def test_git_single_subprocess_status_and_list_all_files(tmp_path: Path) -> None:
+    """Verifica git_status_summary, git_changes_summary y list_all_files."""
+    import subprocess
+    from app.workspace import git_changes_summary, git_status_summary, list_all_files
+
+    assert git_status_summary(tmp_path)["is_git_repo"] is False
+    assert git_changes_summary(tmp_path)["changes"] == []
+
+    subprocess.run(["git", "-C", str(tmp_path), "init"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(tmp_path), "config", "user.email", "test@example.com"], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "config", "user.name", "Test"], check=True)
+
+    (tmp_path / ".gitignore").write_text(".venv/\n", encoding="utf-8")
+    (tmp_path / "app.py").write_text("print(1)\n", encoding="utf-8")
+    (tmp_path / ".venv").mkdir()
+    (tmp_path / ".venv" / "ignored.py").write_text("x = 1\n", encoding="utf-8")
+
+    st_summary = git_status_summary(tmp_path)
+    assert st_summary["is_git_repo"] is True
+    assert st_summary["dirty_count"] == 2
+
+    ch_summary = git_changes_summary(tmp_path)
+    assert ch_summary["is_git_repo"] is True
+    assert ch_summary["changes"] == [
+        {"path": ".gitignore", "status": "U"},
+        {"path": "app.py", "status": "U"},
+    ]
+
+    listed = list_all_files(tmp_path)
+    assert listed == [".gitignore", "app.py"]
+
+
+def test_edit_file_multi_edits_and_find_files_skips_ignored(tmp_path: Path) -> None:
+    """Verifica edits multiples atomicos en edit_file y poda de IGNORED_DIRS en find_files."""
+    _ws, st, proj, sess, ap, events, _ex = make_executor(tmp_path)
+    from app.tools import ToolExecutor
+
+    async def _collect(lst: list[dict], ev: dict) -> None:
+        lst.append(ev)
+
+    ex_auto = ToolExecutor(
+        project_root=tmp_path,
+        project_id=proj["id"],
+        session_id=sess["id"],
+        storage=st,
+        approvals=ap,
+        emit_event=lambda ev: _collect(events, ev),
+        diff_policy="auto",
+    )
+
+    (tmp_path / "demo.py").write_text("alpha = 1\nbeta = 2\ngamma = 3\n", encoding="utf-8")
+    (tmp_path / "node_modules").mkdir()
+    (tmp_path / "node_modules" / "pkg.py").write_text("x = 1\n", encoding="utf-8")
+
+    found = json.loads(asyncio.run(ex_auto.execute("find_files", {"pattern": "*.py"})))
+    assert found["ok"] is True
+    assert found["files"] == ["demo.py"]
+
+    multi = json.loads(
+        asyncio.run(
+            ex_auto.execute(
+                "edit_file",
+                {
+                    "path": "demo.py",
+                    "edits": [
+                        {"target": "alpha = 1", "replacement": "alpha = 10"},
+                        {"target": "gamma = 3", "replacement": "gamma = 30"},
+                    ],
+                },
+            )
+        )
+    )
+    assert multi["ok"] is True
+    assert multi["additions"] == 2
+    assert multi["deletions"] == 2
+    assert (tmp_path / "demo.py").read_text(encoding="utf-8") == "alpha = 10\nbeta = 2\ngamma = 30\n"
+
+
+def test_list_children_scandir_and_rules_mtime_cache(tmp_path: Path) -> None:
+    """Verifica has_children con scandir (ignorando .venv), find_matching_file y cache de AGENTS.md."""
+    from app.workspace import find_matching_file, list_directory_children, read_project_rules
+
+    (tmp_path / "only_ignored").mkdir()
+    (tmp_path / "only_ignored" / ".venv").mkdir()
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "widget.tsx").write_text("export const W = 1;\n", encoding="utf-8")
+
+    children = list_directory_children(tmp_path, ".")
+    by_name = {c["name"]: c for c in children}
+    assert by_name["only_ignored"]["has_children"] is False
+    assert by_name["src"]["has_children"] is True
+    assert find_matching_file(tmp_path, "widget.tsx") == "src/widget.tsx"
+
+    agents = tmp_path / "AGENTS.md"
+    assert read_project_rules(tmp_path) == ""
+    agents.write_text("Regla v1", encoding="utf-8")
+    assert read_project_rules(tmp_path) == "Regla v1"
+    agents.write_text("Regla v2 actualizada", encoding="utf-8")
+    assert read_project_rules(tmp_path) == "Regla v2 actualizada"
+
+
+def test_execute_powershell_streams_output_live(tmp_path: Path) -> None:
+    """execute_powershell_command debe entregar fragmentos por on_output conforme aparecen."""
+    from app.tools import execute_powershell_command
+
+    streamed: list[tuple[str, str]] = []
+    code, out, _err = execute_powershell_command(
+        tmp_path,
+        ".",
+        "Write-Output 'LINE_ONE'; Start-Sleep -Milliseconds 350; Write-Output 'LINE_TWO'",
+        timeout_s=10,
+        on_output=lambda s, chunk: streamed.append((s, chunk)),
+    )
+    assert code == 0
+    assert "LINE_ONE" in out and "LINE_TWO" in out
+    combined = "".join(c for s, c in streamed if s == "stdout")
+    assert "LINE_ONE" in combined and "LINE_TWO" in combined
+    assert len(streamed) >= 2
+
+
+def test_syntax_warning_and_git_internal_guard(tmp_path: Path) -> None:
+    """Verifica syntax_warning tras editar .py/.json y bloqueo de escrituras dentro de .git."""
+    _ws, st, proj, sess, ap, events, _ex = make_executor(tmp_path)
+    from app.tools import ToolExecutor
+
+    async def _collect(lst: list[dict], ev: dict) -> None:
+        lst.append(ev)
+
+    ex_auto = ToolExecutor(
+        project_root=tmp_path,
+        project_id=proj["id"],
+        session_id=sess["id"],
+        storage=st,
+        approvals=ap,
+        emit_event=lambda ev: _collect(events, ev),
+        diff_policy="auto",
+    )
+
+    bad_py = json.loads(
+        asyncio.run(ex_auto.execute("write_file", {"path": "broken.py", "content": "def f(:\n    pass\n"}))
+    )
+    assert bad_py["ok"] is True
+    assert "Error de sintaxis Python" in bad_py["syntax_warning"]
+
+    good_py = json.loads(
+        asyncio.run(ex_auto.execute("write_file", {"path": "ok.py", "content": "def f():\n    return 1\n"}))
+    )
+    assert good_py["ok"] is True
+    assert "syntax_warning" not in good_py
+
+    bad_json = json.loads(
+        asyncio.run(ex_auto.execute("write_file", {"path": "cfg.json", "content": "{bad"}))
+    )
+    assert "JSON invalido" in bad_json["syntax_warning"]
+
+    (tmp_path / ".git").mkdir()
+    git_block = json.loads(
+        asyncio.run(ex_auto.execute("write_file", {"path": ".git/config", "content": "hack"}))
+    )
+    assert git_block["ok"] is False
+    assert ".git" in git_block["error"]
+
+
+async def test_ask_question_tool_resolves_and_cancels(tmp_path: Path) -> None:
+    """Verifica pausa interactiva de ask_question, resolucion con respuestas y cancelacion."""
+    _ws, st, proj, sess, ap, events, _ex = make_executor(tmp_path)
+    from app.tools import ToolExecutor
+
+    ex_plan = ToolExecutor(
+        project_root=tmp_path,
+        project_id=proj["id"],
+        session_id=sess["id"],
+        storage=st,
+        approvals=ap,
+        emit_event=lambda ev: _collect(events, ev),
+        mode="plan",
+    )
+
+    async def _collect(lst: list[dict], ev: dict) -> None:
+        lst.append(ev)
+
+    args = {
+        "questions": [
+            {
+                "question": "Como prefieres validar el campo?",
+                "options": ["(Recomendada) Estricto", "Flexible"],
+                "is_multi_select": False,
+            }
+        ]
+    }
+    task = asyncio.create_task(ex_plan.execute("ask_question", args))
+    await asyncio.sleep(0.02)
+
+    req_ev = next((e for e in events if e.get("type") == "user_question_required"), None)
+    assert req_ev is not None
+    q_id = req_ev["question"]["id"]
+    assert len(req_ev["question"]["questions"]) == 1
+
+    ok = ap.resolve_question(
+        q_id,
+        {
+            "cancelled": False,
+            "answers": [
+                {
+                    "question": "Como prefieres validar el campo?",
+                    "selected": ["(Recomendada) Estricto"],
+                    "custom_text": "",
+                }
+            ],
+        },
+    )
+    assert ok is True
+
+    res = json.loads(await task)
+    assert res["ok"] is True
+    assert res["answers"][0]["selected"] == ["(Recomendada) Estricto"]
+    assert any(e.get("type") == "user_question_resolved" and e.get("question_id") == q_id for e in events)
+
+    # Cancelacion via cancel_all debe desbloquear limpiamente
+    events.clear()
+    task_cancel = asyncio.create_task(ex_plan.execute("ask_question", args))
+    await asyncio.sleep(0.02)
+    ap.cancel_all()
+    res_cancel = json.loads(await task_cancel)
+    assert res_cancel["ok"] is False
+    assert res_cancel["cancelled"] is True
+
+
+def test_tools_preserve_lf_and_crlf_line_endings(tmp_path: Path) -> None:
+    """Verifica preservacion exacta de saltos LF y CRLF en Windows."""
+    _ws, st, proj, sess, ap, events, _ex = make_executor(tmp_path)
+    from app.tools import ToolExecutor
+
+    async def _collect(lst: list[dict], ev: dict) -> None:
+        lst.append(ev)
+
+    ex_auto = ToolExecutor(
+        project_root=tmp_path,
+        project_id=proj["id"],
+        session_id=sess["id"],
+        storage=st,
+        approvals=ap,
+        emit_event=lambda ev: _collect(events, ev),
+        diff_policy="auto",
+    )
+
+    lf_file = tmp_path / "unix.ts"
+    lf_file.write_bytes(b"const a = 1;\nconst b = 2;\n")
+    r1 = json.loads(
+        asyncio.run(
+            ex_auto.execute(
+                "edit_file",
+                {"path": "unix.ts", "target": "const b = 2;\n", "replacement": "const b = 99;\n"},
+            )
+        )
+    )
+    assert r1["ok"] is True
+    raw_lf = lf_file.read_bytes()
+    assert b"\r\n" not in raw_lf
+    assert raw_lf == b"const a = 1;\nconst b = 99;\n"
+
+    crlf_file = tmp_path / "win.ps1"
+    crlf_file.write_bytes(b"$a = 1\r\n$b = 2\r\n")
+    r2 = json.loads(
+        asyncio.run(
+            ex_auto.execute(
+                "edit_file",
+                {"path": "win.ps1", "target": "$a = 1\n$b = 2\n", "replacement": "$a = 1\n$b = 3\n"},
+            )
+        )
+    )
+    assert r2["ok"] is True
+    assert crlf_file.read_bytes() == b"$a = 1\r\n$b = 3\r\n"
+
+
+def test_read_file_rejects_binary_and_listing_reports_truncated(tmp_path: Path) -> None:
+    """Verifica rechazo de binarios en read_file y flag truncated en list_dir/find_files."""
+    ws, _st, _proj, _sess, _ap, _events, ex = make_executor(tmp_path)
+
+    (ws / "img.bin").write_bytes(b"\x89PNG\r\n\x1a\n\x00\x01\x02")
+    res_bin = json.loads(asyncio.run(ex.execute("read_file", {"path": "img.bin"})))
+    assert res_bin["ok"] is False
+    assert "binario" in res_bin["error"]
+
+    many_dir = ws / "many"
+    many_dir.mkdir()
+    for i in range(205):
+        (many_dir / f"f_{i:03d}.txt").write_text("x", encoding="utf-8")
+
+    listed = json.loads(asyncio.run(ex.execute("list_dir", {"path": "many"})))
+    assert listed["ok"] is True
+    assert len(listed["entries"]) == 200
+    assert listed["truncated"] is True
+
+    found = json.loads(asyncio.run(ex.execute("find_files", {"pattern": "*.txt", "path": "many"})))
+    assert found["ok"] is True
+    assert found["count"] == 200
+    assert found["truncated"] is True
+
+
+def test_grep_filters_edit_hint_and_reversible_delete_file(tmp_path: Path) -> None:
+    """Verifica filtros en grep_search, pista en edit_file y delete_file reversible."""
+    _ws, st, proj, sess, ap, events, _ex = make_executor(tmp_path)
+    from app.tools import ToolExecutor, revert_diff_on_disk
+
+    async def _collect(lst: list[dict], ev: dict) -> None:
+        lst.append(ev)
+
+    ex_auto = ToolExecutor(
+        project_root=tmp_path,
+        project_id=proj["id"],
+        session_id=sess["id"],
+        storage=st,
+        approvals=ap,
+        emit_event=lambda ev: _collect(events, ev),
+        diff_policy="auto",
+    )
+
+    py_file = tmp_path / "mod.py"
+    py_file.write_bytes(b"def demo():\n    call_fn(arg)\n")
+    (tmp_path / "notes.txt").write_text("CALL_FN(arg)\n", encoding="utf-8")
+
+    g_res = json.loads(
+        asyncio.run(
+            ex_auto.execute(
+                "grep_search",
+                {"query": "CALL_FN(arg)", "glob": "*.py", "case_sensitive": False, "fixed_strings": True},
+            )
+        )
+    )
+    assert g_res["ok"] is True
+    assert g_res["matches"] == 1
+    assert "mod.py:2:" in g_res["output"]
+
+    bad_edit = json.loads(
+        asyncio.run(
+            ex_auto.execute(
+                "edit_file",
+                {"path": "mod.py", "target": "call_fn(arg)  # typo", "replacement": "x"},
+            )
+        )
+    )
+    assert bad_edit["ok"] is False
+    assert "L2" in bad_edit["error"]
+
+    del_res = json.loads(asyncio.run(ex_auto.execute("delete_file", {"path": "mod.py"})))
+    assert del_res["ok"] is True
+    assert del_res["deleted"] is True
+    assert not py_file.exists()
+
+    revert_diff_on_disk(st, tmp_path, del_res["diff_id"])
+    assert py_file.exists()
+    assert py_file.read_bytes() == b"def demo():\n    call_fn(arg)\n"
+
+
+def test_qwen4_artifacts_visible_and_openable(tmp_path: Path) -> None:
+    """Verifica visibilidad de .qwen4/artifacts en arbol/listado y resolucion desde SQLite."""
+    from app.workspace import find_matching_file, list_all_files, list_directory_children
+
+    ws, st, proj, sess, _ap, _events, _ex = make_executor(tmp_path)
+    art_dir = ws / ".qwen4" / "artifacts"
+    art_dir.mkdir(parents=True, exist_ok=True)
+    (art_dir / "plan.md").write_text("# Plan\nPaso 1\n", encoding="utf-8")
+
+    root_entries = list_directory_children(ws, ".")
+    assert any(e["name"] == ".qwen4" and e["is_dir"] for e in root_entries)
+    assert ".qwen4/artifacts/plan.md" in list_all_files(ws)
+    assert find_matching_file(ws, ".qwen4/artifacts/plan.md") == ".qwen4/artifacts/plan.md"
+    assert find_matching_file(ws, "plan.md") == ".qwen4/artifacts/plan.md"
+
+    st.save_artifact(
+        session_id=sess["id"],
+        project_id=proj["id"],
+        filename="solo_db.md",
+        title="Solo DB",
+        content="# Guardado en SQLite",
+    )
+    found_art = st.find_artifact_by_filename(proj["id"], ".qwen4/artifacts/solo_db.md")
+    assert found_art is not None
+    assert found_art["content"] == "# Guardado en SQLite"
+
+
+def test_pty_bridge_session_and_shell_resolution(tmp_path: Path) -> None:
+    """Verifica resolucion de shell, ciclo de vida ConPTY real y redimensionado."""
+    import time
+    from app.pty_bridge import PtySession, _resolve_shell_cmd
+
+    ps_cmd = _resolve_shell_cmd("powershell")
+    assert len(ps_cmd) >= 1 and "powershell" in ps_cmd[0].lower()
+    cmd_exe = _resolve_shell_cmd("cmd")
+    assert len(cmd_exe) == 1 and "cmd" in cmd_exe[0].lower()
+
+    session = PtySession(shell="cmd", cwd=str(tmp_path), cols=100, rows=28)
+    session.start()
+    try:
+        session.resize(110, 32)
+        session.write_input("echo PTY_TEST_OK\r\n")
+        collected = ""
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline and "PTY_TEST_OK" not in collected:
+            chunk = session.read_chunk()
+            if chunk:
+                collected += chunk
+            else:
+                time.sleep(0.05)
+        assert "PTY_TEST_OK" in collected
+    finally:
+        session.stop()
+
+
+def test_smart_command_guard_and_policies(tmp_path: Path) -> None:
+    """Verifica clasificador de riesgo estilo Antigravity, prefijos permitidos y limites de proyecto."""
+    from app.command_guard import classify_command, should_auto_approve
+
+    ws = tmp_path / "proj"
+    ws.mkdir()
+
+    # 1. Comandos de verificacion y compilacion encadenados dentro del proyecto
+    c_tsc = classify_command("Set-Location frontend; npx tsc --noEmit", ws, ws)
+    assert c_tsc.risk_level == "workspace_check"
+    assert should_auto_approve(c_tsc, command_policy="smart") is True
+    assert should_auto_approve(c_tsc, command_policy="strict") is False
+
+    c_pipe = classify_command("Get-ChildItem | Select-Object Name", ws, ws)
+    assert c_pipe.risk_level == "workspace_check"
+    assert should_auto_approve(c_pipe, command_policy="smart") is True
+
+    c_ff = classify_command("ffprobe -v quiet -show_streams clip.mp4", ws, ws)
+    assert c_ff.risk_level == "workspace_check"
+    assert should_auto_approve(c_ff, command_policy="smart") is True
+
+    # 2. Destructivos: nunca auto-aprobados en ninguna politica
+    for bad_cmd in ("Remove-Item -Recurse src", "git reset --hard", "git push --force"):
+        c_bad = classify_command(bad_cmd, ws, ws, allowed_prefixes=["Remove-Item", "git"])
+        assert c_bad.risk_level == "destructive"
+        assert c_bad.suggested_prefix is None
+        assert should_auto_approve(c_bad, command_policy="smart") is False
+        assert should_auto_approve(c_bad, command_policy="workspace_auto") is False
+
+    # 3. Fuera del proyecto: nunca auto-aprobados
+    for ext_cmd in (
+        r"Get-Content C:\Windows\win.ini",
+        r'python -c "open(r\"C:\Windows\win.ini\").read()"',
+        r"Set-Location ..\..",
+    ):
+        c_ext = classify_command(ext_cmd, ws, ws, allowed_prefixes=["Get-Content", "python"])
+        assert c_ext.risk_level == "outside_project"
+        assert c_ext.suggested_prefix is None
+        assert should_auto_approve(c_ext, command_policy="smart") is False
+        assert should_auto_approve(c_ext, command_policy="workspace_auto") is False
+
+    # 4. Sensibles dentro del proyecto: piden confirmacion en smart, salvo allowlist o workspace_auto
+    c_py = classify_command('python -X utf8 -c "print(123)"', ws, ws)
+    assert c_py.risk_level == "sensitive"
+    assert c_py.suggested_prefix == "python"
+    assert should_auto_approve(c_py, command_policy="smart") is False
+    assert should_auto_approve(c_py, command_policy="workspace_auto") is True
+
+    c_py_allow = classify_command('python -X utf8 -c "print(123)"', ws, ws, allowed_prefixes=["python"])
+    assert c_py_allow.risk_level == "allowlisted"
+    assert should_auto_approve(c_py_allow, command_policy="smart") is True
+
+
+def test_protected_process_kill_shield_and_url_not_outside(tmp_path: Path) -> None:
+    """Verifica escudo contra cierre del backend/LLM y evita falso positivo de URLs http:// en outside_project."""
+    from app.command_guard import check_protected_process_kill, classify_command
+
+    ws = tmp_path / "proj"
+    ws.mkdir()
+
+    # 1. PID del propio backend o protegido (unico o en lista separada por comas / array) -> bloqueado inmediatamente
+    my_pid = os.getpid()
+    block_self = check_protected_process_kill(f"Get-Content a.log; Stop-Process -Id {my_pid} -Force")
+    assert block_self is not None and str(my_pid) in block_self
+    block_comma = check_protected_process_kill(f"Stop-Process -Id 21540,{my_pid} -Force")
+    assert block_comma is not None and str(my_pid) in block_comma
+    block_arr = check_protected_process_kill(f"Stop-Process -Id @(21540, {my_pid}) -Force")
+    assert block_arr is not None and str(my_pid) in block_arr
+
+    # 2. Nombre generico python / llama-server o pipe Get-Process | Stop-Process sin CommandLine -> bloqueado
+    assert check_protected_process_kill("Stop-Process -Name python -Force") is not None
+    assert check_protected_process_kill("taskkill /IM python.exe /F") is not None
+    assert check_protected_process_kill("Get-Process python | Stop-Process -Force") is not None
+
+    # 3. PID ajeno no protegido -> permitido para flujo de aprobacion normal (no bloqueado por escudo)
+    assert check_protected_process_kill("Stop-Process -Id 99999991 -Force", protected_pids={my_pid}) is None
+
+    # 4. URL localhost http://127.0.0.1:8188 NO debe marcarse como ruta de disco fuera del proyecto
+    c_url = classify_command("(Invoke-RestMethod http://127.0.0.1:8188/queue).queue_running.Count", ws, ws)
+    assert c_url.risk_level == "sensitive"
+    assert "p://" not in c_url.reason
+
+
+def test_file_outline_and_large_write_file_guard(tmp_path: Path) -> None:
+    """file_outline extrae simbolos con lineas y write_file protege archivos existentes grandes (>200 lineas)."""
+    ws, st, proj, sess, ap, events, _ex = make_executor(tmp_path)
+    from app.tools import ToolExecutor
+
+    async def _collect(lst: list[dict], ev: dict) -> None:
+        lst.append(ev)
+
+    ex_auto = ToolExecutor(
+        project_root=ws,
+        project_id=proj["id"],
+        session_id=sess["id"],
+        storage=st,
+        approvals=ap,
+        emit_event=lambda ev: _collect(events, ev),
+        diff_policy="auto",
+    )
+
+    py_src = "\n".join(
+        [
+            "class Service:",
+            "    async def run(self):",
+            "        return 1",
+            "",
+            "def helper():",
+            "    return 2",
+        ]
+    )
+    (ws / "service.py").write_text(py_src + "\n", encoding="utf-8")
+
+    tsx_src = "\n".join(
+        [
+            "export interface Props { title: string }",
+            "export const HeroSection = memo(function HeroSection() {",
+            "  return <div />;",
+            "});",
+        ]
+    )
+    (ws / "Hero.tsx").write_text(tsx_src + "\n", encoding="utf-8")
+
+    big_lines = "\n".join(f"line_{i} = {i}" for i in range(1, 240))
+    (ws / "large_mod.py").write_text(big_lines + "\n", encoding="utf-8")
+
+    out_py = json.loads(asyncio.run(ex_auto.execute("file_outline", {"path": "service.py"})))
+    assert out_py["ok"] is True
+    assert "class Service" in out_py["outline"]
+    assert "async def Service.run()" in out_py["outline"]
+    assert "def helper()" in out_py["outline"]
+
+    out_tsx = json.loads(asyncio.run(ex_auto.execute("file_outline", {"path": "Hero.tsx"})))
+    assert out_tsx["ok"] is True
+    assert "L1: export interface Props" in out_tsx["outline"]
+    assert "L2: export const HeroSection" in out_tsx["outline"]
+
+    blocked = json.loads(
+        asyncio.run(ex_auto.execute("write_file", {"path": "large_mod.py", "content": "solo = 1\n"}))
+    )
+    assert blocked["ok"] is False
+    assert "edit_file" in blocked["error"]
+    assert (ws / "large_mod.py").read_text(encoding="utf-8").count("\n") >= 239
+
+    allowed_small = json.loads(
+        asyncio.run(ex_auto.execute("write_file", {"path": "Hero.tsx", "content": "export const A = 1;\n"}))
+    )
+    assert allowed_small["ok"] is True
+
+
+async def test_approval_manager_cancel_session_isolated_and_compact_large_diff(tmp_path: Path) -> None:
+    """cancel_session solo cancela futures de su sesion y _apply_or_ask_diff compacta diffs largos al LLM."""
+    from app.approvals import ApprovalManager
+
+    ap = ApprovalManager()
+    t1 = asyncio.create_task(ap.wait_for_command("c1", timeout_s=10.0, session_id="s1"))
+    t2 = asyncio.create_task(ap.wait_for_command("c2", timeout_s=10.0, session_id="s2"))
+    await asyncio.sleep(0.02)
+
+    ap.cancel_session("s1")
+    assert await t1 is False
+    assert ap.resolve_command("c2", True) is True
+    assert await t2 is True
+
+    ws, st, proj, sess, _ap2, _ev, _ex = make_executor(tmp_path, diff_policy="auto")
+    big_new = "\n".join(f"const row_{i} = 'valor_{i}_relleno';" for i in range(1, 90)) + "\n"
+    res = json.loads(await _ex.execute("write_file", {"path": "many_lines.ts", "content": big_new}))
+    assert res["ok"] is True
+    assert "diff" not in res
+    assert "diff_summary" in res
+    # El diff completo sigue guardado en SQLite para el UI
+    stored_diffs = st.list_diffs(sess["id"])
+    assert len(stored_diffs) == 1
+    assert "row_80" in stored_diffs[0]["diff_text"]

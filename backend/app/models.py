@@ -7,9 +7,17 @@ from pydantic import BaseModel, Field
 
 
 ReasoningEffort = Literal["off", "low", "high", "xhigh"]
-AgentMode = Literal["plan", "execute"]
+AgentMode = Literal["plan", "execute", "orchestrator"]
 DiffPolicy = Literal["ask", "auto"]
 DecisionType = Literal["approve", "reject"]
+ReviewDecision = Literal["accept", "reject"]
+DiffReviewStatus = Literal["unreviewed", "accepted", "rejected", "reverted"]
+StepStatus = Literal["pending", "in_progress", "done", "failed", "skipped"]
+
+
+class TaskStepOut(BaseModel):
+    title: str
+    status: StepStatus = "pending"
 
 
 class ProjectCreate(BaseModel):
@@ -21,6 +29,7 @@ class ProjectOut(BaseModel):
     id: str
     name: str
     root_path: str
+    is_scratch: bool = False
     git: dict[str, Any] = Field(default_factory=dict)
     created_at: str
     updated_at: str
@@ -32,6 +41,10 @@ class SessionCreate(BaseModel):
     reasoning_effort: ReasoningEffort = "low"
 
 
+class SessionRenameIn(BaseModel):
+    title: str = Field(..., min_length=1, max_length=120)
+
+
 class SessionOut(BaseModel):
     id: str
     project_id: str
@@ -41,6 +54,7 @@ class SessionOut(BaseModel):
     total_prompt_tokens: int
     total_completion_tokens: int
     compacted_summary: str | None = None
+    steps: list[TaskStepOut] = Field(default_factory=list)
     created_at: str
     updated_at: str
 
@@ -76,6 +90,7 @@ class DiffProposalOut(BaseModel):
     diff_text: str
     existed_before: bool
     status: str
+    review_status: DiffReviewStatus = "accepted"
     created_at: str
     resolved_at: str | None = None
 
@@ -87,6 +102,9 @@ class CommandApprovalOut(BaseModel):
     command: str
     cwd_rel: str
     status: str
+    risk_level: str | None = None
+    risk_reason: str | None = None
+    suggested_prefix: str | None = None
     exit_code: int | None = None
     stdout: str | None = None
     stderr: str | None = None
@@ -106,15 +124,146 @@ class ArtifactOut(BaseModel):
 
 class DecisionIn(BaseModel):
     decision: DecisionType
+    always_allow_prefix: str | None = None
+
+
+class DiffReviewIn(BaseModel):
+    decision: ReviewDecision
+    rel_path: str | None = None
+
+
+class CheckpointRestoreIn(BaseModel):
+    message_id: str
+    restore_chat: bool = False
+
+
+class FileWriteIn(BaseModel):
+    path: str
+    content: str
+    session_id: str | None = None
+
+
+class FsCreateIn(BaseModel):
+    path: str
+    is_dir: bool = False
+    session_id: str | None = None
+
+
+class FsRenameIn(BaseModel):
+    old_path: str
+    new_path: str
+    session_id: str | None = None
+
+
+class FsCopyIn(BaseModel):
+    src_path: str
+    dst_path: str
+    session_id: str | None = None
+
+
+class FsRevealIn(BaseModel):
+    path: str
+    session_id: str | None = None
+
+
+class TerminalExecIn(BaseModel):
+    command: str
+    cwd: str = "."
+    session_id: str | None = None
+
+
+class SearchReplaceIn(BaseModel):
+    query: str
+    replacement: str = ""
+    path: str = "."
+    case_sensitive: bool = False
+    whole_word: bool = False
+    use_regex: bool = False
+    preserve_case: bool = False
+    include_glob: str = ""
+    exclude_glob: str = ""
+    session_id: str | None = None
+    include_ignored: bool = False
+    target_path: str | None = None
+    target_line: int | None = None
+
+
+class ModelInspectIn(BaseModel):
+    repo: str
+
+
+class ModelInstallIn(BaseModel):
+    repo: str
+    variant_name: str
+    files: list[dict[str, Any]]
+    mmproj_file: dict[str, Any] | None = None
+
+
+class ModelActivateIn(BaseModel):
+    model_path: str
+    n_cpu_moe: int | None = None
+    ctx_size: int | None = None
+    enable_vision: bool = True
+
+
+class ModelDeleteIn(BaseModel):
+    model_path: str
+
+
+ThemeName = Literal["antigravity", "midnight", "monokai", "light"]
+DictationLanguage = Literal["es", "en", "auto"]
+WhisperModelName = Literal["small", "medium", "large-v3-turbo"]
+CommandPolicy = Literal["strict", "smart", "workspace_auto"]
+
+
+class UiSettingsIn(BaseModel):
+    theme: ThemeName | None = None
+    mode: AgentMode | None = None
+    reasoning_effort: ReasoningEffort | None = None
+    diff_policy: DiffPolicy | None = None
+    auto_approve_readonly_cmds: bool | None = None
+    command_policy: CommandPolicy | None = None
+    allowed_command_prefixes: list[str] | None = None
+    keep_original_image: bool | None = None
+    sound_enabled: bool | None = None
+    dictation_language: DictationLanguage | None = None
+    auto_refine_voice: bool | None = None
+    whisper_model: WhisperModelName | None = None
+    sidebar_width: int | None = None
+    chat_width: int | None = None
+    terminal_height: int | None = None
+    sidebar_open: bool | None = None
+    terminal_open: bool | None = None
+    chat_open: bool | None = None
+
+
+class EditorContextIn(BaseModel):
+    active_file: str | None = None
+    cursor_line: int | None = None
+    cursor_col: int | None = None
+    open_files: list[str] = Field(default_factory=list)
 
 
 class ChatTurnRequest(BaseModel):
     content: str
     mode: AgentMode = "execute"
     reasoning_effort: ReasoningEffort = "low"
-    diff_policy: DiffPolicy = "ask"
+    diff_policy: DiffPolicy = "auto"
     auto_approve_readonly_cmds: bool = True
+    command_policy: CommandPolicy | None = None
     attachments: list[str] = Field(default_factory=list)
+    editor_context: EditorContextIn | None = None
+
+
+class QuestionAnswerItem(BaseModel):
+    question: str
+    selected: list[str] = Field(default_factory=list)
+    custom_text: str = ""
+
+
+class QuestionResponseIn(BaseModel):
+    cancelled: bool = False
+    answers: list[QuestionAnswerItem] = Field(default_factory=list)
 
 
 class TelemetryOut(BaseModel):

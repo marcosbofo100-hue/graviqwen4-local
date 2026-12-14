@@ -9,7 +9,7 @@ from typing import Any, AsyncIterator
 from fastapi.testclient import TestClient
 
 from app.config import Settings
-from app.llm_client import StreamResult
+from app.llm_client import ContextSizeExceededError, LlamaClient, StreamResult, _parse_llama_error
 from app.main import create_app
 
 
@@ -34,13 +34,27 @@ class FakeLlamaClient:
         temperature: float = 0.1,
         max_tokens: int = 2048,
     ) -> AsyncIterator[dict[str, Any]]:
-        self.calls.append({"messages": messages, "tools": tools, "reasoning_effort": reasoning_effort})
+        self.calls.append(
+            {
+                "messages": messages,
+                "tools": tools,
+                "reasoning_effort": reasoning_effort,
+                "temperature": temperature,
+            }
+        )
         events = self.script.pop(0)
         for ev in events:
+            if isinstance(ev, Exception):
+                raise ev
             yield ev
 
 
-def make_test_app(tmp_path: Path, fake_llama: FakeLlamaClient, ctx_size: int = 32768):
+def make_test_app(
+    tmp_path: Path,
+    fake_llama: FakeLlamaClient,
+    ctx_size: int = 32768,
+    transcriber: Any = None,
+):
     ws = tmp_path / "workspace"
     ws.mkdir(parents=True, exist_ok=True)
     cfg = Settings(
@@ -55,8 +69,9 @@ def make_test_app(tmp_path: Path, fake_llama: FakeLlamaClient, ctx_size: int = 3
         default_video_max_frames=8,
         command_timeout_s=20,
         profile={"n_cpu_moe": 28, "mtp_enabled": False},
+        ui_settings_path=tmp_path / "ui_settings.json",
     )
-    return ws, create_app(settings=cfg, llama_client=fake_llama)  # type: ignore[arg-type]
+    return ws, create_app(settings=cfg, llama_client=fake_llama, transcriber=transcriber)  # type: ignore[arg-type]
 
 
 def test_websocket_full_agent_loop_with_diff_and_command_approvals(tmp_path: Path) -> None:
@@ -258,7 +273,8 @@ def test_browse_directory_endpoint(tmp_path: Path) -> None:
 
 def test_max_output_tokens_default_and_invalid_tool_json_recovery(tmp_path: Path) -> None:
     cfg = Settings.load()
-    assert cfg.max_output_tokens == 8192
+    assert cfg.max_output_tokens == 16384
+    assert cfg.max_iterations == 90
 
     fake = FakeLlamaClient(
         [
@@ -451,3 +467,2083 @@ def test_max_iterations_persists_final_summary_message(tmp_path: Path) -> None:
     detail = client.get(f"/api/sessions/{sess['id']}").json()
     assert detail["messages"][-1]["role"] == "assistant"
     assert "He listado el proyecto" in detail["messages"][-1]["content"]
+
+
+def test_compaction_inside_single_long_turn_preserves_user_goal(tmp_path: Path) -> None:
+    def tc(cid: str, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "id": cid,
+            "type": "function",
+            "function": {"name": name, "arguments": json.dumps(args)},
+        }
+
+    fake = FakeLlamaClient(
+        [
+            [{"type": "done", "result": StreamResult(tool_calls=[tc("s1", "list_dir", {"path": "."})], usage={"prompt_tokens": 25, "completion_tokens": 5})}],
+            [{"type": "done", "result": StreamResult(tool_calls=[tc("s2", "find_files", {"pattern": "*.py"})], usage={"prompt_tokens": 45, "completion_tokens": 5})}],
+            [{"type": "done", "result": StreamResult(tool_calls=[tc("s3", "read_file", {"path": "a.py"})], usage={"prompt_tokens": 60, "completion_tokens": 5})}],
+            [{"type": "done", "result": StreamResult(tool_calls=[tc("s4", "read_file", {"path": "b.py"})], usage={"prompt_tokens": 82, "completion_tokens": 5})}],
+            # Compactacion disparada dentro del mismo primer turno (prompt_tokens=82 >= 75)
+            [{"type": "done", "result": StreamResult(content="Resumen de pasos s1-s2.", usage={"prompt_tokens": 30, "completion_tokens": 10})}],
+            # Siguiente iteracion tras compactar: debe conservar el mensaje user original y terminar
+            [{"type": "done", "result": StreamResult(content="Analisis completado.", usage={"prompt_tokens": 40, "completion_tokens": 8})}],
+        ]
+    )
+    ws, app = make_test_app(tmp_path, fake, ctx_size=100)
+    (ws / "a.py").write_text("x = 1\n", encoding="utf-8")
+    (ws / "b.py").write_text("y = 2\n", encoding="utf-8")
+
+    client = TestClient(app)
+    proj = client.post("/api/projects", json={"root_path": str(ws)}).json()
+    sess = client.post(f"/api/projects/{proj['id']}/sessions", json={}).json()
+
+    resp = client.post(
+        f"/api/sessions/{sess['id']}/messages",
+        json={"content": "Objetivo unico del primer turno"},
+    )
+    assert resp.status_code == 200
+    detail = client.get(f"/api/sessions/{sess['id']}").json()
+    assert detail["session"]["compacted_summary"] == "Resumen de pasos s1-s2."
+    last_call_msgs = fake.calls[-1]["messages"]
+    assert any(m["role"] == "user" and m["content"] == "Objetivo unico del primer turno" for m in last_call_msgs)
+    assert any(m["role"] == "assistant" and "Resumen de pasos s1-s2." in (m.get("content") or "") for m in last_call_msgs)
+
+
+def test_context_size_exceeded_triggers_forced_compaction_and_retry(tmp_path: Path) -> None:
+    big_content = "\n".join(f"linea_{i} = 'valor_largo_{i}'" for i in range(600))
+
+    def tc(cid: str, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "id": cid,
+            "type": "function",
+            "function": {"name": name, "arguments": json.dumps(args)},
+        }
+
+    fake = FakeLlamaClient(
+        [
+            [{"type": "done", "result": StreamResult(tool_calls=[tc("r1", "read_file", {"path": "big.py", "start_line": 1, "end_line": 400})], usage={"prompt_tokens": 2000, "completion_tokens": 20})}],
+            [{"type": "done", "result": StreamResult(tool_calls=[tc("r2", "read_file", {"path": "big.py", "start_line": 200, "end_line": 600})], usage={"prompt_tokens": 12000, "completion_tokens": 20})}],
+            # Simula que llama-server rechaza la 3a iteracion con 32768 tokens
+            [
+                ContextSizeExceededError(
+                    "request (32768 tokens) exceeds the available context size (32768 tokens), try increasing it",
+                    status_code=400,
+                    prompt_tokens=32768,
+                    ctx_size=32768,
+                )
+            ],
+            # Llamada de compactacion forzada
+            [{"type": "done", "result": StreamResult(content="Resumen compacto de big.py.", usage={"prompt_tokens": 500, "completion_tokens": 15})}],
+            # Reintento automatico tras compactar y recortar tool outputs
+            [{"type": "done", "result": StreamResult(content="Recuperado tras compactacion.", usage={"prompt_tokens": 1800, "completion_tokens": 12})}],
+        ]
+    )
+    ws, app = make_test_app(tmp_path, fake, ctx_size=32768)
+    (ws / "big.py").write_text(big_content, encoding="utf-8")
+
+    client = TestClient(app)
+    proj = client.post("/api/projects", json={"root_path": str(ws)}).json()
+    sess = client.post(f"/api/projects/{proj['id']}/sessions", json={}).json()
+
+    resp = client.post(
+        f"/api/sessions/{sess['id']}/messages",
+        json={"content": "Lee big.py y resumelo"},
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["status"] == "completed"
+    assert data["message"]["content"] == "Recuperado tras compactacion."
+    retry_msgs = fake.calls[-1]["messages"]
+    tool_lengths = [len(m["content"]) for m in retry_msgs if m["role"] == "tool"]
+    assert all(length <= 3000 for length in tool_lengths)
+
+
+def test_parse_llama_error_detects_context_overflow() -> None:
+    raw = json.dumps(
+        {
+            "error": {
+                "code": 400,
+                "message": "request (32768 tokens) exceeds the available context size (32768 tokens), try increasing it",
+                "type": "exceed_context_size_error",
+                "n_prompt_tokens": 32768,
+                "n_ctx": 32768,
+            }
+        }
+    )
+    err = _parse_llama_error(raw, status_code=400)
+    assert isinstance(err, ContextSizeExceededError)
+    assert err.prompt_tokens == 32768
+    assert err.ctx_size == 32768
+
+
+def test_preflight_compaction_prevents_overflow_before_llm_call(tmp_path: Path) -> None:
+    huge_file = "\n".join(f"dato_{i} = 'contenido_extenso_{i}_abcdef0123456789'" for i in range(500))
+
+    def tc(cid: str, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "id": cid,
+            "type": "function",
+            "function": {"name": name, "arguments": json.dumps(args)},
+        }
+
+    fake = FakeLlamaClient(
+        [
+            [{"type": "done", "result": StreamResult(tool_calls=[tc("p1", "read_file", {"path": "f1.py", "start_line": 1, "end_line": 400})], usage={"prompt_tokens": 8000, "completion_tokens": 20})}],
+            [{"type": "done", "result": StreamResult(tool_calls=[tc("p2", "read_file", {"path": "f2.py", "start_line": 1, "end_line": 400})], usage={"prompt_tokens": 23500, "completion_tokens": 20})}],
+            # Tras p2 (23500 < 24576), p2 devuelve ~24000 chars (~8000 tokens).
+            # El pre-flight detecta ~31500 >= 28835 y compacta ANTES de enviar la 3a iteracion al LLM.
+            [{"type": "done", "result": StreamResult(content="Resumen pre-flight.", usage={"prompt_tokens": 600, "completion_tokens": 12})}],
+            [{"type": "done", "result": StreamResult(content="Listo sin superar 32768.", usage={"prompt_tokens": 2200, "completion_tokens": 10})}],
+        ]
+    )
+    ws, app = make_test_app(tmp_path, fake, ctx_size=32768)
+    (ws / "f1.py").write_text("x = 1\n", encoding="utf-8")
+    (ws / "f2.py").write_text(huge_file, encoding="utf-8")
+
+    client = TestClient(app)
+    proj = client.post("/api/projects", json={"root_path": str(ws)}).json()
+    sess = client.post(f"/api/projects/{proj['id']}/sessions", json={}).json()
+
+    resp = client.post(
+        f"/api/sessions/{sess['id']}/messages",
+        json={"content": "Analiza f1.py y f2.py"},
+    )
+    assert resp.status_code == 200
+    assert resp.json()["message"]["content"] == "Listo sin superar 32768."
+    detail = client.get(f"/api/sessions/{sess['id']}").json()
+    assert detail["session"]["compacted_summary"] == "Resumen pre-flight."
+    # La ultima llamada al LLM debe haber sido compactada (sin p1 ni su salida)
+    last_call_msgs = fake.calls[-1]["messages"]
+    assert any("Resumen pre-flight." in (m.get("content") or "") for m in last_call_msgs)
+
+
+def test_lazy_tree_resolve_file_and_binary_guard(tmp_path: Path) -> None:
+    fake = FakeLlamaClient([])
+    ws, app = make_test_app(tmp_path, fake)
+    (ws / "alpha").mkdir()
+    (ws / "alpha" / "nested.py").write_text("print('ok')\n", encoding="utf-8")
+    (ws / "zeta.txt").write_text("hola\n", encoding="utf-8")
+    (ws / "clip.bin").write_bytes(b"\x00\x01\x02\x03binary")
+
+    client = TestClient(app)
+    proj = client.post("/api/projects", json={"root_path": str(ws)}).json()
+
+    root_tree = client.get(f"/api/projects/{proj['id']}/tree", params={"path": "."})
+    assert root_tree.status_code == 200
+    root_entries = root_tree.json()["entries"]
+    assert [e["name"] for e in root_entries] == ["alpha", "clip.bin", "zeta.txt"]
+    assert root_entries[0]["is_dir"] is True
+    assert root_entries[0]["has_children"] is True
+
+    sub_tree = client.get(f"/api/projects/{proj['id']}/tree", params={"path": "alpha"})
+    assert sub_tree.status_code == 200
+    assert [e["path"] for e in sub_tree.json()["entries"]] == ["alpha/nested.py"]
+
+    resolved = client.get(f"/api/projects/{proj['id']}/resolve-file", params={"ref": "nested.py"})
+    assert resolved.status_code == 200
+    assert resolved.json()["path"] == "alpha/nested.py"
+
+    bin_read = client.get(f"/api/projects/{proj['id']}/file", params={"path": "clip.bin"})
+    assert bin_read.status_code == 200
+    assert "Archivo binario" in bin_read.json()["content"]
+
+
+class FakeTranscriber:
+    def __init__(self, text: str) -> None:
+        self.text = text
+        self.calls: list[dict[str, Any]] = []
+
+    def transcribe_bytes(
+        self,
+        audio_bytes: bytes,
+        *,
+        filename: str = "dictation.wav",
+        language: str | None = "es",
+        model_size: str | None = None,
+        interim: bool = False,
+    ) -> dict[str, Any]:
+        self.calls.append(
+            {
+                "size": len(audio_bytes),
+                "filename": filename,
+                "language": language,
+                "model_size": model_size,
+                "interim": interim,
+            }
+        )
+        return {"raw_text": self.text, "language": language or "es", "duration_s": 1.5}
+
+
+def test_audio_transcribe_interim_and_final_with_llm_refinement(tmp_path: Path) -> None:
+    fake_llama = FakeLlamaClient(
+        [
+            [
+                {
+                    "type": "done",
+                    "result": StreamResult(
+                        content="Revisa agent_loop.py y corrige el error.",
+                        usage={"prompt_tokens": 50, "completion_tokens": 12},
+                    ),
+                }
+            ]
+        ]
+    )
+    fake_transcriber = FakeTranscriber("ehh revisa agent loop punto py y corrige el error")
+    ws, app = make_test_app(tmp_path, fake_llama, transcriber=fake_transcriber)
+    (ws / "agent_loop.py").write_text("# ok\n", encoding="utf-8")
+
+    client = TestClient(app)
+    proj = client.post("/api/projects", json={"root_path": str(ws)}).json()
+
+    # Interim no debe invocar a Qwen4 para mantener baja latencia
+    r_interim = client.post(
+        "/api/audio/transcribe",
+        data={"project_id": proj["id"], "language": "es", "interim": "true", "refine": "true"},
+        files={"file": ("dictation.wav", b"RIFFfakewav", "audio/wav")},
+    )
+    assert r_interim.status_code == 200
+    d_interim = r_interim.json()
+    assert d_interim["refined"] is False
+    assert d_interim["text"] == "ehh revisa agent loop punto py y corrige el error"
+    assert len(fake_llama.calls) == 0
+
+    # Final con refine=true debe usar los archivos del proyecto y pulir el texto con Qwen4
+    r_final = client.post(
+        "/api/audio/transcribe",
+        data={"project_id": proj["id"], "language": "es", "interim": "false", "refine": "true"},
+        files={"file": ("dictation.wav", b"RIFFfakewav", "audio/wav")},
+    )
+    assert r_final.status_code == 200
+    d_final = r_final.json()
+    assert d_final["refined"] is True
+    assert d_final["text"] == "Revisa agent_loop.py y corrige el error."
+    assert d_final["raw_text"] == "ehh revisa agent loop punto py y corrige el error"
+    assert fake_transcriber.calls[-1]["model_size"] == "small"
+    assert len(fake_llama.calls) == 1
+
+
+def test_orphan_tool_call_gets_synthetic_tool_response_on_resume(tmp_path: Path) -> None:
+    fake = FakeLlamaClient(
+        [
+            [
+                {
+                    "type": "done",
+                    "result": StreamResult(
+                        content="Retomado tras interrupcion.",
+                        usage={"prompt_tokens": 120, "completion_tokens": 10},
+                    ),
+                }
+            ]
+        ]
+    )
+    ws, app = make_test_app(tmp_path, fake)
+    client = TestClient(app)
+    proj = client.post("/api/projects", json={"root_path": str(ws)}).json()
+    sess = client.post(f"/api/projects/{proj['id']}/sessions", json={}).json()
+
+    storage = app.state.storage
+    storage.add_message(sess["id"], "user", "Arranca el servidor")
+    storage.add_message(
+        sess["id"],
+        "assistant",
+        "",
+        tool_calls=[
+            {
+                "id": "orphan_tc_1",
+                "type": "function",
+                "function": {"name": "run_command", "arguments": '{"command":"Start-Sleep 5"}'},
+            }
+        ],
+    )
+
+    resp = client.post(f"/api/sessions/{sess['id']}/messages", json={"content": "Continua"})
+    assert resp.status_code == 200
+    assert resp.json()["message"]["content"] == "Retomado tras interrupcion."
+    sent_msgs = fake.calls[-1]["messages"]
+    assert any(m.get("role") == "tool" and m.get("tool_call_id") == "orphan_tc_1" for m in sent_msgs)
+
+
+def test_ui_settings_json_file_edit_media_raw_and_terminal(tmp_path: Path) -> None:
+    fake = FakeLlamaClient([])
+    ws, app = make_test_app(tmp_path, fake)
+    (ws / "demo.py").write_text("print('v1')\n", encoding="utf-8")
+    (ws / "clip.mp4").write_bytes(b"FAKE_MP4_BYTES")
+    (ws / "pic.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+
+    client = TestClient(app)
+
+    # 1. Configuracion persistida en JSON
+    s1 = client.get("/api/settings")
+    assert s1.status_code == 200
+    assert s1.json()["settings"]["theme"] == "antigravity"
+    assert (tmp_path / "ui_settings.json").exists()
+
+    s2 = client.put("/api/settings", json={"theme": "monokai", "keep_original_image": True})
+    assert s2.status_code == 200
+    assert s2.json()["settings"]["theme"] == "monokai"
+    assert s2.json()["settings"]["keep_original_image"] is True
+    persisted = json.loads((tmp_path / "ui_settings.json").read_text(encoding="utf-8"))
+    assert persisted["theme"] == "monokai"
+    assert persisted["keep_original_image"] is True
+
+    # 2. Edicion de archivo + deteccion multimedia + stream raw
+    proj = client.post("/api/projects", json={"root_path": str(ws)}).json()
+    saved = client.put(
+        f"/api/projects/{proj['id']}/file",
+        json={"path": "demo.py", "content": "print('v2')\n"},
+    )
+    assert saved.status_code == 200
+    assert (ws / "demo.py").read_text(encoding="utf-8") == "print('v2')\n"
+
+    vid_meta = client.get(f"/api/projects/{proj['id']}/file", params={"path": "clip.mp4"})
+    assert vid_meta.status_code == 200
+    assert vid_meta.json()["kind"] == "video"
+
+    pic_meta = client.get(f"/api/projects/{proj['id']}/file", params={"path": "pic.png"})
+    assert pic_meta.status_code == 200
+    assert pic_meta.json()["kind"] == "image"
+
+    raw_vid = client.get(f"/api/projects/{proj['id']}/raw", params={"path": "clip.mp4"})
+    assert raw_vid.status_code == 200
+    assert raw_vid.content == b"FAKE_MP4_BYTES"
+
+    # 3. Terminal interactiva
+    term = client.post(
+        f"/api/projects/{proj['id']}/terminal",
+        json={"command": "Write-Output 'TERM_OK'", "cwd": "."},
+    )
+    assert term.status_code == 200
+    assert term.json()["ok"] is True
+    assert "TERM_OK" in term.json()["stdout"]
+
+
+def test_explorer_search_git_and_fs_crud(tmp_path: Path) -> None:
+    fake = FakeLlamaClient([])
+    ws, app = make_test_app(tmp_path, fake)
+    (ws / "src").mkdir()
+    (ws / "src" / "alpha.py").write_text("TOKEN = 'ANTIGRAVITY_FIND'\n", encoding="utf-8")
+
+    client = TestClient(app)
+    proj = client.post("/api/projects", json={"root_path": str(ws)}).json()
+
+    # Busqueda de texto
+    sr = client.get(f"/api/projects/{proj['id']}/search", params={"query": "ANTIGRAVITY_FIND"})
+    assert sr.status_code == 200
+    assert len(sr.json()["matches"]) == 1
+    assert sr.json()["matches"][0]["path"] == "src/alpha.py"
+    assert sr.json()["matches"][0]["line"] == 1
+
+    # Crear archivo y carpeta, copiar, renombrar y eliminar
+    c_dir = client.post(f"/api/projects/{proj['id']}/fs/create", json={"path": "docs", "is_dir": True})
+    assert c_dir.status_code == 200
+    assert (ws / "docs").is_dir()
+
+    c_file = client.post(f"/api/projects/{proj['id']}/fs/create", json={"path": "docs/note.md", "is_dir": False})
+    assert c_file.status_code == 200
+    assert (ws / "docs" / "note.md").is_file()
+
+    cp = client.post(
+        f"/api/projects/{proj['id']}/fs/copy",
+        json={"src_path": "docs/note.md", "dst_path": "docs/note_copy.md"},
+    )
+    assert cp.status_code == 200
+    assert (ws / "docs" / "note_copy.md").is_file()
+
+    rn = client.post(
+        f"/api/projects/{proj['id']}/fs/rename",
+        json={"old_path": "docs/note_copy.md", "new_path": "docs/renamed.md"},
+    )
+    assert rn.status_code == 200
+    assert (ws / "docs" / "renamed.md").is_file()
+    assert not (ws / "docs" / "note_copy.md").exists()
+
+    dl = client.delete(f"/api/projects/{proj['id']}/fs", params={"path": "docs/renamed.md"})
+    assert dl.status_code == 200
+    assert not (ws / "docs" / "renamed.md").exists()
+
+    # Git status (carpeta sin .git)
+    gs = client.get(f"/api/projects/{proj['id']}/git/status")
+    assert gs.status_code == 200
+    assert gs.json()["is_git_repo"] is False
+
+
+def test_session_diffs_review_accept_and_reject_all(tmp_path: Path) -> None:
+    fake = FakeLlamaClient([])
+    ws, app = make_test_app(tmp_path, fake)
+    client = TestClient(app)
+    proj = client.post("/api/projects", json={"root_path": str(ws)}).json()
+    sess = client.post(f"/api/projects/{proj['id']}/sessions", json={}).json()
+    storage = app.state.storage
+
+    sample = ws / "sample.py"
+    sample.write_text("VAL = 1\n", encoding="utf-8")
+
+    # Dos ediciones sucesivas sobre sample.py + un archivo nuevo en estado unreviewed
+    sample.write_text("VAL = 3\n", encoding="utf-8")
+    created = ws / "new_file.txt"
+    created.write_text("hola\n", encoding="utf-8")
+
+    storage.create_diff(
+        session_id=sess["id"],
+        project_id=proj["id"],
+        rel_path="sample.py",
+        diff_text="--- a/sample.py\n+++ b/sample.py\n-VAL = 1\n+VAL = 2\n",
+        original_content="VAL = 1\n",
+        new_content="VAL = 2\n",
+        existed_before=True,
+        status="approved",
+        review_status="unreviewed",
+    )
+    storage.create_diff(
+        session_id=sess["id"],
+        project_id=proj["id"],
+        rel_path="sample.py",
+        diff_text="--- a/sample.py\n+++ b/sample.py\n-VAL = 2\n+VAL = 3\n",
+        original_content="VAL = 2\n",
+        new_content="VAL = 3\n",
+        existed_before=True,
+        status="approved",
+        review_status="unreviewed",
+    )
+    storage.create_diff(
+        session_id=sess["id"],
+        project_id=proj["id"],
+        rel_path="new_file.txt",
+        diff_text="--- /dev/null\n+++ b/new_file.txt\n+hola\n",
+        original_content="",
+        new_content="hola\n",
+        existed_before=False,
+        status="approved",
+        review_status="unreviewed",
+    )
+
+    # Rechazar todo revierte en orden inverso y elimina archivos nuevos
+    rj = client.post(f"/api/sessions/{sess['id']}/diffs/review", json={"decision": "reject"})
+    assert rj.status_code == 200
+    assert len(rj.json()["diffs"]) == 3
+    assert all(d["review_status"] == "reverted" for d in rj.json()["diffs"])
+    assert sample.read_text(encoding="utf-8") == "VAL = 1\n"
+    assert not created.exists()
+
+    # Nuevo diff unreviewed y Aceptar todo lo marca como accepted sin revertir disco
+    sample.write_text("VAL = 9\n", encoding="utf-8")
+    storage.create_diff(
+        session_id=sess["id"],
+        project_id=proj["id"],
+        rel_path="sample.py",
+        diff_text="--- a/sample.py\n+++ b/sample.py\n-VAL = 1\n+VAL = 9\n",
+        original_content="VAL = 1\n",
+        new_content="VAL = 9\n",
+        existed_before=True,
+        status="approved",
+        review_status="unreviewed",
+    )
+    ac = client.post(f"/api/sessions/{sess['id']}/diffs/review", json={"decision": "accept"})
+    assert ac.status_code == 200
+    assert len(ac.json()["diffs"]) == 1
+    assert ac.json()["diffs"][0]["review_status"] == "accepted"
+    assert sample.read_text(encoding="utf-8") == "VAL = 9\n"
+
+
+def test_code_search_options_and_replace(tmp_path: Path) -> None:
+    fake = FakeLlamaClient([])
+    ws, app = make_test_app(tmp_path, fake)
+    client = TestClient(app)
+
+    (ws / "src").mkdir()
+    (ws / "src" / "demo.ts").write_text(
+        "const FooBar = 1;\nconst foo = 2;\nconst fooBar2 = 3;\n",
+        encoding="utf-8",
+    )
+    (ws / "src" / "other.py").write_text("foo = 10\nFOO = 20\n", encoding="utf-8")
+
+    proj = client.post("/api/projects", json={"root_path": str(ws)}).json()
+
+    # Case sensitive + whole word
+    sr = client.get(
+        f"/api/projects/{proj['id']}/search",
+        params={"query": "foo", "case_sensitive": True, "whole_word": True},
+    )
+    assert sr.status_code == 200
+    data = sr.json()
+    assert len(data["matches"]) == 2
+    assert all(m["highlights"] for m in data["matches"])
+
+    # Regex + include_glob
+    sr_re = client.get(
+        f"/api/projects/{proj['id']}/search",
+        params={"query": r"fooBar\d+", "use_regex": True, "include_glob": "*.ts"},
+    )
+    assert sr_re.status_code == 200
+    assert len(sr_re.json()["matches"]) == 1
+    assert sr_re.json()["matches"][0]["path"] == "src/demo.ts"
+
+    # Replace con preserve_case solo en whole_word sobre other.py
+    rp = client.post(
+        f"/api/projects/{proj['id']}/replace",
+        json={
+            "query": "foo",
+            "replacement": "baz",
+            "whole_word": True,
+            "preserve_case": True,
+            "target_path": "src/other.py",
+        },
+    )
+    assert rp.status_code == 200
+    assert rp.json()["replacements"] == 2
+    assert (ws / "src" / "other.py").read_text(encoding="utf-8") == "baz = 10\nBAZ = 20\n"
+
+
+def test_old_user_images_dehydrated_and_parallel_readonly_tools(tmp_path: Path) -> None:
+    from PIL import Image
+    import io
+
+    img_buf = io.BytesIO()
+    Image.new("RGB", (32, 32), color=(10, 20, 30)).save(img_buf, format="PNG")
+
+    tc1 = {
+        "id": "p_1",
+        "type": "function",
+        "function": {"name": "read_file", "arguments": '{"path":"a.txt"}'},
+    }
+    tc2 = {
+        "id": "p_2",
+        "type": "function",
+        "function": {"name": "read_file", "arguments": '{"path":"b.txt"}'},
+    }
+    fake = FakeLlamaClient(
+        [
+            [{"type": "done", "result": StreamResult(content="ok1")}],
+            [{"type": "done", "result": StreamResult(tool_calls=[tc1, tc2])}],
+            [{"type": "done", "result": StreamResult(content="ambos leidos")}],
+            [{"type": "done", "result": StreamResult(content="img2")}],
+            [{"type": "done", "result": StreamResult(content="img3")}],
+        ]
+    )
+    ws, app = make_test_app(tmp_path, fake)
+    (ws / "a.txt").write_text("alpha", encoding="utf-8")
+    (ws / "b.txt").write_text("beta", encoding="utf-8")
+
+    with TestClient(app) as client:
+        proj = client.post("/api/projects", json={"root_path": str(ws)}).json()
+        sess = client.post(f"/api/projects/{proj['id']}/sessions", json={}).json()
+        att = client.post(
+            "/api/uploads/media",
+            data={"project_id": proj["id"]},
+            files={"file": ("shot.png", img_buf.getvalue(), "image/png")},
+        ).json()
+        att2 = client.post(
+            "/api/uploads/media",
+            data={"project_id": proj["id"]},
+            files={"file": ("shot2.png", img_buf.getvalue(), "image/png")},
+        ).json()
+        att3 = client.post(
+            "/api/uploads/media",
+            data={"project_id": proj["id"]},
+            files={"file": ("shot3.png", img_buf.getvalue(), "image/png")},
+        ).json()
+
+        with client.websocket_connect(f"/ws/sessions/{sess['id']}") as websocket:
+            websocket.send_json(
+                {
+                    "action": "start_turn",
+                    "content": "Primer turno con imagen",
+                    "attachments": [att["id"]],
+                }
+            )
+            while websocket.receive_json()["type"] != "run_finished":
+                pass
+
+            websocket.send_json({"action": "start_turn", "content": "Lee a.txt y b.txt en paralelo"})
+            while websocket.receive_json()["type"] != "run_finished":
+                pass
+
+            # En el segundo turno sin nueva imagen, la imagen 1 sigue disponible
+            second_turn_msgs = fake.calls[1]["messages"]
+            first_user_t2 = next(m for m in second_turn_msgs if m["role"] == "user")
+            assert isinstance(first_user_t2["content"], list)
+
+            websocket.send_json(
+                {
+                    "action": "start_turn",
+                    "content": "Segunda imagen",
+                    "attachments": [att2["id"]],
+                }
+            )
+            while websocket.receive_json()["type"] != "run_finished":
+                pass
+
+            websocket.send_json(
+                {
+                    "action": "start_turn",
+                    "content": "Tercera imagen",
+                    "attachments": [att3["id"]],
+                }
+            )
+            while websocket.receive_json()["type"] != "run_finished":
+                pass
+
+        # Al superar las 2 ultimas cargas multimedia, la primera se deshidrata
+        fourth_turn_msgs = fake.calls[4]["messages"]
+        first_user = next(m for m in fourth_turn_msgs if m["role"] == "user")
+        assert isinstance(first_user["content"], str)
+        assert "ya analizados" in first_user["content"]
+
+        # El ultimo mensaje assistant confirma lectura paralela ordenada en DB
+        detail = client.get(f"/api/sessions/{sess['id']}").json()
+        tool_msgs = [m for m in detail["messages"] if m["role"] == "tool"]
+        assert [m["tool_call_id"] for m in tool_msgs] == ["p_1", "p_2"]
+        assert "alpha" in tool_msgs[0]["content"]
+        assert "beta" in tool_msgs[1]["content"]
+
+        # El prompt del sistema prohibe sugerir prompts y describir capturas sin peticion
+        sys_prompt = fake.calls[0]["messages"][0]["content"]
+        assert "NO sugieras prompts" in sys_prompt
+        assert "no describas la captura" in sys_prompt
+
+
+def test_models_discovery_with_shards_and_orchestrator_subagent(tmp_path: Path) -> None:
+    models_root = tmp_path / "models"
+    qwen_dir = models_root / "qwen4" / "UD-IQ3_XXS"
+    qwen_dir.mkdir(parents=True)
+    shard1 = qwen_dir / "Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf"
+    shard2 = qwen_dir / "Qwen4-35B-A3B-UD-IQ3_XXS-00002-of-00002.gguf"
+    mmproj = models_root / "qwen4" / "mmproj-F16.gguf"
+    shard1.write_bytes(b"1" * 1024)
+    shard2.write_bytes(b"2" * 2048)
+    mmproj.write_bytes(b"m" * 512)
+
+    coder_dir = models_root / "qwen3-8b"
+    coder_dir.mkdir(parents=True)
+    coder = coder_dir / "Qwen3-8B-Q4_K_M.gguf"
+    coder.write_bytes(b"c" * 4096)
+
+    # Script para modo orchestrator:
+    # 1. Orquestador llama a run_subagent (mode='edit')
+    # 2. Subagente edita sub_demo.txt
+    # 3. Subagente devuelve resumen
+    # 4. Orquestador entrega respuesta final
+    orch_tc = {
+        "id": "orch_1",
+        "type": "function",
+        "function": {
+            "name": "run_subagent",
+            "arguments": json.dumps(
+                {
+                    "role": "Editor puntual",
+                    "task": "Cambia VAL=1 a VAL=42 en sub_demo.txt",
+                    "mode": "edit",
+                    "max_steps": 5,
+                }
+            ),
+        },
+    }
+    sub_tc = {
+        "id": "sub_edit_1",
+        "type": "function",
+        "function": {
+            "name": "edit_file",
+            "arguments": json.dumps(
+                {"path": "sub_demo.txt", "target": "VAL = 1", "replacement": "VAL = 42"}
+            ),
+        },
+    }
+    fake = FakeLlamaClient(
+        [
+            [{"type": "done", "result": StreamResult(tool_calls=[orch_tc])}],
+            [{"type": "done", "result": StreamResult(tool_calls=[sub_tc])}],
+            [{"type": "done", "result": StreamResult(content="sub_demo.txt actualizado a 42")}],
+            [{"type": "done", "result": StreamResult(content="Listo, el subagente actualizo sub_demo.txt")}],
+        ]
+    )
+
+    ws = tmp_path / "workspace"
+    ws.mkdir(parents=True, exist_ok=True)
+    (ws / "sub_demo.txt").write_text("VAL = 1\n", encoding="utf-8")
+
+    cfg = Settings(
+        repo_root=tmp_path,
+        llama_base_url="http://127.0.0.1:8080",
+        db_path=tmp_path / "agent.sqlite",
+        uploads_dir=tmp_path / "uploads",
+        ctx_size=32768,
+        compaction_threshold=0.75,
+        max_iterations=15,
+        default_image_max_px=1280,
+        default_video_max_frames=8,
+        command_timeout_s=20,
+        profile={"model_path": str(shard1), "n_cpu_moe": 28, "mtp_enabled": False},
+        ui_settings_path=tmp_path / "ui_settings.json",
+        models_dir=models_root,
+    )
+    app = create_app(settings=cfg, llama_client=fake)
+
+    with TestClient(app) as client:
+        mres = client.get("/api/models")
+        assert mres.status_code == 200
+        local = mres.json()["local"]
+        assert len(local) == 2
+        qwen_entry = next(m for m in local if "Qwen4" in m["name"])
+        assert qwen_entry["shards"] == 2
+        assert qwen_entry["size_bytes"] == 3072
+        assert qwen_entry["supports_vision"] is True
+        assert qwen_entry["is_active"] is True
+        coder_entry = next(m for m in local if "Qwen3" in m["name"])
+        assert coder_entry["supports_vision"] is False
+        assert coder_entry["is_active"] is False
+
+        proj = client.post("/api/projects", json={"root_path": str(ws)}).json()
+        sess = client.post(f"/api/projects/{proj['id']}/sessions", json={}).json()
+        seen_events: list[str] = []
+        with client.websocket_connect(f"/ws/sessions/{sess['id']}") as websocket:
+            websocket.send_json(
+                {
+                    "action": "start_turn",
+                    "content": "Usa un subagente para actualizar sub_demo.txt",
+                    "mode": "orchestrator",
+                    "diff_policy": "auto",
+                }
+            )
+            while True:
+                ev = websocket.receive_json()
+                seen_events.append(ev["type"])
+                if ev["type"] == "run_finished":
+                    break
+
+        assert "subagent_started" in seen_events
+        assert "subagent_step" in seen_events
+        assert "subagent_finished" in seen_events
+        assert (ws / "sub_demo.txt").read_text(encoding="utf-8") == "VAL = 42\n"
+
+        # El diff creado por el subagente queda en la sesion con review_status='unreviewed'
+        detail = client.get(f"/api/sessions/{sess['id']}").json()
+        assert len(detail["diffs"]) == 1
+        assert detail["diffs"][0]["review_status"] == "unreviewed"
+        # El subagente no ensucia los mensajes persistidos del chat principal
+        tool_msgs = [m for m in detail["messages"] if m["role"] == "tool"]
+        assert len(tool_msgs) == 1
+        assert tool_msgs[0]["tool_call_id"] == "orch_1"
+
+
+def test_update_steps_parallel_persistence_and_reset(tmp_path: Path) -> None:
+    tc_steps_1 = {
+        "id": "st_1",
+        "type": "function",
+        "function": {
+            "name": "update_steps",
+            "arguments": json.dumps(
+                {
+                    "steps": [
+                        {"title": "Inspeccionar codigo", "status": "in_progress"},
+                        {"title": "Aplicar ajuste", "status": "pending"},
+                    ]
+                }
+            ),
+        },
+    }
+    tc_read = {
+        "id": "rd_1",
+        "type": "function",
+        "function": {"name": "read_file", "arguments": '{"path":"notes.txt"}'},
+    }
+    tc_steps_2 = {
+        "id": "st_2",
+        "type": "function",
+        "function": {
+            "name": "update_steps",
+            "arguments": json.dumps(
+                {
+                    "steps": [
+                        {"title": "Inspeccionar codigo", "status": "done"},
+                        {"title": "Aplicar ajuste", "status": "done"},
+                    ]
+                }
+            ),
+        },
+    }
+    fake = FakeLlamaClient(
+        [
+            [{"type": "done", "result": StreamResult(tool_calls=[tc_steps_1, tc_read])}],
+            [{"type": "done", "result": StreamResult(tool_calls=[tc_steps_2])}],
+            [{"type": "done", "result": StreamResult(content="Checklist completada.")}],
+            [{"type": "done", "result": StreamResult(content="Pregunta simple sin pasos.")}],
+        ]
+    )
+
+    ws, app = make_test_app(tmp_path, fake)
+    (ws / "notes.txt").write_text("hola mundo\n", encoding="utf-8")
+
+    with TestClient(app) as client:
+        proj = client.post("/api/projects", json={"root_path": str(ws)}).json()
+        sess = client.post(f"/api/projects/{proj['id']}/sessions", json={}).json()
+
+        step_events: list[list[dict[str, Any]]] = []
+        with client.websocket_connect(f"/ws/sessions/{sess['id']}") as websocket:
+            websocket.send_json({"action": "start_turn", "content": "Haz tarea de varios pasos"})
+            while True:
+                ev = websocket.receive_json()
+                if ev["type"] == "task_steps_updated":
+                    step_events.append(ev["steps"])
+                if ev["type"] == "run_finished":
+                    break
+
+        assert any(len(s) == 2 and s[0]["status"] == "in_progress" for s in step_events)
+        assert step_events[-1] == [
+            {"title": "Inspeccionar codigo", "status": "done"},
+            {"title": "Aplicar ajuste", "status": "done"},
+        ]
+
+        detail1 = client.get(f"/api/sessions/{sess['id']}").json()
+        assert detail1["session"]["steps"] == [
+            {"title": "Inspeccionar codigo", "status": "done"},
+            {"title": "Aplicar ajuste", "status": "done"},
+        ]
+
+        # Un segundo turno sin update_steps limpia steps en session
+        with client.websocket_connect(f"/ws/sessions/{sess['id']}") as websocket:
+            websocket.send_json({"action": "start_turn", "content": "Pregunta rapida"})
+            while websocket.receive_json()["type"] != "run_finished":
+                pass
+
+        detail2 = client.get(f"/api/sessions/{sess['id']}").json()
+        assert detail2["session"]["steps"] == []
+
+
+def test_ws_error_persisted_in_session_and_excluded_from_llm(tmp_path: Path) -> None:
+    """Los errores no manejados en WS se persisten en SQLite con role='error' sin ensuciar la peticion al LLM."""
+    class ExplodingFirstTurnLlama(FakeLlamaClient):
+        async def stream_chat(self, *args: Any, **kwargs: Any):
+            if len(self.calls) == 0:
+                self.calls.append({"messages": kwargs.get("messages", []), "tools": kwargs.get("tools")})
+                raise RuntimeError("Fallo simulado de llama-server")
+            async for item in super().stream_chat(*args, **kwargs):
+                yield item
+
+    fake = ExplodingFirstTurnLlama([[{"type": "done", "result": StreamResult(content="Reanudado OK.")}]])
+    ws, app = make_test_app(tmp_path, fake)
+
+    with TestClient(app) as client:
+        proj = client.post("/api/projects", json={"root_path": str(ws)}).json()
+        sess = client.post(f"/api/projects/{proj['id']}/sessions", json={}).json()
+
+        with client.websocket_connect(f"/ws/sessions/{sess['id']}") as websocket:
+            websocket.send_json({"action": "start_turn", "content": "Haz algo"})
+            events: list[dict[str, Any]] = []
+            while True:
+                ev = websocket.receive_json()
+                events.append(ev)
+                if ev["type"] == "error":
+                    break
+
+        err_ev = next(e for e in events if e["type"] == "error")
+        assert "Fallo simulado de llama-server" in err_ev["detail"]
+        assert err_ev["message"]["role"] == "error"
+
+        detail = client.get(f"/api/sessions/{sess['id']}").json()
+        assert any(m["role"] == "error" and "Fallo simulado" in (m["content"] or "") for m in detail["messages"])
+
+        with client.websocket_connect(f"/ws/sessions/{sess['id']}") as websocket:
+            websocket.send_json({"action": "start_turn", "content": "continua"})
+            while websocket.receive_json()["type"] != "run_finished":
+                pass
+
+        # El mensaje role='error' no debe reenviarse al LLM
+        second_call_msgs = fake.calls[1]["messages"]
+        assert all(m.get("role") != "error" for m in second_call_msgs)
+
+
+def test_storage_recent_messages_bulk_previews_and_lightweight_diffs(tmp_path: Path) -> None:
+    """Verifica list_recent_llm_messages, get_attachment_previews y list_diffs ligero."""
+    ws, app = make_test_app(tmp_path, FakeLlamaClient([]))
+    storage = app.state.storage
+    proj = storage.create_or_get_project(str(ws))
+    sess = storage.create_session(proj["id"], title="PerfTest", mode="execute", reasoning_effort="low")
+
+    m1 = storage.add_message(sess["id"], "user", "Primer mensaje")
+    m2 = storage.add_message(sess["id"], "assistant", "Paso previo")
+    m3 = storage.add_message(sess["id"], "user", "Segundo mensaje")
+    m4 = storage.add_message(sess["id"], "assistant", "Respuesta reciente")
+
+    full = storage.list_messages(sess["id"])
+    assert len(full) == 4
+    cutoff = int(full[2]["_rowid"])
+    recent = storage.list_recent_llm_messages(sess["id"], cutoff)
+    assert [m["id"] for m in recent] == [m3["id"], m4["id"]]
+
+    # Si cutoff apunta a un mensaje 'tool' posterior al ultimo 'user', debe incluir al assistant previo y active_user
+    m5_tool = storage.add_message(sess["id"], "tool", '{"ok": true}', tool_call_id="tc_1")
+    full2 = storage.list_messages(sess["id"])
+    cutoff_tool = int(full2[-1]["_rowid"])
+    recent2 = storage.list_recent_llm_messages(sess["id"], cutoff_tool)
+    assert [m["id"] for m in recent2] == [m3["id"], m4["id"], m5_tool["id"]]
+    assert m1["id"] not in [m["id"] for m in recent2]
+    assert m2["id"] not in [m["id"] for m in recent2]
+
+    att = storage.add_attachment(
+        proj["id"],
+        "image",
+        "cap.png",
+        "cap.png",
+        [{"data_url": "data:image/png;base64,AAA"}, {"data_url": "data:image/png;base64,BBB"}],
+        {"width": 100, "height": 100},
+    )
+    previews = storage.get_attachment_previews([att["id"], "no_existe"])
+    assert previews == {att["id"]: "data:image/png;base64,AAA"}
+
+    storage.create_diff(
+        session_id=sess["id"],
+        project_id=proj["id"],
+        rel_path="a.py",
+        diff_text="+x=1",
+        original_content="OLD_BIG",
+        new_content="NEW_BIG",
+        existed_before=True,
+        status="approved",
+        review_status="accepted",
+    )
+    light_diffs = storage.list_diffs(sess["id"])
+    assert len(light_diffs) == 1
+    assert "original_content" not in light_diffs[0]
+    assert "new_content" not in light_diffs[0]
+    full_diffs = storage.list_diffs(sess["id"], include_contents=True)
+    assert full_diffs[0]["original_content"] == "OLD_BIG"
+
+
+def test_subagent_stops_repetitive_loop_early(tmp_path: Path) -> None:
+    """_run_subagent bloquea llamadas repetidas en lugar de agotar max_steps."""
+    dup_tc = {
+        "id": "sub_dup",
+        "type": "function",
+        "function": {"name": "list_dir", "arguments": '{"path": "."}'},
+    }
+    fake = FakeLlamaClient(
+        [
+            [{"type": "done", "result": StreamResult(tool_calls=[{"id": "orch1", "type": "function", "function": {"name": "run_subagent", "arguments": '{"role": "Explorer", "task": "Inspect root", "mode": "readonly", "max_steps": 10}'}}])}],
+            # Subagente repite la misma llamada 3 veces consecutivas -> debe cortarse al paso 3
+            [{"type": "done", "result": StreamResult(tool_calls=[dup_tc])}],
+            [{"type": "done", "result": StreamResult(tool_calls=[dup_tc])}],
+            [{"type": "done", "result": StreamResult(tool_calls=[dup_tc])}],
+            [{"type": "done", "result": StreamResult(content="Resumen orquestador tras subagente detenido.")}],
+        ]
+    )
+    ws, app = make_test_app(tmp_path, fake)
+    (ws / "hello.txt").write_text("hi\n", encoding="utf-8")
+
+    with TestClient(app) as client:
+        proj = client.post("/api/projects", json={"root_path": str(ws)}).json()
+        sess = client.post(f"/api/projects/{proj['id']}/sessions", json={"mode": "orchestrator"}).json()
+        resp = client.post(
+            f"/api/sessions/{sess['id']}/messages",
+            json={"content": "Usa un subagente", "mode": "orchestrator"},
+        )
+        assert resp.status_code == 200
+        assert "orquestador" in resp.json()["message"]["content"].lower()
+        # Total de llamadas: 1 orquestador + 3 subagente + 1 final = 5 (no 10 del subagente)
+        assert len(fake.calls) == 5
+
+
+def test_bounded_file_reader_orphan_cleanup_and_nvml_telemetry(tmp_path: Path) -> None:
+    """Verifica lectura parcial >512KB, limpieza de adjuntos huerfanos y telemetria NVML."""
+    from app.telemetry import _query_nvml
+
+    ws, app = make_test_app(tmp_path, FakeLlamaClient([]))
+    storage = app.state.storage
+    uploads_dir = app.state.settings.uploads_dir
+    uploads_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Archivo grande (>512 KB) debe truncarse reportando tamano total exacto
+    big_file = ws / "huge.log"
+    big_file.write_text("A" * (600 * 1024), encoding="utf-8")
+
+    with TestClient(app) as client:
+        proj = client.post("/api/projects", json={"root_path": str(ws)}).json()
+        res_file = client.get(f"/api/projects/{proj['id']}/file", params={"path": "huge.log"})
+        assert res_file.status_code == 200
+        assert "truncado en el visor a 512 KB de 600 KB totales" in res_file.json()["content"]
+
+        # 2. Adjunto huerfano tras borrar sesion vs adjunto referenciado
+        keep_path = uploads_dir / "keep.bin"
+        drop_path = uploads_dir / "drop.bin"
+        keep_path.write_bytes(b"k")
+        drop_path.write_bytes(b"d")
+
+        att_keep = storage.add_attachment(
+            proj["id"], "image", "keep.png", str(keep_path), [{"data_url": "data:x"}], {}
+        )
+        att_drop = storage.add_attachment(
+            proj["id"], "image", "drop.png", str(drop_path), [{"data_url": "data:y"}], {}
+        )
+        s_keep = storage.create_session(proj["id"], title="Keep", mode="execute", reasoning_effort="low")
+        storage.add_message(s_keep["id"], "user", "Con imagen", attachments=[att_keep["id"]])
+
+        s_drop = storage.create_session(proj["id"], title="Drop", mode="execute", reasoning_effort="low")
+        storage.add_message(s_drop["id"], "user", "Borrable", attachments=[att_drop["id"]])
+        assert client.delete(f"/api/sessions/{s_drop['id']}").status_code == 200
+
+        # Con min_age_seconds=0 limpia inmediatamente el huerfano pero conserva att_keep
+        pruned = storage.prune_orphan_attachments(uploads_dir, min_age_seconds=0)
+        assert pruned == {"removed_rows": 1, "removed_files": 1}
+        assert keep_path.exists()
+        assert not drop_path.exists()
+        assert storage.get_attachment(att_keep["id"]) is not None
+        assert storage.get_attachment(att_drop["id"]) is None
+
+        clean_resp = client.post("/api/system/cleanup")
+        assert clean_resp.status_code == 200
+        assert clean_resp.json()["ok"] is True
+
+    # 3. NVML en memoria
+    nvml = _query_nvml()
+    assert nvml is not None
+    used, free, total = nvml
+    assert total > 0 and used >= 0 and free >= 0
+
+
+def test_session_rename_search_export_git_guard_and_revert_last_turn(tmp_path: Path) -> None:
+    """Verifica renombrado, busqueda, export Markdown, guarda .git y revert-last-turn."""
+    ws, app = make_test_app(tmp_path, FakeLlamaClient([]))
+    storage = app.state.storage
+    (ws / ".git").mkdir()
+    (ws / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (ws / "mod.py").write_text("v = 1\n", encoding="utf-8")
+
+    with TestClient(app) as client:
+        proj = client.post("/api/projects", json={"root_path": str(ws)}).json()
+
+        # Guarda .git en endpoints FS
+        assert client.delete(f"/api/projects/{proj['id']}/fs", params={"path": ".git/HEAD"}).status_code == 403
+        assert (
+            client.put(
+                f"/api/projects/{proj['id']}/file",
+                json={"path": ".git/HEAD", "content": "x"},
+            ).status_code
+            == 403
+        )
+
+        sess = client.post(f"/api/projects/{proj['id']}/sessions", json={"title": "Inicial"}).json()
+        renamed = client.patch(f"/api/sessions/{sess['id']}", json={"title": "Refactor Auth"})
+        assert renamed.status_code == 200
+        assert renamed.json()["title"] == "Refactor Auth"
+
+        storage.add_message(sess["id"], "user", "Arregla autenticacion JWT")
+        storage.add_message(sess["id"], "assistant", "Token JWT validado correctamente.")
+        storage.create_diff(
+            session_id=sess["id"],
+            project_id=proj["id"],
+            rel_path="mod.py",
+            diff_text="-v = 1\n+v = 2\n",
+            original_content="v = 1\n",
+            new_content="v = 2\n",
+            existed_before=True,
+            status="approved",
+            review_status="unreviewed",
+        )
+        (ws / "mod.py").write_text("v = 2\n", encoding="utf-8")
+
+        found = client.get(f"/api/projects/{proj['id']}/sessions/search", params={"q": "JWT"}).json()
+        assert len(found["results"]) == 2
+        assert found["results"][0]["session_title"] == "Refactor Auth"
+
+        exported = client.get(f"/api/sessions/{sess['id']}/export").json()
+        assert "# Refactor Auth" in exported["markdown"]
+        assert "Token JWT validado correctamente." in exported["markdown"]
+
+        rev = client.post(f"/api/sessions/{sess['id']}/diffs/revert-last-turn").json()
+        assert rev["ok"] is True
+        assert rev["reverted_count"] == 1
+        assert (ws / "mod.py").read_text(encoding="utf-8") == "v = 1\n"
+
+        # Cancelar aprobaciones pendientes huerfanas
+        storage.create_command_approval(
+            session_id=sess["id"], project_id=proj["id"], command="echo hi", cwd_rel=".", status="pending"
+        )
+        cancelled = storage.cancel_pending_approvals_for_session(sess["id"])
+        assert cancelled["commands_cancelled"] == 1
+
+
+def test_editor_context_injected_into_llm_user_message_only(tmp_path: Path) -> None:
+    """Verifica que editor_context llegue al LLM en el turno user sin ensuciar system ni SQLite."""
+    fake = FakeLlamaClient(
+        [[{"type": "done", "result": StreamResult(content="Resumen de AGENTS.md listo.")}]]
+    )
+    ws, app = make_test_app(tmp_path, fake)
+
+    with TestClient(app) as client:
+        proj = client.post("/api/projects", json={"root_path": str(ws)}).json()
+        sess = client.post(f"/api/projects/{proj['id']}/sessions", json={}).json()
+
+        with client.websocket_connect(f"/ws/sessions/{sess['id']}") as websocket:
+            websocket.send_json(
+                {
+                    "action": "start_turn",
+                    "content": "resume el archivo abierto",
+                    "editor_context": {
+                        "active_file": "AGENTS.md",
+                        "cursor_line": 6,
+                        "cursor_col": 188,
+                        "open_files": ["AGENTS.md", "README.md"],
+                    },
+                }
+            )
+            while True:
+                ev = websocket.receive_json()
+                if ev["type"] == "run_finished":
+                    break
+
+        assert len(fake.calls) == 1
+        sent_msgs = fake.calls[0]["messages"]
+        assert "archivo activo='AGENTS.md'" not in sent_msgs[0]["content"]
+        user_payload = next(m["content"] for m in reversed(sent_msgs) if m["role"] == "user")
+        assert "archivo activo='AGENTS.md' (L6, C188)" in user_payload
+        assert "pestanas abiertas: AGENTS.md, README.md" in user_payload
+
+        detail = client.get(f"/api/sessions/{sess['id']}").json()
+        saved_user = next(m for m in detail["messages"] if m["role"] == "user")
+        assert saved_user["content"] == "resume el archivo abierto"
+
+
+def test_active_turn_reasoning_preserved_and_sampling_params(tmp_path: Path) -> None:
+    """Preserva reasoning_content en pasos del turno activo (y lo limpia en turnos cerrados) con temp=0.4."""
+    fake = FakeLlamaClient(
+        [
+            # Turno 1, paso 1: razona y llama a read_file
+            [
+                {
+                    "type": "done",
+                    "result": StreamResult(
+                        content="",
+                        reasoning_content="Razonamiento profundo del paso 1.",
+                        tool_calls=[
+                            {
+                                "id": "rc_1",
+                                "type": "function",
+                                "function": {"name": "read_file", "arguments": '{"path":"demo.py","start_line":1,"end_line":5}'},
+                            }
+                        ],
+                    ),
+                }
+            ],
+            # Turno 1, paso 2: cierra turno 1
+            [
+                {
+                    "type": "done",
+                    "result": StreamResult(
+                        content="Turno 1 completo.",
+                        reasoning_content="Razonamiento interno cerrado.",
+                    ),
+                }
+            ],
+            # Turno 2: nuevo user message -> debe omitir reasoning_content de Turno 1 para ahorrar contexto
+            [
+                {
+                    "type": "done",
+                    "result": StreamResult(content="Turno 2 ok."),
+                }
+            ],
+        ]
+    )
+    ws, app = make_test_app(tmp_path, fake)
+    (ws / "demo.py").write_text("x = 1\n", encoding="utf-8")
+
+    with TestClient(app) as client:
+        proj = client.post("/api/projects", json={"root_path": str(ws)}).json()
+        sess = client.post(f"/api/projects/{proj['id']}/sessions", json={"reasoning_effort": "high"}).json()
+
+        r1 = client.post(
+            f"/api/sessions/{sess['id']}/messages",
+            json={"content": "Analiza demo.py", "reasoning_effort": "high"},
+        )
+        assert r1.status_code == 200
+        assert fake.calls[0]["temperature"] == 0.4
+        step2_asst = next(m for m in fake.calls[1]["messages"] if m["role"] == "assistant")
+        assert step2_asst.get("reasoning_content") == "Razonamiento profundo del paso 1."
+
+        r2 = client.post(
+            f"/api/sessions/{sess['id']}/messages",
+            json={"content": "Siguiente pregunta", "reasoning_effort": "high"},
+        )
+        assert r2.status_code == 200
+        turn2_assts = [m for m in fake.calls[2]["messages"] if m["role"] == "assistant"]
+        assert all("reasoning_content" not in m for m in turn2_assts)
+
+
+def test_execute_mode_readonly_subagent_and_kv_prefix(tmp_path: Path) -> None:
+    """En modo Ejecutar, run_subagent solo permite readonly, comparte system prompt (KV Cache) y respeta reasoning_effort."""
+    fake = FakeLlamaClient(
+        [
+            # 1. Principal en modo execute intenta run_subagent(mode='edit') -> rechazado, y run_subagent(mode='readonly') -> permitido
+            [
+                {
+                    "type": "done",
+                    "result": StreamResult(
+                        tool_calls=[
+                            {
+                                "id": "sub_ro",
+                                "type": "function",
+                                "function": {
+                                    "name": "run_subagent",
+                                    "arguments": '{"role": "Investigador", "task": "Lee README", "mode": "readonly"}',
+                                },
+                            }
+                        ]
+                    ),
+                }
+            ],
+            # 2. Subagente responde directo con reasoning_effort='high'
+            [{"type": "done", "result": StreamResult(content="Evidencia recolectada.")}],
+            # 3. Principal intenta delegar edicion en modo execute -> bloqueado
+            [
+                {
+                    "type": "done",
+                    "result": StreamResult(
+                        tool_calls=[
+                            {
+                                "id": "sub_edit",
+                                "type": "function",
+                                "function": {
+                                    "name": "run_subagent",
+                                    "arguments": '{"role": "Editor", "task": "Edita", "mode": "edit"}',
+                                },
+                            }
+                        ]
+                    ),
+                }
+            ],
+            # 4. Principal concluye
+            [{"type": "done", "result": StreamResult(content="Completado en hilo principal.")}],
+        ]
+    )
+    ws, app = make_test_app(tmp_path, fake)
+    with TestClient(app) as client:
+        proj = client.post("/api/projects", json={"root_path": str(ws)}).json()
+        sess = client.post(f"/api/projects/{proj['id']}/sessions", json={"mode": "execute"}).json()
+        resp = client.post(
+            f"/api/sessions/{sess['id']}/messages",
+            json={"content": "Investiga y decide", "mode": "execute", "reasoning_effort": "high"},
+        )
+        assert resp.status_code == 200
+        assert "hilo principal" in resp.json()["message"]["content"]
+
+        # El subagente (call 1) debe heredar reasoning_effort='high' y el mismo system prompt base
+        assert fake.calls[1]["reasoning_effort"] == "high"
+        assert fake.calls[1]["messages"][0]["content"] == fake.calls[0]["messages"][0]["content"]
+
+        detail = client.get(f"/api/sessions/{sess['id']}").json()
+        tool_msgs = [m for m in detail["messages"] if m["role"] == "tool"]
+        assert "solo admiten mode='readonly'" in tool_msgs[1]["content"]
+
+
+def test_scratch_workspace_project_and_chat_turn(tmp_path: Path) -> None:
+    """GET /api/projects/scratch habilita chat libre sin carpeta local y no contamina /api/projects."""
+    fake = FakeLlamaClient(
+        [
+            [
+                {
+                    "type": "done",
+                    "result": StreamResult(
+                        tool_calls=[
+                            {
+                                "id": "art_scratch",
+                                "type": "function",
+                                "function": {
+                                    "name": "save_artifact",
+                                    "arguments": '{"filename": "notas.md", "title": "Notas libres", "content": "# Ideas\\nTodo bien."}',
+                                },
+                            }
+                        ]
+                    ),
+                }
+            ],
+            [{"type": "done", "result": StreamResult(content="Listo, guardé tus notas sin carpeta.")}],
+        ]
+    )
+    ws, app = make_test_app(tmp_path, fake)
+    with TestClient(app) as client:
+        s1 = client.get("/api/projects/scratch")
+        assert s1.status_code == 200
+        scratch = s1.json()
+        assert scratch["name"] == "Sin proyecto"
+        assert scratch["is_scratch"] is True
+        assert scratch["git"] == {"is_git_repo": False}
+        assert Path(scratch["root_path"]).is_dir()
+
+        s2 = client.get("/api/projects/scratch")
+        assert s2.status_code == 200
+        assert s2.json()["id"] == scratch["id"]
+
+        listed = client.get("/api/projects").json()
+        assert all(p["id"] != scratch["id"] for p in listed)
+
+        real_proj = client.post("/api/projects", json={"root_path": str(ws)}).json()
+        assert real_proj["is_scratch"] is False
+        listed_after = client.get("/api/projects").json()
+        assert [p["id"] for p in listed_after] == [real_proj["id"]]
+
+        sess = client.post(f"/api/projects/{scratch['id']}/sessions", json={"mode": "plan"}).json()
+        resp = client.post(
+            f"/api/sessions/{sess['id']}/messages",
+            json={"content": "Organiza estas ideas", "mode": "plan", "reasoning_effort": "low"},
+        )
+        assert resp.status_code == 200
+        assert "sin carpeta" in resp.json()["message"]["content"]
+        assert "[MODO SIN CARPETA DE PROYECTO" in fake.calls[0]["messages"][-1]["content"]
+
+        detail = client.get(f"/api/sessions/{sess['id']}").json()
+        assert len(detail["artifacts"]) == 1
+        assert detail["artifacts"][0]["filename"] == "notas.md"
+
+
+def test_multiturn_preserves_prior_image_and_inspect_image_tool(tmp_path: Path) -> None:
+    """Imagenes enviadas en turnos previos permanecen visibles y inspect_image hidrata capturas locales."""
+    import io
+    from PIL import Image
+
+    fake = FakeLlamaClient(
+        [
+            # Turno 1: usuario adjunta referencia
+            [{"type": "done", "result": StreamResult(content="Referencia analizada.")}],
+            # Turno 2, paso 1: usuario pregunta sin re-adjuntar; agente llama inspect_image('render.png')
+            [
+                {
+                    "type": "done",
+                    "result": StreamResult(
+                        tool_calls=[
+                            {
+                                "id": "img_chk",
+                                "type": "function",
+                                "function": {
+                                    "name": "inspect_image",
+                                    "arguments": '{"path": "render.png"}',
+                                },
+                            }
+                        ]
+                    ),
+                }
+            ],
+            # Turno 2, paso 2: tras ver render.png en tool message, responde
+            [{"type": "done", "result": StreamResult(content="Comparacion visual completada.")}],
+        ]
+    )
+    ws, app = make_test_app(tmp_path, fake)
+    ref_buf = io.BytesIO()
+    Image.new("RGB", (200, 200), (240, 240, 250)).save(ref_buf, format="PNG")
+    render_buf = io.BytesIO()
+    Image.new("RGB", (240, 240), (20, 30, 80)).save(render_buf, format="PNG")
+    (ws / "render.png").write_bytes(render_buf.getvalue())
+
+    with TestClient(app) as client:
+        proj = client.post("/api/projects", json={"root_path": str(ws)}).json()
+        up = client.post(
+            "/api/uploads/media",
+            data={"project_id": proj["id"]},
+            files={"file": ("ref.png", ref_buf.getvalue(), "image/png")},
+        )
+        assert up.status_code == 200
+        att_id = up.json()["id"]
+
+        sess = client.post(f"/api/projects/{proj['id']}/sessions", json={"mode": "execute"}).json()
+        r1 = client.post(
+            f"/api/sessions/{sess['id']}/messages",
+            json={"content": "Crea landing como esta imagen", "attachments": [att_id], "mode": "execute"},
+        )
+        assert r1.status_code == 200
+
+        # Turno 2 sin re-enviar la imagen
+        r2 = client.post(
+            f"/api/sessions/{sess['id']}/messages",
+            json={"content": "Compara render.png contra la imagen original", "mode": "execute"},
+        )
+        assert r2.status_code == 200
+        assert "Comparacion visual" in r2.json()["message"]["content"]
+
+        # En Turno 2 (call 1 y call 2), el mensaje user del Turno 1 sigue conservando la imagen
+        turn2_user1 = [m for m in fake.calls[1]["messages"] if m["role"] == "user"][0]
+        assert isinstance(turn2_user1["content"], list)
+        assert any(isinstance(b, dict) and b.get("type") == "image_url" for b in turn2_user1["content"])
+
+        # En call 2, el resultado de inspect_image incluye la imagen render.png hidratada
+        tool_msgs_call2 = [m for m in fake.calls[2]["messages"] if m["role"] == "tool"]
+        assert len(tool_msgs_call2) == 1
+        assert isinstance(tool_msgs_call2[0]["content"], list)
+        assert any(isinstance(b, dict) and b.get("type") == "image_url" for b in tool_msgs_call2[0]["content"])
+
+        # Mientras tanto en SQLite, el mensaje tool guarda solo JSON compacto (sin base64)
+        detail = client.get(f"/api/sessions/{sess['id']}").json()
+        persisted_tools = [m for m in detail["messages"] if m["role"] == "tool"]
+        assert len(persisted_tools) == 1
+        assert "data:image/" not in (persisted_tools[0]["content"] or "")
+        assert '"attachment_id"' in (persisted_tools[0]["content"] or "")
+
+
+def test_session_archived_attachment_recall_via_attachment_id(tmp_path: Path) -> None:
+    """Adjuntos antiguos deshidratados aparecen en indice ligero del turno y se recuperan via inspect_image(attachment_id=...)."""
+    import io
+    from PIL import Image
+
+    fake = FakeLlamaClient(
+        [
+            [{"type": "done", "result": StreamResult(content="Imagen 1 recibida.")}],
+            [{"type": "done", "result": StreamResult(content="Imagen 2 recibida.")}],
+            [{"type": "done", "result": StreamResult(content="Imagen 3 recibida.")}],
+            # Turno 4: usuario pide volver a ver shot1.png; se inyectara att1_id abajo
+            [
+                {
+                    "type": "done",
+                    "result": StreamResult(
+                        tool_calls=[
+                            {
+                                "id": "recall_1",
+                                "type": "function",
+                                "function": {"name": "inspect_image", "arguments": "{}"},
+                            }
+                        ]
+                    ),
+                }
+            ],
+            [{"type": "done", "result": StreamResult(content="Ya recupere shot1.png y lo revise.")}],
+        ]
+    )
+    ws, app = make_test_app(tmp_path, fake)
+
+    def _png(color: tuple[int, int, int]) -> bytes:
+        b = io.BytesIO()
+        Image.new("RGB", (64, 64), color).save(b, format="PNG")
+        return b.getvalue()
+
+    with TestClient(app) as client:
+        proj = client.post("/api/projects", json={"root_path": str(ws)}).json()
+        att1 = client.post(
+            "/api/uploads/media",
+            data={"project_id": proj["id"]},
+            files={"file": ("shot1.png", _png((200, 10, 10)), "image/png")},
+        ).json()["id"]
+        att2 = client.post(
+            "/api/uploads/media",
+            data={"project_id": proj["id"]},
+            files={"file": ("shot2.png", _png((10, 200, 10)), "image/png")},
+        ).json()["id"]
+        att3 = client.post(
+            "/api/uploads/media",
+            data={"project_id": proj["id"]},
+            files={"file": ("shot3.png", _png((10, 10, 200)), "image/png")},
+        ).json()["id"]
+
+        fake.script[3][0]["result"].tool_calls[0]["function"]["arguments"] = json.dumps(
+            {"attachment_id": att1}
+        )
+
+        sess = client.post(f"/api/projects/{proj['id']}/sessions", json={"mode": "execute"}).json()
+        for label, aid in [("Primera", att1), ("Segunda", att2), ("Tercera", att3)]:
+            assert (
+                client.post(
+                    f"/api/sessions/{sess['id']}/messages",
+                    json={"content": f"{label} captura", "attachments": [aid], "mode": "execute"},
+                ).status_code
+                == 200
+            )
+
+        r4 = client.post(
+            f"/api/sessions/{sess['id']}/messages",
+            json={"content": "Revisa de nuevo shot1.png del inicio", "mode": "execute"},
+        )
+        assert r4.status_code == 200
+        assert "recupere shot1.png" in r4.json()["message"]["content"]
+
+        # En Turno 4 (call 3), shot1.png fue deshidratado pero su ID + nombre aparecen en el indice del turno activo
+        turn4_users = [m for m in fake.calls[3]["messages"] if m["role"] == "user"]
+        assert isinstance(turn4_users[0]["content"], str)
+        assert att1 in turn4_users[0]["content"]
+        assert "shot1.png" in turn4_users[0]["content"]
+        last_user_text = turn4_users[-1]["content"]
+        assert isinstance(last_user_text, str)
+        assert att1 in last_user_text and "shot1.png" in last_user_text
+
+        # En call 4 (tras inspect_image(attachment_id=att1)), shot1.png vuelve a llegar como image_url
+        recall_tool_msgs = [m for m in fake.calls[4]["messages"] if m["role"] == "tool"]
+        assert len(recall_tool_msgs) == 1
+        assert isinstance(recall_tool_msgs[0]["content"], list)
+        assert any(isinstance(b, dict) and b.get("type") == "image_url" for b in recall_tool_msgs[0]["content"])
+
+
+def test_scratch_sessions_have_isolated_folders(tmp_path: Path) -> None:
+    """En modo Sin proyecto, cada sesion tiene su propia carpeta session_<id> dentro de scratch_workspace."""
+    fake = FakeLlamaClient(
+        [
+            [
+                {
+                    "type": "done",
+                    "result": StreamResult(
+                        tool_calls=[
+                            {
+                                "id": "w_s1",
+                                "type": "function",
+                                "function": {
+                                    "name": "write_file",
+                                    "arguments": '{"path": "app.txt", "content": "contenido sesion 1"}',
+                                },
+                            }
+                        ]
+                    ),
+                }
+            ],
+            [{"type": "done", "result": StreamResult(content="Escrito en sesion 1.")}],
+            [
+                {
+                    "type": "done",
+                    "result": StreamResult(
+                        tool_calls=[
+                            {
+                                "id": "w_s2",
+                                "type": "function",
+                                "function": {
+                                    "name": "write_file",
+                                    "arguments": '{"path": "app.txt", "content": "contenido sesion 2"}',
+                                },
+                            }
+                        ]
+                    ),
+                }
+            ],
+            [{"type": "done", "result": StreamResult(content="Escrito en sesion 2.")}],
+        ]
+    )
+    _ws, app = make_test_app(tmp_path, fake)
+    with TestClient(app) as client:
+        scratch = client.get("/api/projects/scratch").json()
+        s1 = client.post(f"/api/projects/{scratch['id']}/sessions", json={"title": "Chat 1", "mode": "execute"}).json()
+        s2 = client.post(f"/api/projects/{scratch['id']}/sessions", json={"title": "Chat 2", "mode": "execute"}).json()
+
+        dir1 = Path(scratch["root_path"]) / f"session_{s1['id']}"
+        dir2 = Path(scratch["root_path"]) / f"session_{s2['id']}"
+        assert dir1.is_dir() and dir2.is_dir()
+
+        r1 = client.post(
+            f"/api/sessions/{s1['id']}/messages",
+            json={"content": "Crea app.txt", "mode": "execute", "diff_policy": "auto"},
+        )
+        assert r1.status_code == 200
+        r2 = client.post(
+            f"/api/sessions/{s2['id']}/messages",
+            json={"content": "Crea otro app.txt", "mode": "execute", "diff_policy": "auto"},
+        )
+        assert r2.status_code == 200
+
+        f1 = client.get(f"/api/projects/{scratch['id']}/file", params={"path": "app.txt", "session_id": s1["id"]})
+        f2 = client.get(f"/api/projects/{scratch['id']}/file", params={"path": "app.txt", "session_id": s2["id"]})
+        assert f1.status_code == 200 and f1.json()["content"] == "contenido sesion 1"
+        assert f2.status_code == 200 and f2.json()["content"] == "contenido sesion 2"
+
+        d1 = client.delete(f"/api/sessions/{s1['id']}")
+        assert d1.status_code == 200
+        assert not dir1.exists()
+        assert dir2.is_dir() and (dir2 / "app.txt").read_text(encoding="utf-8") == "contenido sesion 2"
+
+
+def test_inspect_image_keeps_only_latest_hydrated_screenshot(tmp_path: Path) -> None:
+    """Varias llamadas a inspect_image mantienen hidratada solo la mas reciente para no inflar el contexto."""
+    import io
+    from PIL import Image
+
+    fake = FakeLlamaClient(
+        [
+            [
+                {
+                    "type": "done",
+                    "result": StreamResult(
+                        tool_calls=[
+                            {
+                                "id": "chk_1",
+                                "type": "function",
+                                "function": {"name": "inspect_image", "arguments": '{"path": "v1.png"}'},
+                            }
+                        ]
+                    ),
+                }
+            ],
+            [
+                {
+                    "type": "done",
+                    "result": StreamResult(
+                        tool_calls=[
+                            {
+                                "id": "chk_2",
+                                "type": "function",
+                                "function": {"name": "inspect_image", "arguments": '{"path": "v2.png"}'},
+                            }
+                        ]
+                    ),
+                }
+            ],
+            [{"type": "done", "result": StreamResult(content="Validado v2 sin acumular v1.")}],
+        ]
+    )
+    ws, app = make_test_app(tmp_path, fake)
+    for name, color in [("v1.png", (10, 10, 10)), ("v2.png", (200, 200, 200))]:
+        buf = io.BytesIO()
+        Image.new("RGB", (128, 128), color).save(buf, format="PNG")
+        (ws / name).write_bytes(buf.getvalue())
+
+    with TestClient(app) as client:
+        proj = client.post("/api/projects", json={"root_path": str(ws)}).json()
+        sess = client.post(f"/api/projects/{proj['id']}/sessions", json={"mode": "execute"}).json()
+        resp = client.post(
+            f"/api/sessions/{sess['id']}/messages",
+            json={"content": "Revisa v1.png y luego v2.png", "mode": "execute"},
+        )
+        assert resp.status_code == 200
+        assert "Validado v2" in resp.json()["message"]["content"]
+
+        tool_msgs = [m for m in fake.calls[2]["messages"] if m["role"] == "tool"]
+        assert len(tool_msgs) == 2
+        assert isinstance(tool_msgs[0]["content"], str)
+        assert "v1.png" in tool_msgs[0]["content"]
+        assert isinstance(tool_msgs[1]["content"], list)
+        assert any(isinstance(b, dict) and b.get("type") == "image_url" for b in tool_msgs[1]["content"])
+
+
+def test_compaction_resets_repeat_tool_counts(tmp_path: Path) -> None:
+    """Al compactar el contexto, se resetea recent_tool_counts para permitir releer rangos olvidados."""
+    fake = FakeLlamaClient(
+        [
+            # Iter 1: leer L1-20
+            [
+                {
+                    "type": "done",
+                    "result": StreamResult(
+                        tool_calls=[
+                            {
+                                "id": "r1",
+                                "type": "function",
+                                "function": {"name": "read_file", "arguments": '{"path": "big.py", "start_line": 1, "end_line": 20}'},
+                            }
+                        ],
+                        usage={"prompt_tokens": 500, "completion_tokens": 20},
+                    ),
+                }
+            ],
+            # Iter 2..4: acumular historial > 8 mensajes
+            [
+                {
+                    "type": "done",
+                    "result": StreamResult(
+                        tool_calls=[
+                            {
+                                "id": "r2",
+                                "type": "function",
+                                "function": {"name": "read_file", "arguments": '{"path": "big.py", "start_line": 21, "end_line": 40}'},
+                            }
+                        ],
+                        usage={"prompt_tokens": 900, "completion_tokens": 20},
+                    ),
+                }
+            ],
+            [
+                {
+                    "type": "done",
+                    "result": StreamResult(
+                        tool_calls=[
+                            {
+                                "id": "r3",
+                                "type": "function",
+                                "function": {"name": "read_file", "arguments": '{"path": "big.py", "start_line": 41, "end_line": 60}'},
+                            }
+                        ],
+                        usage={"prompt_tokens": 1500, "completion_tokens": 20},
+                    ),
+                }
+            ],
+            [
+                {
+                    "type": "done",
+                    "result": StreamResult(
+                        tool_calls=[
+                            {
+                                "id": "r4",
+                                "type": "function",
+                                "function": {"name": "read_file", "arguments": '{"path": "big.py", "start_line": 61, "end_line": 80}'},
+                            }
+                        ],
+                        usage={"prompt_tokens": 6500, "completion_tokens": 20},
+                    ),
+                }
+            ],
+            # Respuesta del resumen de compactacion
+            [{"type": "done", "result": StreamResult(content="Resumen: se leyo big.py por bloques.")}],
+            # Iter 5 (post-compactacion): releer L1-20 NO debe bloquearse como bucle
+            [
+                {
+                    "type": "done",
+                    "result": StreamResult(
+                        tool_calls=[
+                            {
+                                "id": "r1_again",
+                                "type": "function",
+                                "function": {"name": "read_file", "arguments": '{"path": "big.py", "start_line": 1, "end_line": 20}'},
+                            }
+                        ],
+                        usage={"prompt_tokens": 1200, "completion_tokens": 20},
+                    ),
+                }
+            ],
+            [{"type": "done", "result": StreamResult(content="Relectura completada tras compactar.")}],
+        ]
+    )
+    ws, app = make_test_app(tmp_path, fake, ctx_size=8192)
+    (ws / "big.py").write_text("\n".join(f"x_{i} = {i}" for i in range(1, 120)) + "\n", encoding="utf-8")
+
+    with TestClient(app) as client:
+        proj = client.post("/api/projects", json={"root_path": str(ws)}).json()
+        sess = client.post(f"/api/projects/{proj['id']}/sessions", json={"mode": "execute"}).json()
+        resp = client.post(
+            f"/api/sessions/{sess['id']}/messages",
+            json={"content": "Revisa big.py", "mode": "execute"},
+        )
+        assert resp.status_code == 200
+        assert "Relectura completada" in resp.json()["message"]["content"]
+
+        detail = client.get(f"/api/sessions/{sess['id']}").json()
+        assert detail["session"]["compacted_summary"]
+        reread_msg = [m for m in detail["messages"] if m.get("tool_call_id") == "r1_again"][0]
+        assert json.loads(reread_msg["content"])["ok"] is True
+
+
+def test_length_finish_reason_triggers_auto_continuation(tmp_path: Path) -> None:
+    """Si una respuesta final de texto se corta con finish_reason='length', pide continuacion automatica."""
+    fake = FakeLlamaClient(
+        [
+            [{"type": "done", "result": StreamResult(content="Parte 1 cortada ", finish_reason="length")}],
+            [{"type": "done", "result": StreamResult(content="y parte 2 completada.", finish_reason="stop")}],
+        ]
+    )
+    ws, app = make_test_app(tmp_path, fake)
+    with TestClient(app) as client:
+        proj = client.post("/api/projects", json={"root_path": str(ws)}).json()
+        sess = client.post(f"/api/projects/{proj['id']}/sessions", json={"mode": "execute"}).json()
+        resp = client.post(
+            f"/api/sessions/{sess['id']}/messages",
+            json={"content": "Dame un analisis extenso", "mode": "execute"},
+        )
+        assert resp.status_code == 200
+        assert "parte 2 completada" in resp.json()["message"]["content"]
+        assert len(fake.calls) == 2
+        assert "limite de tokens de salida" in fake.calls[1]["messages"][-1]["content"]
+
+
+async def test_llama_client_retries_503_before_first_delta() -> None:
+    """LlamaClient reintenta automaticamente un HTTP 503 inicial (p. ej. modelo cargando) sin romper el stream."""
+    import asyncio
+    import httpx
+
+    attempts = 0
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return httpx.Response(503, json={"error": {"message": "Loading model"}})
+        sse_body = (
+            'data: {"choices":[{"delta":{"content":"Listo"},"finish_reason":null}]}\n\n'
+            'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":2}}\n\n'
+            "data: [DONE]\n\n"
+        )
+        return httpx.Response(200, text=sse_body, headers={"content-type": "text/event-stream"})
+
+    transport = httpx.MockTransport(_handler)
+    client = LlamaClient("http://127.0.0.1:8080")
+    client._client = httpx.AsyncClient(transport=transport)
+    client._client_loop = asyncio.get_running_loop()
+
+    events: list[dict[str, Any]] = []
+    async for ev in client.stream_chat(messages=[{"role": "user", "content": "hola"}], reasoning_effort="off"):
+        events.append(ev)
+    await client.aclose()
+
+    assert attempts == 2
+    assert events[-1]["type"] == "done"
+    assert events[-1]["result"].content == "Listo"
+
+
+def test_scratch_session_explorer_tree_fs_and_search_isolation(tmp_path: Path) -> None:
+    """En modo Sin proyecto, tree/fs/search/replace/git respetan la carpeta temporal de cada sesion."""
+    fake = FakeLlamaClient([])
+    _ws, app = make_test_app(tmp_path, fake)
+    with TestClient(app) as client:
+        scratch = client.get("/api/projects/scratch").json()
+        s1 = client.post(f"/api/projects/{scratch['id']}/sessions", json={"title": "Chat A", "mode": "execute"}).json()
+        s2 = client.post(f"/api/projects/{scratch['id']}/sessions", json={"title": "Chat B", "mode": "execute"}).json()
+
+        t1 = client.get(f"/api/projects/{scratch['id']}/tree", params={"path": ".", "session_id": s1["id"]}).json()
+        assert t1["workspace_root"].endswith(f"session_{s1['id']}")
+        assert t1["entries"] == []
+
+        c1 = client.post(
+            f"/api/projects/{scratch['id']}/fs/create",
+            json={"path": "src/index.html", "is_dir": False, "session_id": s1["id"]},
+        )
+        assert c1.status_code == 200 and c1.json()["path"] == "src/index.html"
+
+        w1 = client.put(
+            f"/api/projects/{scratch['id']}/file",
+            json={"path": "src/index.html", "content": "<h1>Hola temporal</h1>", "session_id": s1["id"]},
+        )
+        assert w1.status_code == 200
+
+        tree_s1 = client.get(f"/api/projects/{scratch['id']}/tree", params={"path": ".", "session_id": s1["id"]}).json()
+        tree_s2 = client.get(f"/api/projects/{scratch['id']}/tree", params={"path": ".", "session_id": s2["id"]}).json()
+        assert [e["name"] for e in tree_s1["entries"]] == ["src"]
+        assert tree_s2["entries"] == []
+
+        sr1 = client.get(
+            f"/api/projects/{scratch['id']}/search",
+            params={"query": "temporal", "session_id": s1["id"]},
+        ).json()
+        sr2 = client.get(
+            f"/api/projects/{scratch['id']}/search",
+            params={"query": "temporal", "session_id": s2["id"]},
+        ).json()
+        assert len(sr1["matches"]) == 1 and sr1["matches"][0]["path"] == "src/index.html"
+        assert sr2["matches"] == []
+
+        rep = client.post(
+            f"/api/projects/{scratch['id']}/replace",
+            json={"query": "temporal", "replacement": "verificado", "session_id": s1["id"]},
+        ).json()
+        assert rep["replacements"] == 1
+
+        cp = client.post(
+            f"/api/projects/{scratch['id']}/fs/copy",
+            json={"src_path": "src/index.html", "dst_path": "src/copia.html", "session_id": s1["id"]},
+        )
+        assert cp.status_code == 200
+        rn = client.post(
+            f"/api/projects/{scratch['id']}/fs/rename",
+            json={"old_path": "src/copia.html", "new_path": "src/final.html", "session_id": s1["id"]},
+        )
+        assert rn.status_code == 200
+        dl = client.delete(
+            f"/api/projects/{scratch['id']}/fs",
+            params={"path": "src/final.html", "session_id": s1["id"]},
+        )
+        assert dl.status_code == 200
+
+        git_res = client.get(f"/api/projects/{scratch['id']}/git/status").json()
+        assert git_res["is_git_repo"] is False
+
+
+def test_followup_turn_preserves_previous_user_prefix_for_kv_cache(tmp_path: Path) -> None:
+    """Al cambiar editor_context en el turno 2, el mensaje de usuario del turno 1 permanece inmutable para KV cache."""
+    fake = FakeLlamaClient(
+        [
+            [{"type": "done", "result": StreamResult(content="Revisado turno 1.")}],
+            [{"type": "done", "result": StreamResult(content="Revisado turno 2.")}],
+        ]
+    )
+    ws, app = make_test_app(tmp_path, fake)
+    with TestClient(app) as client:
+        proj = client.post("/api/projects", json={"root_path": str(ws)}).json()
+        sess = client.post(f"/api/projects/{proj['id']}/sessions", json={"mode": "execute"}).json()
+
+        r1 = client.post(
+            f"/api/sessions/{sess['id']}/messages",
+            json={
+                "content": "Analiza el archivo A",
+                "mode": "execute",
+                "editor_context": {"active_file": "a.py", "cursor_line": 10, "cursor_col": 2},
+            },
+        )
+        assert r1.status_code == 200
+
+        r2 = client.post(
+            f"/api/sessions/{sess['id']}/messages",
+            json={
+                "content": "Ahora revisa el archivo B",
+                "mode": "execute",
+                "editor_context": {"active_file": "b.py", "cursor_line": 99, "cursor_col": 1},
+            },
+        )
+        assert r2.status_code == 200
+
+        msgs_turn1 = fake.calls[0]["messages"]
+        msgs_turn2 = fake.calls[1]["messages"]
+        # Todo el prefijo enviado en el turno 1 (system + user 1) debe mantenerse byte a byte en el turno 2
+        assert msgs_turn2[0] == msgs_turn1[0]
+        assert msgs_turn2[1] == msgs_turn1[1]
+        assert "archivo activo='a.py' (L10, C2)" in msgs_turn2[1]["content"]
+        assert "archivo activo='b.py' (L99, C1)" in msgs_turn2[-1]["content"]
+
+
+def test_infer_defaults_adjusts_ncmoe_for_vision_off() -> None:
+    """En modo Solo Codigo (sin mmproj), UD-Q6_K_XL baja n_cpu_moe de 27 a 25 para aprovechar VRAM liberada."""
+    from app.model_manager import _infer_defaults
+
+    q6_bytes = 52 * (1024**3)
+    assert _infer_defaults("Qwen4-35B-A3B-UD-Q6_K_XL", q6_bytes, enable_vision=True) == (27, 65536)
+    assert _infer_defaults("Qwen4-35B-A3B-UD-Q6_K_XL", q6_bytes, enable_vision=False) == (25, 65536)
+
+
+def test_restore_checkpoint_files_only_and_rewind_chat(tmp_path: Path) -> None:
+    """Restaurar checkpoint revierte diffs de varios turnos en disco y opcionalmente rebobina el chat."""
+    fake = FakeLlamaClient(
+        [
+            [
+                {
+                    "type": "done",
+                    "result": StreamResult(
+                        tool_calls=[
+                            {
+                                "id": "tc_1",
+                                "type": "function",
+                                "function": {
+                                    "name": "write_file",
+                                    "arguments": '{"path": "app.py", "content": "v = 1\\n"}',
+                                },
+                            }
+                        ]
+                    ),
+                }
+            ],
+            [{"type": "done", "result": StreamResult(content="Turno 1 listo.")}],
+            [
+                {
+                    "type": "done",
+                    "result": StreamResult(
+                        tool_calls=[
+                            {
+                                "id": "tc_2",
+                                "type": "function",
+                                "function": {
+                                    "name": "edit_file",
+                                    "arguments": '{"path": "app.py", "target": "v = 1\\n", "replacement": "v = 2\\n"}',
+                                },
+                            },
+                            {
+                                "id": "tc_3",
+                                "type": "function",
+                                "function": {
+                                    "name": "write_file",
+                                    "arguments": '{"path": "extra.py", "content": "extra = True\\n"}',
+                                },
+                            },
+                        ]
+                    ),
+                }
+            ],
+            [{"type": "done", "result": StreamResult(content="Turno 2 listo.")}],
+        ]
+    )
+    ws, app = make_test_app(tmp_path, fake)
+    (ws / "app.py").write_text("v = 0\n", encoding="utf-8")
+
+    with TestClient(app) as client:
+        proj = client.post("/api/projects", json={"root_path": str(ws)}).json()
+        sess = client.post(f"/api/projects/{proj['id']}/sessions", json={"mode": "execute"}).json()
+
+        r1 = client.post(f"/api/sessions/{sess['id']}/messages", json={"content": "Pon v=1", "mode": "execute", "diff_policy": "auto"})
+        assert r1.status_code == 200
+        r2 = client.post(f"/api/sessions/{sess['id']}/messages", json={"content": "Pon v=2 y crea extra", "mode": "execute", "diff_policy": "auto"})
+        assert r2.status_code == 200
+        assert (ws / "app.py").read_text(encoding="utf-8") == "v = 2\n"
+        assert (ws / "extra.py").exists()
+
+        detail_before = client.get(f"/api/sessions/{sess['id']}").json()
+        user_msgs = [m for m in detail_before["messages"] if m["role"] == "user"]
+        assert len(user_msgs) == 2
+
+        # 1) Solo archivos al checkpoint del mensaje 2: vuelve a v=1 y borra extra.py, conservando el chat
+        cp1 = client.post(
+            f"/api/sessions/{sess['id']}/checkpoints/restore",
+            json={"message_id": user_msgs[1]["id"], "restore_chat": False},
+        )
+        assert cp1.status_code == 200
+        assert cp1.json()["reverted_count"] == 2
+        assert (ws / "app.py").read_text(encoding="utf-8") == "v = 1\n"
+        assert not (ws / "extra.py").exists()
+        detail_mid = client.get(f"/api/sessions/{sess['id']}").json()
+        assert len([m for m in detail_mid["messages"] if m["role"] == "user"]) == 2
+
+        # 2) Archivos + rebobinar chat al checkpoint del mensaje 1: vuelve a v=0 y deja la sesion limpia
+        cp2 = client.post(
+            f"/api/sessions/{sess['id']}/checkpoints/restore",
+            json={"message_id": user_msgs[0]["id"], "restore_chat": True},
+        )
+        assert cp2.status_code == 200
+        assert cp2.json()["restored_prompt"] == "Pon v=1"
+        assert (ws / "app.py").read_text(encoding="utf-8") == "v = 0\n"
+        detail_after = client.get(f"/api/sessions/{sess['id']}").json()
+        assert detail_after["messages"] == []
+        assert detail_after["diffs"] == []
+
+
+def test_upload_pdf_in_scratch_session_hydrates_text_and_pages(tmp_path: Path) -> None:
+    """Subir un PDF en modo Sin proyecto extrae su texto + paginas, rechaza binarios invalidos con 400 y lo hidrata en el turno."""
+    import pymupdf
+
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_text((72, 72), "Factura 2026-99 Total: 450 USD", fontsize=14)
+    pdf_bytes = doc.tobytes()
+    doc.close()
+
+    fake = FakeLlamaClient(
+        [[{"type": "done", "result": StreamResult(content="El total de la factura es 450 USD.")}]]
+    )
+    _ws, app = make_test_app(tmp_path, fake)
+    with TestClient(app) as client:
+        scratch = client.get("/api/projects/scratch").json()
+        sess = client.post(f"/api/projects/{scratch['id']}/sessions", json={"mode": "execute"}).json()
+
+        bad = client.post(
+            "/api/uploads/media",
+            data={"project_id": scratch["id"]},
+            files={"file": ("nota.docx", b"no es imagen ni pdf", "application/octet-stream")},
+        )
+        assert bad.status_code == 400
+
+        up = client.post(
+            "/api/uploads/media",
+            data={"project_id": scratch["id"]},
+            files={"file": ("factura.pdf", pdf_bytes, "application/pdf")},
+        )
+        assert up.status_code == 200
+        att = up.json()
+        assert att["kind"] == "pdf"
+        assert att["metadata"]["page_count"] == 1
+        assert "extracted_text" not in att["metadata"]
+        assert att["preview_url"] and att["preview_url"].startswith("data:image/jpeg;base64,")
+
+        info = client.get(f"/api/uploads/attachments/{att['id']}")
+        assert info.status_code == 200 and info.json()["kind"] == "pdf"
+        raw_att = client.get(f"/api/uploads/attachments/{att['id']}/raw")
+        assert raw_att.status_code == 200
+        assert raw_att.headers["content-type"].startswith("application/pdf")
+        assert "inline" in raw_att.headers.get("content-disposition", "")
+
+        # PDF en carpeta temporal del proyecto tambien se identifica como kind='pdf' para el visor
+        pdf_disk = Path(scratch["root_path"]) / f"session_{sess['id']}" / "manual.pdf"
+        pdf_disk.write_bytes(pdf_bytes)
+        p_meta = client.get(
+            f"/api/projects/{scratch['id']}/file",
+            params={"path": "manual.pdf", "session_id": sess["id"]},
+        )
+        assert p_meta.status_code == 200 and p_meta.json()["kind"] == "pdf"
+        p_raw = client.get(
+            f"/api/projects/{scratch['id']}/raw",
+            params={"path": "manual.pdf", "session_id": sess["id"]},
+        )
+        assert p_raw.status_code == 200 and p_raw.headers["content-type"].startswith("application/pdf")
+
+        turn = client.post(
+            f"/api/sessions/{sess['id']}/messages",
+            json={"content": "Cual es el total?", "mode": "execute", "attachments": [att["id"]]},
+        )
+        assert turn.status_code == 200
+        user_blocks = fake.calls[0]["messages"][-1]["content"]
+        assert isinstance(user_blocks, list)
+        text_joined = "\n".join(b["text"] for b in user_blocks if b.get("type") == "text")
+        assert "Factura 2026-99 Total: 450 USD" in text_joined
+        assert any(b.get("type") == "image_url" for b in user_blocks)
+
+
+
+
+

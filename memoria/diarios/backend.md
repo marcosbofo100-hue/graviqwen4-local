@@ -76,3 +76,18 @@ Descubrimientos técnicos verificados y trampas semánticas del ámbito `backend
 - **Causa Raíz:** Al alcanzar max_iterations=20 inspeccionando codigo, el bucle salia sin guardar ningun mensaje final de assistant en SQLite (dejando un ultimo mensaje tool); ademas, cualquier recarga de pagina o desconexion WS disparaba orchestrator.cancel_session en el finally de session_ws.
 - **Solución Determinista:** Subir max_iterations por defecto a 30 en config.py, anadir _finalize_interrupted_turn en agent_loop.py para generar y guardar siempre un mensaje final del asistente en SQLite cuando termina por max_iterations o loop_detected, y quitar cancel_session del bloque finally de session_ws en main.py para que un F5 o reconexion WS nunca aborte un turno activo.
 - **Evidencia de Verificación (Provenance):** Verificado con pytest (16 passed, 1 skipped, incluyendo test_duplicate_tool_call_loop_breaker y test_max_iterations_persists_final_summary_message) y healthcheck vivo en 127.0.0.1:8000.
+
+---
+
+## [QW4-EP-011] Previews de adjuntos resueltos server-side en GET /api/sessions/{id}
+- **Estado:** `VERIFIED`
+- **Fecha:** `2026-12-04`
+- **Ámbito:** `backend`
+- **Entorno / Herramientas:** `Windows 11 Pro, FastAPI + SQLite, pytest 9.2.0 (uv run pytest), Python 3.12.16`
+- **Ocurrencias:** `1`
+- **Regla Promovida:** `Ninguna`
+- **Síntoma / Log Exacto:** Al recargar la pagina, los chips de adjuntos del historial de chat no mostraban miniaturas porque el frontend solo tenia las URLs de preview emitidas en tiempo real por el stream WS.
+- **Trampa Semántica (Hipótesis Descartadas):** Hacer que el frontend pida una llamada REST por cada adjunto del historial (N round-trips al montar el chat), o persistir las preview URLs en la fila del mensaje en SQLite (URLs efimeras que caducan).
+- **Causa Raíz:** Las preview URLs de adjuntos se generaban solo durante el turno en vivo; GET /api/sessions/{id} devolvia el historial sin informacion de adjuntos, dejando al frontend sin fuente para reconstruir las miniaturas tras un F5.
+- **Solución Determinista:** En GET /api/sessions/{id} (main.py), recopilar los attachment_ids del historial, resolver cada uno via storage.get_attachment() e inyectar un dict attachment_previews (id -> preview_url) en cada mensaje; el frontend (types.ts Message.attachment_previews) lo consume con opcional chaining.
+- **Evidencia de Verificación (Provenance):** Verificado con pytest (24 passed, 1 skipped en 5.36s, excluyendo test_multimodal.py por ffmpeg ausente) y tsc --noEmit + vite build en verde (1844 modulos, 1.17s).

@@ -31,3 +31,18 @@ Descubrimientos técnicos verificados y trampas semánticas del ámbito `fronten
 - **Causa Raíz:** Lanzar System.Windows.Forms.FolderBrowserDialog desde powershell.exe ejecutado en segundo plano por FastAPI pasando un Form oculto ($top sin Show()) provoca que el dialogo quede invisible/colgado detras del navegador bloqueando la UI.
 - **Solución Determinista:** Reemplazar el dialogo externo FolderBrowserDialog por un explorador integrado dentro del modal React conectado al endpoint GET /api/system/browse (unidades de disco, accesos rapidos y listado directo de subcarpetas en Python).
 - **Evidencia de Verificación (Provenance):** Verificado en vivo contra el backend activo http://127.0.0.1:8000/api/system/browse (14 subcarpetas y unidades C:\, W:\ devueltas al instante), 10 passed + 1 skipped en pytest (1.43s) y tsc + vite build limpio en 962ms.
+
+---
+
+## [QW4-EP-012] Miniaturas de adjuntos en historial y TS18047 con opcional chaining
+- **Estado:** `VERIFIED`
+- **Fecha:** `2026-12-04`
+- **Ámbito:** `frontend`
+- **Entorno / Herramientas:** `Windows 11 Pro, React 18.3.1, TypeScript 5.7.2 (strict), Vite 6.4.6`
+- **Ocurrencias:** `1`
+- **Regla Promovida:** `Ninguna`
+- **Síntoma / Log Exacto:** TS18047: 'blk.userMsg' is possibly 'null' al renderizar chips de adjunto con miniaturas en el historial de ChatPane.tsx.
+- **Trampa Semántica (Hipótesis Descartadas):** Envolver el bloque completo en un if (blk.userMsg && ...) que duplicaba la estructura JSX del bloque de mensaje, o usar non-null assertion (!) que oculta el caso null en tiempo de ejecucion.
+- **Causa Raíz:** El narrowing de TypeScript no se propaga a traves de la expresion de acceso anidado blk.userMsg?.attachment_previews?.[aid] cuando el tipo de blk.userMsg es Message | null; el compilador estricto exige un guard explicito antes de cualquier acceso encadenado.
+- **Solución Determinista:** Anadir attachment_previews?: Record<string, string> | null a la interfaz Message (types.ts) y usar opcional chaining completo (blk.userMsg?.attachment_previews?.[aid]) en el JSX de ChatPane.tsx, resolviendo el narrowing sin duplicar JSX ni usar !.
+- **Evidencia de Verificación (Provenance):** Verificado con tsc --noEmit (0 errores) + vite build (1844 modulos, 1.17s) tras la edicion, y backend pytest (24 passed, 1 skipped) confirmando que attachment_previews llega poblado desde GET /api/sessions/{id}.

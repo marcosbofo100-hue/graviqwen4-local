@@ -10,7 +10,14 @@ dependencies = [
     "pydantic>=2.7",
     "psutil>=6.0",
     "pillow>=10.4",
+    "pymupdf>=1.25",
     "python-multipart>=0.0.12",
+    "faster-whisper>=1.2.1",
+    # faster-whisper 1.2.1 llama a av.open(..., metadata_errors="ignore"),
+    # argumento eliminado en PyAV 17+; fijar techo para evitar el TypeError.
+    "av>=12,<17",
+    "nvidia-ml-py>=13.620.70",
+    "pywinpty>=2.0 ; sys_platform == 'win32'",
 ]
 
 [dependency-groups]

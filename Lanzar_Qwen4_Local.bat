@@ -7,11 +7,11 @@ where wt >nul 2>&1
 if %ERRORLEVEL%==0 (
     start "" wt -w qwen4 ^
         new-tab --title "GraviQwen 4 LLM" -d "%ROOT%" powershell -NoExit -NoProfile -ExecutionPolicy Bypass -File "%ROOT%\scripts\start_llama.ps1" ; ^
-        new-tab --title "GraviQwen 4 Backend" -d "%ROOT%" powershell -NoExit -NoProfile -ExecutionPolicy Bypass -File "%ROOT%\scripts\start_backend.ps1" ; ^
+        new-tab --title "GraviQwen 4 Backend" -d "%ROOT%" powershell -NoExit -NoProfile -ExecutionPolicy Bypass -File "%ROOT%\scripts\start_backend.ps1" -NoReload ; ^
         new-tab --title "GraviQwen 4 Frontend" -d "%ROOT%" powershell -NoExit -NoProfile -ExecutionPolicy Bypass -File "%ROOT%\scripts\start_frontend.ps1"
 ) else (
     start "GraviQwen 4 LLM" /D "%ROOT%" powershell -NoExit -NoProfile -ExecutionPolicy Bypass -File "%ROOT%\scripts\start_llama.ps1"
-    start "GraviQwen 4 Backend" /D "%ROOT%" powershell -NoExit -NoProfile -ExecutionPolicy Bypass -File "%ROOT%\scripts\start_backend.ps1"
+    start "GraviQwen 4 Backend" /D "%ROOT%" powershell -NoExit -NoProfile -ExecutionPolicy Bypass -File "%ROOT%\scripts\start_backend.ps1" -NoReload
     start "GraviQwen 4 Frontend" /D "%ROOT%" powershell -NoExit -NoProfile -ExecutionPolicy Bypass -File "%ROOT%\scripts\start_frontend.ps1"
 )
 

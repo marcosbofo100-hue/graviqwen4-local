@@ -5,15 +5,28 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+import time
 import uuid
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
 
+_TS_LOCK = threading.Lock()
+_LAST_TS_US = 0
+
+
 def utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    """Devuelve timestamp ISO UTC estrictamente monotono con microsegundos fijos."""
+    global _LAST_TS_US
+    now_us = time.time_ns() // 1_000
+    with _TS_LOCK:
+        if now_us <= _LAST_TS_US:
+            now_us = _LAST_TS_US + 1
+        _LAST_TS_US = now_us
+    sec, rem = divmod(now_us, 1_000_000)
+    return datetime.fromtimestamp(sec, tz=timezone.utc).replace(microsecond=rem).isoformat(timespec="microseconds")
 
 
 def new_id() -> str:
@@ -27,23 +40,44 @@ class Storage:
         self.db_path = db_path
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
+        self._conn: sqlite3.Connection | None = None
         self._init_schema()
+
+    def _ensure_conn(self) -> sqlite3.Connection:
+        if self._conn is None:
+            conn = sqlite3.connect(self.db_path, check_same_thread=False, timeout=15.0)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA foreign_keys=ON")
+            conn.execute("PRAGMA temp_store=MEMORY")
+            conn.execute("PRAGMA cache_size=-16384")
+            conn.execute("PRAGMA mmap_size=67108864")
+            self._conn = conn
+        return self._conn
+
+    def close(self) -> None:
+        with self._lock:
+            if self._conn is not None:
+                try:
+                    self._conn.execute("PRAGMA optimize")
+                except sqlite3.Error:
+                    pass
+                try:
+                    self._conn.close()
+                finally:
+                    self._conn = None
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
         with self._lock:
-            conn = sqlite3.connect(self.db_path, check_same_thread=False, timeout=15.0)
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA foreign_keys=ON")
+            conn = self._ensure_conn()
             try:
                 yield conn
                 conn.commit()
             except Exception:
                 conn.rollback()
                 raise
-            finally:
-                conn.close()
 
     def _init_schema(self) -> None:
         with self._connect() as conn:
@@ -66,6 +100,7 @@ class Storage:
                     total_completion_tokens INTEGER NOT NULL DEFAULT 0,
                     compacted_summary TEXT,
                     compacted_before_rowid INTEGER NOT NULL DEFAULT 0,
+                    steps_json TEXT NOT NULL DEFAULT '[]',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
@@ -79,6 +114,7 @@ class Storage:
                     tool_call_id TEXT,
                     attachments_json TEXT NOT NULL DEFAULT '[]',
                     usage_json TEXT,
+                    context_note TEXT,
                     created_at TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS diffs (
@@ -91,6 +127,7 @@ class Storage:
                     new_content TEXT NOT NULL,
                     existed_before INTEGER NOT NULL,
                     status TEXT NOT NULL,
+                    review_status TEXT NOT NULL DEFAULT 'accepted',
                     created_at TEXT NOT NULL,
                     resolved_at TEXT
                 );
@@ -126,42 +163,119 @@ class Storage:
                     metadata_json TEXT NOT NULL,
                     created_at TEXT NOT NULL
                 );
+                CREATE INDEX IF NOT EXISTS idx_sessions_project_updated
+                    ON sessions (project_id, updated_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_messages_session_order
+                    ON messages (session_id, created_at ASC);
+                CREATE INDEX IF NOT EXISTS idx_diffs_session_order
+                    ON diffs (session_id, created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_approvals_session_order
+                    ON command_approvals (session_id, created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_artifacts_session_order
+                    ON artifacts (session_id, created_at DESC);
                 """
             )
+            proj_cols = {r["name"] for r in conn.execute("PRAGMA table_info(projects)").fetchall()}
+            if "is_scratch" not in proj_cols:
+                conn.execute(
+                    "ALTER TABLE projects ADD COLUMN is_scratch INTEGER NOT NULL DEFAULT 0"
+                )
             cols = {r["name"] for r in conn.execute("PRAGMA table_info(sessions)").fetchall()}
             if "compacted_before_rowid" not in cols:
                 conn.execute(
                     "ALTER TABLE sessions ADD COLUMN compacted_before_rowid INTEGER NOT NULL DEFAULT 0"
                 )
+            if "steps_json" not in cols:
+                conn.execute(
+                    "ALTER TABLE sessions ADD COLUMN steps_json TEXT NOT NULL DEFAULT '[]'"
+                )
+            diff_cols = {r["name"] for r in conn.execute("PRAGMA table_info(diffs)").fetchall()}
+            if "review_status" not in diff_cols:
+                conn.execute(
+                    "ALTER TABLE diffs ADD COLUMN review_status TEXT NOT NULL DEFAULT 'accepted'"
+                )
+            cmd_cols = {r["name"] for r in conn.execute("PRAGMA table_info(command_approvals)").fetchall()}
+            if "risk_level" not in cmd_cols:
+                conn.execute("ALTER TABLE command_approvals ADD COLUMN risk_level TEXT")
+            if "risk_reason" not in cmd_cols:
+                conn.execute("ALTER TABLE command_approvals ADD COLUMN risk_reason TEXT")
+            if "suggested_prefix" not in cmd_cols:
+                conn.execute("ALTER TABLE command_approvals ADD COLUMN suggested_prefix TEXT")
+            msg_cols = {r["name"] for r in conn.execute("PRAGMA table_info(messages)").fetchall()}
+            if "context_note" not in msg_cols:
+                conn.execute("ALTER TABLE messages ADD COLUMN context_note TEXT")
 
     # --- Projects ---
-    def create_or_get_project(self, root_path: str, name: str | None = None) -> dict[str, Any]:
+    @staticmethod
+    def _decode_project(row: sqlite3.Row) -> dict[str, Any]:
+        data = dict(row)
+        data["is_scratch"] = bool(data.get("is_scratch", 0))
+        return data
+
+    def create_or_get_project(
+        self,
+        root_path: str,
+        name: str | None = None,
+        is_scratch: bool = False,
+    ) -> dict[str, Any]:
         now = utc_now()
+        scratch_flag = 1 if is_scratch else 0
         with self._connect() as conn:
             row = conn.execute("SELECT * FROM projects WHERE root_path = ?", (root_path,)).fetchone()
             if row:
-                conn.execute("UPDATE projects SET updated_at = ? WHERE id = ?", (now, row["id"]))
+                conn.execute(
+                    "UPDATE projects SET updated_at = ?, is_scratch = CASE WHEN ? = 1 THEN 1 ELSE is_scratch END WHERE id = ?",
+                    (now, scratch_flag, row["id"]),
+                )
                 updated = conn.execute("SELECT * FROM projects WHERE id = ?", (row["id"],)).fetchone()
-                return dict(updated)
+                return self._decode_project(updated)
             pid = new_id()
             proj_name = name or Path(root_path).name or root_path
             conn.execute(
-                "INSERT INTO projects (id, name, root_path, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
-                (pid, proj_name, root_path, now, now),
+                "INSERT INTO projects (id, name, root_path, is_scratch, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (pid, proj_name, root_path, scratch_flag, now, now),
             )
-            return dict(conn.execute("SELECT * FROM projects WHERE id = ?", (pid,)).fetchone())
+            return self._decode_project(conn.execute("SELECT * FROM projects WHERE id = ?", (pid,)).fetchone())
 
-    def list_projects(self) -> list[dict[str, Any]]:
+    def list_projects(self, include_scratch: bool = False) -> list[dict[str, Any]]:
         with self._connect() as conn:
-            rows = conn.execute("SELECT * FROM projects ORDER BY updated_at DESC").fetchall()
-            return [dict(r) for r in rows]
+            if include_scratch:
+                rows = conn.execute("SELECT * FROM projects ORDER BY updated_at DESC").fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM projects WHERE COALESCE(is_scratch, 0) = 0 ORDER BY updated_at DESC"
+                ).fetchall()
+            return [self._decode_project(r) for r in rows]
 
     def get_project(self, project_id: str) -> dict[str, Any] | None:
         with self._connect() as conn:
             row = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
-            return dict(row) if row else None
+            return self._decode_project(row) if row else None
+
+    def resolve_workspace_root(self, project: dict[str, Any], session_id: str | None = None) -> Path:
+        """Devuelve la raiz de trabajo real; en modo 'Sin proyecto' aisla cada sesion en session_<id>."""
+        base = Path(project["root_path"]).resolve()
+        if project.get("is_scratch") and session_id:
+            clean_sid = "".join(ch for ch in str(session_id) if ch.isalnum() or ch in ("-", "_"))
+            if clean_sid:
+                target = (base / f"session_{clean_sid}").resolve()
+                if target == base or base in target.parents:
+                    target.mkdir(parents=True, exist_ok=True)
+                    return target
+        return base
 
     # --- Sessions ---
+    @staticmethod
+    def _decode_session(row: sqlite3.Row) -> dict[str, Any]:
+        data = dict(row)
+        raw_steps = data.pop("steps_json", "[]")
+        try:
+            parsed = json.loads(raw_steps) if raw_steps else []
+            data["steps"] = parsed if isinstance(parsed, list) else []
+        except (TypeError, json.JSONDecodeError):
+            data["steps"] = []
+        return data
+
     def create_session(self, project_id: str, title: str, mode: str, reasoning_effort: str) -> dict[str, Any]:
         sid = new_id()
         now = utc_now()
@@ -172,7 +286,7 @@ class Storage:
                    VALUES (?, ?, ?, ?, ?, ?, ?)""",
                 (sid, project_id, title, mode, reasoning_effort, now, now),
             )
-            return dict(conn.execute("SELECT * FROM sessions WHERE id = ?", (sid,)).fetchone())
+            return self._decode_session(conn.execute("SELECT * FROM sessions WHERE id = ?", (sid,)).fetchone())
 
     def list_sessions(self, project_id: str) -> list[dict[str, Any]]:
         with self._connect() as conn:
@@ -180,12 +294,106 @@ class Storage:
                 "SELECT * FROM sessions WHERE project_id = ? ORDER BY updated_at DESC",
                 (project_id,),
             ).fetchall()
-            return [dict(r) for r in rows]
+            return [self._decode_session(r) for r in rows]
 
     def get_session(self, session_id: str) -> dict[str, Any] | None:
         with self._connect() as conn:
             row = conn.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
-            return dict(row) if row else None
+            return self._decode_session(row) if row else None
+
+    def update_session_steps(self, session_id: str, steps: list[dict[str, str]]) -> None:
+        now = utc_now()
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE sessions SET steps_json = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(steps, ensure_ascii=False), now, session_id),
+            )
+
+    def delete_session(self, session_id: str) -> bool:
+        """Elimina una sesion y todo lo asociado (mensajes, diffs, aprobaciones, artefactos).
+
+        Las claves foraneas de messages/diffs/command_approvals/artifacts usan
+        ON DELETE CASCADE, por lo que basta con borrar la fila de sessions.
+        Devuelve True si se elimino alguna fila, False si la sesion no existia.
+        """
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+            return cur.rowcount > 0
+
+    def rename_session(self, session_id: str, title: str) -> dict[str, Any] | None:
+        clean = (title or "").strip()[:120]
+        if not clean:
+            return self.get_session(session_id)
+        now = utc_now()
+        with self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE sessions SET title = ?, updated_at = ? WHERE id = ?",
+                (clean, now, session_id),
+            )
+            if cur.rowcount == 0:
+                return None
+            row = conn.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
+            return self._decode_session(dict(row)) if row else None
+
+    def search_project_messages(
+        self,
+        project_id: str,
+        query: str,
+        *,
+        limit: int = 40,
+    ) -> list[dict[str, Any]]:
+        clean_q = (query or "").strip()
+        if not clean_q:
+            return []
+        like_pat = f"%{clean_q}%"
+        safe_limit = max(1, min(int(limit), 100))
+        with self._connect() as conn:
+            rows = conn.execute(
+                """SELECT m.id AS message_id, m.session_id, s.title AS session_title,
+                          m.role, m.content, m.created_at
+                   FROM messages m
+                   JOIN sessions s ON s.id = m.session_id
+                   WHERE s.project_id = ? AND m.role IN ('user', 'assistant') AND m.content LIKE ?
+                   ORDER BY m.created_at DESC
+                   LIMIT ?""",
+                (project_id, like_pat, safe_limit),
+            ).fetchall()
+            out: list[dict[str, Any]] = []
+            q_lower = clean_q.lower()
+            for r in rows:
+                text = str(r["content"] or "")
+                idx = text.lower().find(q_lower)
+                if idx >= 0:
+                    start = max(0, idx - 60)
+                    end = min(len(text), idx + len(clean_q) + 90)
+                    snippet = ("..." if start > 0 else "") + text[start:end] + ("..." if end < len(text) else "")
+                else:
+                    snippet = text[:150]
+                out.append(
+                    {
+                        "message_id": r["message_id"],
+                        "session_id": r["session_id"],
+                        "session_title": r["session_title"],
+                        "role": r["role"],
+                        "snippet": snippet,
+                        "created_at": r["created_at"],
+                    }
+                )
+            return out
+
+    def cancel_pending_approvals_for_session(self, session_id: str) -> dict[str, int]:
+        """Marca como rechazadas aprobaciones/diffs pendientes si un turno termina o se cancela."""
+        now = utc_now()
+        with self._connect() as conn:
+            c1 = conn.execute(
+                "UPDATE command_approvals SET status = 'rejected', resolved_at = ? WHERE session_id = ? AND status = 'pending'",
+                (now, session_id),
+            )
+            c2 = conn.execute(
+                "UPDATE diffs SET status = 'rejected', review_status = 'rejected', resolved_at = ? WHERE session_id = ? AND status = 'pending'",
+                (now, session_id),
+            )
+            return {"commands_cancelled": int(c1.rowcount or 0), "diffs_cancelled": int(c2.rowcount or 0)}
 
     def update_session_settings(
         self,
@@ -237,14 +445,15 @@ class Storage:
         tool_call_id: str | None = None,
         attachments: list[str] | None = None,
         usage: dict[str, Any] | None = None,
+        context_note: str | None = None,
     ) -> dict[str, Any]:
         mid = new_id()
         now = utc_now()
         with self._connect() as conn:
             conn.execute(
                 """INSERT INTO messages
-                   (id, session_id, role, content, reasoning_content, tool_calls_json, tool_call_id, attachments_json, usage_json, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   (id, session_id, role, content, reasoning_content, tool_calls_json, tool_call_id, attachments_json, usage_json, context_note, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     mid,
                     session_id,
@@ -255,6 +464,7 @@ class Storage:
                     tool_call_id,
                     json.dumps(attachments or [], ensure_ascii=False),
                     json.dumps(usage, ensure_ascii=False) if usage is not None else None,
+                    context_note,
                     now,
                 ),
             )
@@ -269,6 +479,83 @@ class Storage:
                 (session_id,),
             ).fetchall()
             return [self._decode_message(dict(r)) for r in rows]
+
+    def list_recent_llm_messages(self, session_id: str, cutoff_rowid: int = 0) -> list[dict[str, Any]]:
+        """Devuelve solo mensajes desde cutoff_rowid (mas ultimo user activo si quedo atras) para LLM."""
+        if cutoff_rowid <= 0:
+            return self.list_messages(session_id)
+        with self._connect() as conn:
+            effective_from = cutoff_rowid
+            first_row = conn.execute(
+                "SELECT rowid AS _rowid, role FROM messages WHERE session_id = ? AND rowid >= ? ORDER BY rowid ASC LIMIT 1",
+                (session_id, cutoff_rowid),
+            ).fetchone()
+            if first_row and first_row["role"] == "tool":
+                prev_non_tool = conn.execute(
+                    "SELECT rowid AS _rowid FROM messages WHERE session_id = ? AND rowid < ? AND role != 'tool' ORDER BY rowid DESC LIMIT 1",
+                    (session_id, first_row["_rowid"]),
+                ).fetchone()
+                if prev_non_tool:
+                    effective_from = int(prev_non_tool["_rowid"])
+
+            rows = conn.execute(
+                "SELECT rowid AS _rowid, * FROM messages WHERE session_id = ? AND rowid >= ? ORDER BY rowid ASC",
+                (session_id, effective_from),
+            ).fetchall()
+            decoded = [self._decode_message(dict(r)) for r in rows]
+
+            if not any(m["role"] == "user" for m in decoded):
+                active_user = conn.execute(
+                    "SELECT rowid AS _rowid, * FROM messages WHERE session_id = ? AND role = 'user' AND rowid < ? ORDER BY rowid DESC LIMIT 1",
+                    (session_id, effective_from),
+                ).fetchone()
+                if active_user:
+                    decoded.insert(0, self._decode_message(dict(active_user)))
+            return decoded
+
+    def get_message_with_rowid(self, session_id: str, message_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT rowid AS _rowid, * FROM messages WHERE id = ? AND session_id = ?",
+                (message_id, session_id),
+            ).fetchone()
+            return self._decode_message(dict(row)) if row else None
+
+    def rewind_session_from_message(
+        self,
+        session_id: str,
+        target_rowid: int,
+        cutoff_ts: str,
+    ) -> dict[str, int]:
+        """Elimina mensajes desde target_rowid y artefactos/aprobaciones/diffs posteriores a cutoff_ts."""
+        now = utc_now()
+        with self._connect() as conn:
+            cur_msg = conn.execute(
+                "DELETE FROM messages WHERE session_id = ? AND rowid >= ?",
+                (session_id, target_rowid),
+            )
+            cur_diff = conn.execute(
+                "DELETE FROM diffs WHERE session_id = ? AND created_at >= ?",
+                (session_id, cutoff_ts),
+            )
+            cur_cmd = conn.execute(
+                "DELETE FROM command_approvals WHERE session_id = ? AND created_at >= ?",
+                (session_id, cutoff_ts),
+            )
+            cur_art = conn.execute(
+                "DELETE FROM artifacts WHERE session_id = ? AND created_at >= ?",
+                (session_id, cutoff_ts),
+            )
+            conn.execute(
+                "UPDATE sessions SET steps_json = '[]', updated_at = ? WHERE id = ?",
+                (now, session_id),
+            )
+        return {
+            "deleted_messages": cur_msg.rowcount,
+            "deleted_diffs": cur_diff.rowcount,
+            "deleted_commands": cur_cmd.rowcount,
+            "deleted_artifacts": cur_art.rowcount,
+        }
 
     @staticmethod
     def _decode_message(row: dict[str, Any]) -> dict[str, Any]:
@@ -313,6 +600,84 @@ class Storage:
             row = conn.execute("SELECT * FROM attachments WHERE id = ?", (attachment_id,)).fetchone()
             return self._decode_attachment(dict(row)) if row else None
 
+    def get_attachment_previews(self, attachment_ids: list[str]) -> dict[str, str]:
+        """Obtiene solo la primera miniatura data_url de multiples adjuntos en una consulta."""
+        clean_ids = list(dict.fromkeys(aid for aid in attachment_ids if aid))
+        if not clean_ids:
+            return {}
+        placeholders = ",".join("?" for _ in clean_ids)
+        previews: dict[str, str] = {}
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT id, json_extract(processed_frames_json, '$[0].data_url') AS preview_url "
+                f"FROM attachments WHERE id IN ({placeholders})",
+                tuple(clean_ids),
+            ).fetchall()
+            for r in rows:
+                url = r["preview_url"]
+                if isinstance(url, str) and url:
+                    previews[r["id"]] = url
+        return previews
+
+    def get_attachments_metadata(self, attachment_ids: list[str]) -> dict[str, dict[str, Any]]:
+        """Obtiene metadatos ligeros de adjuntos (sin base64) en una sola consulta."""
+        clean_ids = list(dict.fromkeys(aid for aid in attachment_ids if aid))
+        if not clean_ids:
+            return {}
+        placeholders = ",".join("?" for _ in clean_ids)
+        out: dict[str, dict[str, Any]] = {}
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT id, kind, original_filename, metadata_json, created_at "
+                f"FROM attachments WHERE id IN ({placeholders})",
+                tuple(clean_ids),
+            ).fetchall()
+            for r in rows:
+                try:
+                    meta = json.loads(r["metadata_json"] or "{}")
+                except (TypeError, json.JSONDecodeError):
+                    meta = {}
+                out[r["id"]] = {
+                    "id": r["id"],
+                    "kind": r["kind"],
+                    "original_filename": r["original_filename"],
+                    "metadata": meta if isinstance(meta, dict) else {},
+                    "created_at": r["created_at"],
+                }
+        return out
+
+    def list_session_attachment_refs(self, session_id: str) -> list[dict[str, Any]]:
+        """Lista cronologicamente los adjuntos enviados por el usuario en toda la sesion (sin base64)."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT attachments_json FROM messages WHERE session_id = ? AND role = 'user' ORDER BY rowid ASC",
+                (session_id,),
+            ).fetchall()
+        ordered_ids: list[str] = []
+        turn_hint: dict[str, int] = {}
+        user_turn = 0
+        for r in rows:
+            user_turn += 1
+            try:
+                aids = json.loads(r["attachments_json"] or "[]")
+            except (TypeError, json.JSONDecodeError):
+                aids = []
+            if not isinstance(aids, list):
+                continue
+            for aid in aids:
+                if isinstance(aid, str) and aid and aid not in turn_hint:
+                    ordered_ids.append(aid)
+                    turn_hint[aid] = user_turn
+        if not ordered_ids:
+            return []
+        meta_map = self.get_attachments_metadata(ordered_ids)
+        refs: list[dict[str, Any]] = []
+        for aid in ordered_ids:
+            info = meta_map.get(aid)
+            if info:
+                refs.append({**info, "user_turn": turn_hint[aid]})
+        return refs
+
     @staticmethod
     def _decode_attachment(row: dict[str, Any]) -> dict[str, Any]:
         row["frames"] = json.loads(row.pop("processed_frames_json"))
@@ -332,6 +697,7 @@ class Storage:
         new_content: str,
         existed_before: bool,
         status: str = "pending",
+        review_status: str = "unreviewed",
     ) -> dict[str, Any]:
         did = new_id()
         now = utc_now()
@@ -339,8 +705,8 @@ class Storage:
         with self._connect() as conn:
             conn.execute(
                 """INSERT INTO diffs
-                   (id, session_id, project_id, rel_path, diff_text, original_content, new_content, existed_before, status, created_at, resolved_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   (id, session_id, project_id, rel_path, diff_text, original_content, new_content, existed_before, status, review_status, created_at, resolved_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     did,
                     session_id,
@@ -351,6 +717,7 @@ class Storage:
                     new_content,
                     1 if existed_before else 0,
                     status,
+                    review_status,
                     now,
                     resolved,
                 ),
@@ -368,10 +735,15 @@ class Storage:
             data["existed_before"] = bool(data["existed_before"])
             return data
 
-    def list_diffs(self, session_id: str) -> list[dict[str, Any]]:
+    def list_diffs(self, session_id: str, include_contents: bool = False) -> list[dict[str, Any]]:
+        cols = (
+            "*"
+            if include_contents
+            else "id, session_id, project_id, rel_path, diff_text, existed_before, status, review_status, created_at, resolved_at"
+        )
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT * FROM diffs WHERE session_id = ? ORDER BY created_at DESC",
+                f"SELECT {cols} FROM diffs WHERE session_id = ? ORDER BY created_at DESC, rowid DESC",
                 (session_id,),
             ).fetchall()
             out = []
@@ -381,12 +753,33 @@ class Storage:
                 out.append(d)
             return out
 
-    def update_diff_status(self, diff_id: str, status: str) -> dict[str, Any] | None:
+    def update_diff_status(
+        self,
+        diff_id: str,
+        status: str,
+        *,
+        review_status: str | None = None,
+    ) -> dict[str, Any] | None:
+        now = utc_now()
+        with self._connect() as conn:
+            if review_status is not None:
+                conn.execute(
+                    "UPDATE diffs SET status = ?, review_status = ?, resolved_at = ? WHERE id = ?",
+                    (status, review_status, now, diff_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE diffs SET status = ?, resolved_at = ? WHERE id = ?",
+                    (status, now, diff_id),
+                )
+        return self.get_diff(diff_id)
+
+    def update_diff_review_status(self, diff_id: str, review_status: str) -> dict[str, Any] | None:
         now = utc_now()
         with self._connect() as conn:
             conn.execute(
-                "UPDATE diffs SET status = ?, resolved_at = ? WHERE id = ?",
-                (status, now, diff_id),
+                "UPDATE diffs SET review_status = ?, resolved_at = COALESCE(resolved_at, ?) WHERE id = ?",
+                (review_status, now, diff_id),
             )
         return self.get_diff(diff_id)
 
@@ -399,6 +792,9 @@ class Storage:
         command: str,
         cwd_rel: str,
         status: str = "pending",
+        risk_level: str | None = None,
+        risk_reason: str | None = None,
+        suggested_prefix: str | None = None,
     ) -> dict[str, Any]:
         cid = new_id()
         now = utc_now()
@@ -406,9 +802,9 @@ class Storage:
         with self._connect() as conn:
             conn.execute(
                 """INSERT INTO command_approvals
-                   (id, session_id, project_id, command, cwd_rel, status, created_at, resolved_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                (cid, session_id, project_id, command, cwd_rel, status, now, resolved),
+                   (id, session_id, project_id, command, cwd_rel, status, risk_level, risk_reason, suggested_prefix, created_at, resolved_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (cid, session_id, project_id, command, cwd_rel, status, risk_level, risk_reason, suggested_prefix, now, resolved),
             )
             return dict(conn.execute("SELECT * FROM command_approvals WHERE id = ?", (cid,)).fetchone())
 
@@ -471,3 +867,85 @@ class Storage:
                 (session_id,),
             ).fetchall()
             return [dict(r) for r in rows]
+
+    def find_artifact_by_filename(self, project_id: str, filename: str) -> dict[str, Any] | None:
+        target = Path(filename).name.lower()
+        if not target:
+            return None
+        with self._connect() as conn:
+            row = conn.execute(
+                """SELECT * FROM artifacts
+                   WHERE project_id = ? AND lower(filename) = ?
+                   ORDER BY created_at DESC LIMIT 1""",
+                (project_id, target),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def prune_orphan_attachments(
+        self,
+        uploads_dir: Path | None = None,
+        *,
+        min_age_seconds: int = 600,
+    ) -> dict[str, int]:
+        """Elimina adjuntos sin referencias en mensajes (respetando min_age_seconds) y sus archivos en disco."""
+        cutoff_iso = (
+            datetime.now(timezone.utc) - timedelta(seconds=max(0, min_age_seconds))
+        ).isoformat()
+        removed_paths: list[str] = []
+        removed_rows = 0
+
+        with self._connect() as conn:
+            referenced: set[str] = set()
+            for r in conn.execute(
+                "SELECT attachments_json FROM messages WHERE attachments_json != '[]'"
+            ).fetchall():
+                try:
+                    ids = json.loads(r["attachments_json"] or "[]")
+                    if isinstance(ids, list):
+                        referenced.update(str(x) for x in ids if x)
+                except json.JSONDecodeError:
+                    continue
+
+            rows = conn.execute("SELECT id, stored_path, created_at FROM attachments").fetchall()
+            orphan_ids: list[str] = []
+            for row in rows:
+                aid = str(row["id"])
+                if aid in referenced:
+                    continue
+                if min_age_seconds > 0 and str(row["created_at"] or "") > cutoff_iso:
+                    continue
+                orphan_ids.append(aid)
+                if row["stored_path"]:
+                    removed_paths.append(str(row["stored_path"]))
+
+            if orphan_ids:
+                placeholders = ",".join("?" for _ in orphan_ids)
+                cur = conn.execute(f"DELETE FROM attachments WHERE id IN ({placeholders})", tuple(orphan_ids))
+                removed_rows = int(cur.rowcount or 0)
+
+        removed_files = 0
+        if uploads_dir is not None and removed_paths:
+            try:
+                uploads_res = uploads_dir.resolve()
+                for raw_p in removed_paths:
+                    try:
+                        fpath = Path(raw_p).resolve()
+                        if fpath.is_relative_to(uploads_res) and fpath.is_file():
+                            fpath.unlink()
+                            removed_files += 1
+                    except OSError:
+                        continue
+            except OSError:
+                pass
+
+        return {"removed_rows": removed_rows, "removed_files": removed_files}
+
+    def maintain(self, *, run_vacuum: bool = False) -> None:
+        """Ejecuta optimizacion y checkpoint WAL sobre SQLite (y VACUUM opcional)."""
+        with self._lock:
+            conn = self._ensure_conn()
+            conn.commit()
+            conn.execute("PRAGMA optimize")
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            if run_vacuum:
+                conn.execute("VACUUM")

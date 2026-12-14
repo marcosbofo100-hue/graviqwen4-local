@@ -4,16 +4,176 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from .approvals import ApprovalManager
-from .config import Settings
-from .llm_client import LlamaClient, StreamResult, repair_json_args
-from .models import ChatTurnRequest
+from .config import Settings, load_ui_settings
+from .llm_client import ContextSizeExceededError, LlamaClient, StreamResult, repair_json_args
+from .models import ChatTurnRequest, EditorContextIn
 from .storage import Storage
-from .tools import PLAN_TOOLS_SCHEMA, TOOLS_SCHEMA, ToolExecutor
+from .tools import (
+    EXECUTE_TOOLS_SCHEMA,
+    ORCHESTRATOR_TOOLS_SCHEMA,
+    PLAN_TOOLS_SCHEMA,
+    SUBAGENT_EDIT_TOOLS_SCHEMA,
+    TOOLS_SCHEMA,
+    ToolExecutor,
+)
 from .workspace import read_project_rules
+
+
+def _estimate_message_tokens(msg: dict[str, Any]) -> int:
+    """Estimacion conservadora de tokens para un mensaje (OpenAI o fila SQLite)."""
+    chars = 0
+    image_tokens = 0
+    content = msg.get("content")
+    if isinstance(content, str):
+        chars += len(content)
+    elif isinstance(content, list):
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            btype = block.get("type")
+            if btype == "text":
+                chars += len(str(block.get("text") or ""))
+            elif btype == "image_url":
+                image_tokens += 1500
+
+    attachments = msg.get("attachments") or []
+    if attachments and not isinstance(content, list):
+        image_tokens += 1500 * len(attachments)
+
+    reasoning_val = msg.get("reasoning_content")
+    if isinstance(reasoning_val, str) and reasoning_val:
+        chars += len(reasoning_val)
+
+    for tc in msg.get("tool_calls") or []:
+        if not isinstance(tc, dict):
+            continue
+        fn = tc.get("function") or {}
+        chars += len(str(fn.get("name") or "")) + len(str(fn.get("arguments") or "")) + 20
+
+    return (chars + 2) // 3 + image_tokens + 8
+
+
+def _estimate_payload_tokens(
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]] | None = None,
+) -> int:
+    total = sum(_estimate_message_tokens(m) for m in messages)
+    if tools:
+        total += (len(json.dumps(tools, ensure_ascii=False)) + 2) // 3
+    return total
+
+
+def _truncate_middle(text: str, max_chars: int) -> str:
+    if len(text) <= max_chars:
+        return text
+    marker = "\n...[contenido recortado por limite de contexto]...\n"
+    if max_chars <= len(marker) + 40:
+        return text[:max_chars]
+    head = (max_chars - len(marker)) // 2
+    tail = max_chars - len(marker) - head
+    return text[:head] + marker + text[-tail:]
+
+
+def _fit_messages_to_context(
+    messages: list[dict[str, Any]],
+    *,
+    aggressive: bool = False,
+) -> list[dict[str, Any]]:
+    """Recorta salidas largas o mensajes intermedios para recuperar una peticion tras overflow."""
+    max_tool_chars = 1200 if aggressive else 3000
+    max_text_chars = 1500 if aggressive else 4000
+
+    trimmed: list[dict[str, Any]] = []
+    media_msg_indices = [
+        idx
+        for idx, m in enumerate(messages)
+        if isinstance(m.get("content"), list)
+        and any(isinstance(b, dict) and b.get("type") == "image_url" for b in m["content"])
+    ]
+    user_media_msgs = [idx for idx in media_msg_indices if messages[idx].get("role") == "user"]
+    tool_media_msgs = [idx for idx in media_msg_indices if messages[idx].get("role") == "tool"]
+    keep_media_msgs: set[int] = set()
+    if user_media_msgs:
+        keep_media_msgs.add(user_media_msgs[-1])
+    if tool_media_msgs:
+        keep_media_msgs.add(tool_media_msgs[-1])
+
+    for i, m in enumerate(messages):
+        copy_m = dict(m)
+        role = copy_m.get("role")
+        content = copy_m.get("content")
+        if role == "tool" and isinstance(content, str) and len(content) > max_tool_chars:
+            copy_m["content"] = _truncate_middle(content, max_tool_chars)
+        elif role == "assistant" and isinstance(content, str) and i > 1 and len(content) > max_text_chars:
+            copy_m["content"] = _truncate_middle(content, max_text_chars)
+        elif aggressive and isinstance(content, list):
+            new_blocks: list[dict[str, Any]] = []
+            img_indices = [idx for idx, b in enumerate(content) if isinstance(b, dict) and b.get("type") == "image_url"]
+            keep_img_idx = img_indices[-1] if len(img_indices) > 1 else -1
+            drop_all_imgs_in_msg = len(media_msg_indices) > 1 and i not in keep_media_msgs
+            for idx, b in enumerate(content):
+                if isinstance(b, dict) and b.get("type") == "image_url" and (
+                    drop_all_imgs_in_msg or (len(img_indices) > 1 and idx != keep_img_idx)
+                ):
+                    new_blocks.append({"type": "text", "text": "[Imagen previa omitida por limite de contexto]"})
+                elif isinstance(b, dict) and b.get("type") == "text" and len(str(b.get("text") or "")) > max_text_chars * 2:
+                    new_blocks.append({"type": "text", "text": _truncate_middle(str(b["text"]), max_text_chars * 2)})
+                else:
+                    new_blocks.append(b)
+            copy_m["content"] = new_blocks
+        elif role == "user" and aggressive and isinstance(content, str) and len(content) > max_text_chars * 2:
+            copy_m["content"] = _truncate_middle(content, max_text_chars * 2)
+        trimmed.append(copy_m)
+
+    if aggressive and len(trimmed) > 5:
+        # Preservar system, posible resumen/usuario inicial y los ultimos 2 mensajes coherentes
+        head_end = 1
+        while head_end < len(trimmed) and trimmed[head_end].get("role") in ("assistant", "user") and head_end <= 2:
+            if trimmed[head_end].get("tool_calls"):
+                break
+            head_end += 1
+        tail_start = max(head_end, len(trimmed) - 2)
+        while tail_start > head_end and trimmed[tail_start].get("role") == "tool":
+            tail_start -= 1
+        if tail_start > head_end:
+            last_user = max((idx for idx, msg in enumerate(trimmed) if msg.get("role") == "user"), default=-1)
+            middle_user = [trimmed[last_user]] if head_end <= last_user < tail_start else []
+            trimmed = trimmed[:head_end] + middle_user + trimmed[tail_start:]
+
+    return trimmed
+
+
+def _format_editor_context_note(editor_context: EditorContextIn | None) -> str:
+    if not editor_context:
+        return ""
+    parts: list[str] = []
+    if editor_context.active_file:
+        pos = ""
+        if editor_context.cursor_line:
+            pos = f" (L{editor_context.cursor_line}"
+            if editor_context.cursor_col:
+                pos += f", C{editor_context.cursor_col}"
+            pos += ")"
+        parts.append(f"archivo activo='{editor_context.active_file}'{pos}")
+    clean_open = [str(p).strip() for p in (editor_context.open_files or []) if str(p).strip()][:10]
+    if clean_open:
+        parts.append(f"pestanas abiertas: {', '.join(clean_open)}")
+    if not parts:
+        return ""
+    return "\n\n[Contexto del editor IDE: " + " | ".join(parts) + "]"
+
+
+def _append_text_note(content: str | list[dict[str, Any]], note: str) -> str | list[dict[str, Any]]:
+    if not note:
+        return content
+    if isinstance(content, str):
+        return content + note
+    return [*content, {"type": "text", "text": note}]
 
 
 def build_system_prefix(project_root: Path) -> str:
@@ -24,11 +184,17 @@ def build_system_prefix(project_root: Path) -> str:
         f"Proyecto activo (raiz confinada): {project_root}\n\n"
         "Reglas operativas obligatorias:\n"
         "1. Todas las rutas de archivos son relativas a la raiz del proyecto; nunca salgas de ella.\n"
-        "2. Inspecciona siempre el codigo real con `list_dir`, `find_files`, `grep_search` o `read_file` antes de proponer cambios con `edit_file`.\n"
-        "3. Al usar `run_command`, recuerda que se ejecuta en Windows PowerShell 5.1: NO uses `&&` ni `||`; usa `;` y comprueba `$LASTEXITCODE`.\n"
+        "2. Inspecciona siempre el codigo real con `list_dir`, `find_files`, `grep_search`, `file_outline` o `read_file` antes de editar; en archivos grandes (>300 lineas) usa `file_outline(path)` o `grep_search` primero en lugar de leer bloques secuenciales a ciegas. Agrupa lecturas o busquedas independientes en paralelo y evita releer lo ya visible. NUNCA uses `run_command` (`python -c`, `Get-Content`, `Select-String`) para leer o buscar archivos.\n"
+        "3. Al usar `run_command`, recuerda que se ejecuta en Windows PowerShell 5.1: NO uses `&&` ni `||`; usa `;` y comprueba `$LASTEXITCODE`. Evita bucles repetitivos de `Start-Sleep`. NUNCA mates procesos por nombre (`Stop-Process -Name python`, `taskkill /IM python.exe`) ni cierres un PID obtenido solo con `Get-Process` sin verificar su `CommandLine` mediante `Get-CimInstance Win32_Process`, o podrias matar el propio servidor backend.\n"
         "4. Usa `save_artifact` para guardar planes o informes en Markdown cuando el usuario pida planificar o documentar.\n"
         "5. En tus respuestas finales, cita unicamente archivos, simbolos y resultados que hayas verificado con tus herramientas.\n"
-        "6. Al crear codigo nuevo, divide modulos grandes (>250 lineas) en archivos mas pequenos y modulares en lugar de una sola llamada enorme a `write_file`."
+        "6. Al crear codigo nuevo, divide modulos grandes (>250 lineas) en archivos mas pequenos y modulares en lugar de una sola llamada enorme a `write_file`.\n"
+        "7. Cuando la especificacion este clara, implementa directamente lo solicitado hasta completarlo y verificarlo; NO sugieras prompts de continuacion ni frases como 'Pideme: ...'.\n"
+        "8. Las imagenes o capturas adjuntas son contexto visual para resolver la peticion escrita del usuario: no describas la captura paso a paso salvo que el usuario lo pida. Cuando repliques una UI larga dividida en franjas (`franja 1/N..N/N`), respeta textos, colores, bordes y jerarquia de cada seccion de arriba hacia abajo (trabajando por secciones modulares si es extensa). Si generas capturas de verificacion en disco, mide la altura real del documento antes de capturar y usa `inspect_image(path=...)` para validar; si el usuario menciona un adjunto previo no cargado ahora, usa `inspect_image(attachment_id=...)`.\n"
+        "9. En tareas no triviales (3 o mas pasos), llama a `update_steps` al inicio en paralelo con tus primeras herramientas (marcando el paso 1 en `in_progress`), ve actualizando el progreso y marca todo `done` antes de tu respuesta final. En preguntas directas o de 1-2 pasos, omite `update_steps`.\n"
+        "10. Si al analizar la peticion y el codigo real detectas discrepancias, reglas de negocio ambiguas o multiples arquitecturas/flujos validos (que no deban adivinarse), llama a `ask_question` con 1 a 4 preguntas y opciones concretas (marcando la recomendada con `(Recomendada)`) antes de editar, y continua la tarea en cuanto el usuario responda. Si todo es inequivoco o trivial, actua sin preguntar.\n"
+        "11. Si necesitas analisis numerico o multimedia en Python (cv2, ffprobe, JSON), ejecuta UN solo script completo que imprima todas las metricas juntas en lugar de multiples llamadas cortas y no dejes scripts temporales `_tmp_*` sin borrar en el proyecto. Antes de cerrar tu respuesta final, verifica sintaxis/tests y marca todos los pasos de `update_steps` como `done`.\n"
+        "12. En modo Ejecutar, `run_subagent(..., mode='readonly')` esta disponible SOLO para aislar investigacion extensa o diagnosticos pesados (multiples modulos o scripts largos) exigiendo rutas, lineas, simbolos y cifras exactas; para tareas directas sobre 1-3 archivos actua directo, y aplica siempre tu mismo todas las ediciones de codigo."
     )
     if rules_text:
         base += f"\n\nReglas del proyecto (AGENTS.md):\n{rules_text}"
@@ -57,23 +223,71 @@ class AgentOrchestrator:
     def is_running(self, session_id: str) -> bool:
         return session_id in self._running_sessions
 
+    @property
+    def is_inference_busy(self) -> bool:
+        return self._inference_lock.locked()
+
     def cancel_session(self, session_id: str) -> bool:
         ev = self._cancel_events.get(session_id)
         if ev:
             ev.set()
-            self.approvals.cancel_all()
+            self.approvals.cancel_session(session_id)
             return True
         return False
 
-    def _hydrate_user_content(self, text: str, attachment_ids: list[str]) -> str | list[dict[str, Any]]:
+    @staticmethod
+    def _format_attachment_ref(ref: dict[str, Any]) -> str:
+        aid = str(ref.get("id") or "")
+        fname = str(ref.get("original_filename") or aid)
+        kind = str(ref.get("kind") or "image")
+        meta = ref.get("metadata") or {}
+        if kind == "video":
+            detail = "video"
+        elif kind == "pdf":
+            pages = meta.get("page_count")
+            detail = f"PDF {pages} pags" if pages else "PDF"
+        elif meta.get("original_width") and meta.get("original_height"):
+            detail = f"{kind} {meta['original_width']}x{meta['original_height']}px"
+        else:
+            detail = kind
+        turn_num = ref.get("user_turn")
+        turn_tag = f", turno {turn_num}" if turn_num else ""
+        return f"attachment_id='{aid}' ('{fname}', {detail}{turn_tag})"
+
+    def _hydrate_user_content(
+        self,
+        text: str,
+        attachment_ids: list[str],
+        *,
+        include_media: bool = True,
+        attachment_cache: dict[str, dict[str, Any] | None] | None = None,
+    ) -> str | list[dict[str, Any]]:
         if not attachment_ids:
             return text
+        if not include_media:
+            meta_map = self.storage.get_attachments_metadata(attachment_ids)
+            desc_parts = [
+                self._format_attachment_ref(meta_map[aid]) if aid in meta_map else f"attachment_id='{aid}'"
+                for aid in attachment_ids
+            ]
+            return (
+                f"{text}\n[{len(attachment_ids)} captura(s) o video(s) previos ya analizados en turnos anteriores: "
+                + "; ".join(desc_parts)
+                + " — usa inspect_image(attachment_id=...) si necesitas volver a verlos]"
+            )
         blocks: list[dict[str, Any]] = [{"type": "text", "text": text}]
+        has_images = False
         for aid in attachment_ids:
-            att = self.storage.get_attachment(aid)
+            if attachment_cache is not None and aid in attachment_cache:
+                att = attachment_cache[aid]
+            else:
+                att = self.storage.get_attachment(aid)
+                if attachment_cache is not None:
+                    attachment_cache[aid] = att
             if not att:
                 continue
             frames = att.get("frames", [])
+            att_meta = att.get("metadata") or {}
             if att["kind"] == "video":
                 blocks.append(
                     {
@@ -81,11 +295,84 @@ class AgentOrchestrator:
                         "text": f"[Video adjunto '{att['original_filename']}' - {len(frames)} fotogramas extraidos]",
                     }
                 )
+            elif att["kind"] == "pdf":
+                page_count = att_meta.get("page_count") or len(frames) or "?"
+                extracted = str(att_meta.get("extracted_text") or "").strip()
+                pdf_header = (
+                    f"[PDF adjunto '{att['original_filename']}' - {page_count} pagina(s), "
+                    f"{len(frames)} pagina(s) renderizada(s)]"
+                )
+                if extracted:
+                    pdf_header += f"\n\nTexto extraido del PDF:\n{extracted}"
+                if att_meta.get("text_truncated"):
+                    pdf_header += "\n...[texto del PDF truncado al limite de caracteres]"
+                blocks.append({"type": "text", "text": pdf_header})
             for frame in frames:
-                if att["kind"] == "video" and frame.get("label"):
-                    blocks.append({"type": "text", "text": f"[Fotograma {frame['label']}]"})
+                if (att["kind"] in ("video", "pdf") or len(frames) > 1) and frame.get("label"):
+                    blocks.append({"type": "text", "text": f"[{frame['label']}]"})
                 blocks.append({"type": "image_url", "image_url": {"url": frame["data_url"]}})
+                has_images = True
+        if has_images:
+            blocks.append(
+                {
+                    "type": "text",
+                    "text": "[Contexto visual adjunto para diagnosticar o guiar la peticion del usuario; responde resolviendo su solicitud sin describir la imagen salvo que lo pida.]",
+                }
+            )
         return blocks
+
+    def _hydrate_tool_image_content(
+        self,
+        raw_content: str,
+        *,
+        include_media: bool = True,
+        attachment_cache: dict[str, dict[str, Any] | None] | None = None,
+    ) -> str | list[dict[str, Any]]:
+        if not include_media or '"attachment_id"' not in raw_content:
+            return raw_content
+        try:
+            parsed = json.loads(raw_content)
+        except (TypeError, json.JSONDecodeError):
+            return raw_content
+        if not isinstance(parsed, dict) or not parsed.get("ok"):
+            return raw_content
+        aid = parsed.get("attachment_id")
+        if not isinstance(aid, str) or not aid:
+            return raw_content
+        if attachment_cache is not None and aid in attachment_cache:
+            att = attachment_cache[aid]
+        else:
+            att = self.storage.get_attachment(aid)
+            if attachment_cache is not None:
+                attachment_cache[aid] = att
+        if not att:
+            return raw_content
+        frames = att.get("frames") or []
+        if not frames:
+            return raw_content
+        blocks: list[dict[str, Any]] = [{"type": "text", "text": raw_content}]
+        for frame in frames:
+            if len(frames) > 1 and frame.get("label"):
+                blocks.append({"type": "text", "text": f"[{frame['label']}]"})
+            blocks.append({"type": "image_url", "image_url": {"url": frame["data_url"]}})
+        return blocks
+
+    @staticmethod
+    def _build_turn_context_note(
+        *,
+        mode: str,
+        is_scratch: bool,
+        editor_context: EditorContextIn | None = None,
+    ) -> str:
+        """Construye la nota contextual determinista asociada a un turno de usuario."""
+        mode_note = ""
+        if mode == "plan":
+            mode_note = "\n\n[MODO PLANIFICACION: solo lectura + save_artifact. No intentes editar archivos ni ejecutar comandos.]"
+        elif mode == "orchestrator":
+            mode_note = "\n\n[MODO ORQUESTADOR: tienes `run_subagent(role, task, mode)`. Delega exploraciones o ediciones concretas a subagentes con contexto limpio antes de sintetizar o verificar la solucion final.]"
+        if is_scratch:
+            mode_note += "\n\n[MODO SIN CARPETA DE PROYECTO: el usuario esta en una conversacion libre sin carpeta local abierta. No asumas codigo de ningun repositorio salvo archivos adjuntos o artefactos guardados con save_artifact.]"
+        return mode_note + _format_editor_context_note(editor_context)
 
     def _build_llm_messages(
         self,
@@ -94,8 +381,16 @@ class AgentOrchestrator:
         session: dict[str, Any],
         history: list[dict[str, Any]],
         mode: str,
+        editor_context: EditorContextIn | None = None,
+        attachment_cache: dict[str, dict[str, Any] | None] | None = None,
+        is_scratch: bool = False,
     ) -> list[dict[str, Any]]:
         messages: list[dict[str, Any]] = [{"role": "system", "content": build_system_prefix(project_root)}]
+        turn_note = self._build_turn_context_note(
+            mode=mode,
+            is_scratch=is_scratch,
+            editor_context=editor_context,
+        )
 
         if session.get("compacted_summary"):
             messages.append(
@@ -111,36 +406,123 @@ class AgentOrchestrator:
                     (i for i, m in enumerate(history) if int(m.get("_rowid") or 0) >= cutoff_rowid),
                     max(0, len(history) - 6),
                 )
-                if last_user_idx >= 0 and last_user_idx < start_idx:
-                    start_idx = last_user_idx
             else:
                 start_idx = last_user_idx if last_user_idx >= 0 else max(0, len(history) - 12)
 
             while start_idx > 0 and history[start_idx]["role"] == "tool":
                 start_idx -= 1
+
+            reinjected_user = (
+                history[last_user_idx]
+                if (last_user_idx >= 0 and last_user_idx < start_idx)
+                else None
+            )
             recent = history[start_idx:]
         else:
+            reinjected_user = None
             recent = history
+
+        last_recent_user_idx = max((i for i, m in enumerate(recent) if m["role"] == "user"), default=-1)
+        # Conservar adjuntos visuales de los ultimos 2 mensajes de usuario con media dentro de `recent`
+        # para evitar pedir al usuario reenviar imagenes previas y preservar Prefix Cache entre turnos.
+        user_media_indices = [
+            i for i, m in enumerate(recent) if m["role"] == "user" and (m.get("attachments") or [])
+        ]
+        keep_user_media_indices = set(user_media_indices[-2:])
+        tool_media_indices = [
+            i
+            for i, m in enumerate(recent)
+            if m["role"] == "tool" and '"attachment_id"' in (m.get("content") or "")
+        ]
+        # Mantener hidratada solo la captura de inspect_image mas reciente para evitar
+        # acumular multiples capturas de varias franjas y disparar compactacion prematura.
+        keep_tool_media_indices = set(tool_media_indices[-1:])
+
+        hydrated_user_att_ids: set[str] = {
+            str(aid)
+            for idx in keep_user_media_indices
+            for aid in (recent[idx].get("attachments") or [])
+            if aid
+        }
+        reinject_include_media = len(user_media_indices) < 2
+        if reinjected_user is not None and reinject_include_media:
+            hydrated_user_att_ids.update(str(aid) for aid in (reinjected_user.get("attachments") or []) if aid)
+
+        archived_refs = [
+            ref
+            for ref in self.storage.list_session_attachment_refs(session["id"])
+            if ref["id"] not in hydrated_user_att_ids
+        ]
+        archived_note = ""
+        if archived_refs:
+            archived_note = (
+                "\n\n[Adjuntos previos de esta sesion disponibles bajo demanda (si el usuario menciona alguno, "
+                "recuperalo con `inspect_image(attachment_id=...)`): "
+                + "; ".join(self._format_attachment_ref(r) for r in archived_refs[-12:])
+                + "]"
+            )
+
+        if reinjected_user is not None:
+            active_content = self._hydrate_user_content(
+                reinjected_user.get("content") or "",
+                reinjected_user.get("attachments") or [],
+                include_media=reinject_include_media,
+                attachment_cache=attachment_cache,
+            )
+            stored_note = reinjected_user.get("context_note")
+            eff_note = stored_note if stored_note is not None else turn_note
+            active_content = _append_text_note(active_content, eff_note + archived_note)
+            messages.append({"role": "user", "content": active_content})
+
+        pending_tc_ids: list[str] = []
+
+        def flush_missing_tools() -> None:
+            while pending_tc_ids:
+                tid = pending_tc_ids.pop(0)
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tid,
+                        "content": json.dumps(
+                            {"ok": False, "error": "Ejecucion interrumpida antes de recibir resultado."},
+                            ensure_ascii=False,
+                        ),
+                    }
+                )
 
         for idx, msg in enumerate(recent):
             role = msg["role"]
             if role == "user":
-                content = self._hydrate_user_content(msg.get("content") or "", msg.get("attachments") or [])
-                # Anadir nota ligera de modo solo al ultimo turno de usuario para no romper Prefix Caching
-                if idx == len(recent) - 1 and mode == "plan":
-                    mode_note = "\n\n[MODO PLANIFICACION: solo lectura + save_artifact. No intentes editar archivos ni ejecutar comandos.]"
-                    if isinstance(content, str):
-                        content = content + mode_note
-                    else:
-                        content.append({"type": "text", "text": mode_note})
+                flush_missing_tools()
+                content = self._hydrate_user_content(
+                    msg.get("content") or "",
+                    msg.get("attachments") or [],
+                    include_media=(idx in keep_user_media_indices),
+                    attachment_cache=attachment_cache,
+                )
+                # Conservar el context_note congelado de cada mensaje de usuario para no mutar el prefijo entre turnos.
+                stored_note = msg.get("context_note")
+                if stored_note is not None:
+                    content = _append_text_note(content, stored_note)
+                elif idx == last_recent_user_idx:
+                    content = _append_text_note(content, turn_note)
+                if idx == last_recent_user_idx and archived_note:
+                    content = _append_text_note(content, archived_note)
                 messages.append({"role": "user", "content": content})
             elif role == "assistant":
+                flush_missing_tools()
                 entry: dict[str, Any] = {"role": "assistant", "content": msg.get("content") or ""}
+                # Preservar el CoT (reasoning_content) dentro del turno activo mejora coherencia multi-paso y KV Cache
+                if idx > last_recent_user_idx and msg.get("reasoning_content"):
+                    entry["reasoning_content"] = msg["reasoning_content"]
                 if msg.get("tool_calls"):
                     sanitized_tcs = []
                     for tc in msg["tool_calls"]:
+                        tc_id = tc.get("id")
+                        if tc_id:
+                            pending_tc_ids.append(str(tc_id))
                         tc_copy = {
-                            "id": tc.get("id"),
+                            "id": tc_id,
                             "type": tc.get("type", "function"),
                             "function": dict(tc.get("function") or {}),
                         }
@@ -156,14 +538,40 @@ class AgentOrchestrator:
                     entry["tool_calls"] = sanitized_tcs
                 messages.append(entry)
             elif role == "tool":
+                tc_id = str(msg.get("tool_call_id") or "")
+                if tc_id in pending_tc_ids:
+                    pending_tc_ids.remove(tc_id)
+                tool_content = self._hydrate_tool_image_content(
+                    msg.get("content") or "",
+                    include_media=(idx in keep_tool_media_indices),
+                    attachment_cache=attachment_cache,
+                )
                 messages.append(
                     {
                         "role": "tool",
-                        "tool_call_id": msg.get("tool_call_id") or "",
-                        "content": msg.get("content") or "",
+                        "tool_call_id": tc_id,
+                        "content": tool_content,
                     }
                 )
+
+        flush_missing_tools()
         return messages
+
+    def _estimate_session_prompt_tokens(
+        self,
+        *,
+        history: list[dict[str, Any]],
+        llm_messages: list[dict[str, Any]],
+        last_prompt_tokens: int,
+        last_usage_history_len: int,
+        tools: list[dict[str, Any]] | None,
+    ) -> int:
+        """Estima tokens reales combinando el ultimo prompt_tokens medido y los mensajes nuevos."""
+        payload_est = _estimate_payload_tokens(llm_messages, tools)
+        if last_prompt_tokens > 0 and last_usage_history_len <= len(history):
+            delta = sum(_estimate_message_tokens(m) for m in history[last_usage_history_len:])
+            return max(payload_est, last_prompt_tokens + delta)
+        return payload_est
 
     async def _maybe_compact(
         self,
@@ -171,55 +579,101 @@ class AgentOrchestrator:
         session: dict[str, Any],
         last_prompt_tokens: int,
         emit_event: Callable[[dict[str, Any]], Awaitable[None]],
+        force: bool = False,
+        keep_recent: int | None = None,
     ) -> dict[str, Any]:
         threshold = int(self.settings.compaction_threshold * self.settings.ctx_size)
-        if last_prompt_tokens < threshold:
+        if not force and last_prompt_tokens < threshold:
             return session
 
         history = self.storage.list_messages(session["id"])
-        if len(history) <= 8:
+        min_history = 4 if force else 8
+        if len(history) <= min_history:
             return session
 
-        last_user_idx = max((i for i, m in enumerate(history) if m["role"] == "user"), default=len(history) - 6)
-        cutoff_idx = min(last_user_idx, len(history) - 6)
+        eff_keep = keep_recent if keep_recent is not None else min(10, max(4, len(history) // 3))
+        cutoff_idx = max(0, len(history) - eff_keep)
         while cutoff_idx > 0 and history[cutoff_idx]["role"] == "tool":
             cutoff_idx -= 1
-        if cutoff_idx <= 0:
+
+        prev_rowid = int(session.get("compacted_before_rowid") or 0)
+        prev_start = (
+            next((i for i, m in enumerate(history) if int(m.get("_rowid") or 0) >= prev_rowid), 0)
+            if prev_rowid > 0
+            else 0
+        )
+        if cutoff_idx <= prev_start and force and eff_keep > 2:
+            cutoff_idx = max(0, len(history) - 2)
+            while cutoff_idx > 0 and history[cutoff_idx]["role"] == "tool":
+                cutoff_idx -= 1
+        if cutoff_idx <= 0 or cutoff_idx <= prev_start:
             return session
 
-        older = history[:cutoff_idx]
+        older = history[prev_start:cutoff_idx]
+        if not older:
+            return session
+
         cutoff_rowid = int(history[cutoff_idx].get("_rowid") or 0)
-        transcript_lines = []
+        transcript_lines: list[str] = []
+        prev_summary = (session.get("compacted_summary") or "").strip()
+        if prev_summary:
+            transcript_lines.append(f"RESUMEN PREVIO:\n{prev_summary[:2000]}\n\nNUEVOS MENSAJES:")
+        older_att_ids = [aid for m in older for aid in (m.get("attachments") or []) if aid]
+        older_att_meta = self.storage.get_attachments_metadata(older_att_ids) if older_att_ids else {}
         for m in older:
-            txt = (m.get("content") or "")[:800]
+            txt = _truncate_middle(m.get("content") or "", 3200)
+            if m.get("attachments"):
+                att_labels = [
+                    self._format_attachment_ref(older_att_meta[aid]) if aid in older_att_meta else f"attachment_id='{aid}'"
+                    for aid in m["attachments"]
+                ]
+                txt += f" [adjuntos: {'; '.join(att_labels)}]"
             if m.get("tool_calls"):
                 txt += f" [tool_calls: {[t['function']['name'] for t in m['tool_calls']]}]"
             transcript_lines.append(f"{m['role'].upper()}: {txt}")
 
-        summary_prompt = (
-            "Resume de forma tecnica y concisa el progreso previo de esta sesion de ingenieria "
-            "(archivos inspeccionados/editados, decisiones tomadas, errores observados y tareas pendientes):\n\n"
-            + "\n".join(transcript_lines)
+        header = (
+            "Resume de forma tecnica y estructurada el progreso previo de esta sesion de ingenieria SIN perder detalles verificados. "
+            "Incluye secciones claras para: (1) Archivos leidos/modificados con rutas y rangos de lineas, "
+            "(2) Hallazgos tecnicos, errores observados y metricas exactas, (3) Decisiones y restricciones vigentes, "
+            "(4) Checklist de pendientes:\n\n"
         )
-        summary_text = ""
-        async for ev in self.llama.stream_chat(
-            messages=[{"role": "user", "content": summary_prompt}],
-            tools=None,
-            reasoning_effort="off",
-            temperature=0.1,
-            max_tokens=700,
-        ):
-            if ev["type"] == "done":
-                summary_text = ev["result"].content.strip()
+        max_summary_chars = max(2500, int(self.settings.ctx_size * 1.6))
+        joined = "\n".join(transcript_lines)
+        if len(header) + len(joined) > max_summary_chars:
+            avail = max(400, max_summary_chars - len(header) - 80)
+            joined = "...[inicio omitido por tamano]...\n" + joined[-avail:]
+        summary_prompt = header + joined
 
-        if summary_text:
-            self.storage.update_session_settings(
-                session["id"],
-                compacted_summary=summary_text,
-                compacted_before_rowid=cutoff_rowid,
-            )
-            session = self.storage.get_session(session["id"]) or session
-            await emit_event({"type": "context_compacted", "summary": summary_text, "prompt_tokens_before": last_prompt_tokens})
+        summary_text = ""
+        try:
+            async for ev in self.llama.stream_chat(
+                messages=[{"role": "user", "content": summary_prompt}],
+                tools=None,
+                reasoning_effort="off",
+                temperature=0.1,
+                max_tokens=2048,
+            ):
+                if ev["type"] == "done":
+                    summary_text = ev["result"].content.strip()
+        except Exception:
+            summary_text = ""
+
+        if not summary_text:
+            fallback_parts = [prev_summary] if prev_summary else []
+            for m in older[-6:]:
+                snippet = (m.get("content") or "").strip().replace("\n", " ")[:200]
+                if snippet:
+                    fallback_parts.append(f"- {m['role']}: {snippet}")
+            summary_text = "\n".join(fallback_parts).strip() or "Contexto previo compactado automaticamente."
+
+        self.storage.update_session_settings(
+            session["id"],
+            compacted_summary=summary_text,
+            compacted_before_rowid=cutoff_rowid,
+        )
+        session = self.storage.get_session(session["id"]) or session
+        await emit_event({"type": "context_compacted", "summary": summary_text, "prompt_tokens_before": last_prompt_tokens})
         return session
 
     async def _finalize_interrupted_turn(
@@ -234,7 +688,10 @@ class AgentOrchestrator:
         emit_event: Callable[[dict[str, Any]], Awaitable[None]],
     ) -> dict[str, Any]:
         """Genera y persiste un resumen final cuando el turno alcanza max_iterations o loop_detected."""
-        history = self.storage.list_messages(session_id)
+        history = self.storage.list_recent_llm_messages(
+            session_id,
+            int(session.get("compacted_before_rowid") or 0),
+        )
         llm_messages = self._build_llm_messages(
             project_root=project_root,
             session=session,
@@ -251,8 +708,8 @@ class AgentOrchestrator:
                 "role": "user",
                 "content": (
                     f"[AVISO DEL SISTEMA: Se alcanzo {reason_desc}. NO llames a ninguna herramienta. "
-                    "Redacta un resumen claro y breve en espanol indicando que se ha completado hasta ahora, "
-                    "que quedo pendiente y como puede continuar el usuario.]"
+                    "Redacta un informe tecnico breve y directo en espanol unicamente con lo completado "
+                    "y lo que falto por hacer. NO sugieras prompts de continuacion ni frases como 'Pideme: ...'.]"
                 ),
             }
         )
@@ -272,14 +729,28 @@ class AgentOrchestrator:
                 elif ev["type"] == "done":
                     summary_text = ev["result"].content.strip()
                     usage = dict(ev["result"].usage or {})
+        except ContextSizeExceededError:
+            try:
+                trimmed_msgs = _fit_messages_to_context(llm_messages, aggressive=True)
+                async for ev in self.llama.stream_chat(
+                    messages=trimmed_msgs,
+                    tools=None,
+                    reasoning_effort="off",
+                    temperature=0.1,
+                    max_tokens=512,
+                ):
+                    if ev["type"] == "content_delta":
+                        await emit_event(ev)
+                    elif ev["type"] == "done":
+                        summary_text = ev["result"].content.strip()
+                        usage = dict(ev["result"].usage or {})
+            except Exception:
+                summary_text = ""
         except Exception:
             summary_text = ""
 
         if not summary_text:
-            summary_text = (
-                f"El turno se detuvo automaticamente al alcanzar {reason_desc}. "
-                "Puedes pedirme que continue exactamente desde este punto."
-            )
+            summary_text = f"El turno se detuvo automaticamente al alcanzar {reason_desc}."
 
         wrap_msg = self.storage.add_message(
             session_id,
@@ -298,6 +769,208 @@ class AgentOrchestrator:
         )
         return {"status": reason, "message": wrap_msg, "iterations": iterations}
 
+    async def _execute_subagent(
+        self,
+        *,
+        session_id: str,
+        project_id: str,
+        project_root: Path,
+        diff_policy: str,
+        auto_approve_readonly_cmds: bool,
+        command_policy: str,
+        allowed_prefixes_provider: Callable[[], list[str]],
+        reasoning_effort: str,
+        allow_edit_subagent: bool = False,
+        emit_event: Callable[[dict[str, Any]], Awaitable[None]],
+        cancel_ev: asyncio.Event,
+        args: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Ejecuta un subagente secuencial con historial aislado sin saturar la ventana principal."""
+        role = str(args.get("role") or "Subagente").strip()[:60]
+        task = str(args.get("task") or "").strip()
+        if not task:
+            return {"ok": False, "error": "El parametro 'task' del subagente no puede estar vacio."}
+
+        requested_mode = str(args.get("mode") or "readonly").lower()
+        sub_mode = "edit" if (requested_mode == "edit" and allow_edit_subagent) else "readonly"
+        if requested_mode == "edit" and not allow_edit_subagent:
+            return {
+                "ok": False,
+                "error": "En modo Ejecutar los subagentes solo admiten mode='readonly'. Investiga con readonly y aplica las ediciones tu mismo.",
+            }
+        try:
+            max_steps = max(3, min(20, int(args.get("max_steps") or 12)))
+        except (TypeError, ValueError):
+            max_steps = 12
+
+        sub_tools = SUBAGENT_EDIT_TOOLS_SCHEMA if sub_mode == "edit" else PLAN_TOOLS_SCHEMA
+        sub_executor = ToolExecutor(
+            project_id=project_id,
+            project_root=project_root,
+            session_id=session_id,
+            storage=self.storage,
+            approvals=self.approvals,
+            emit_event=emit_event,
+            mode="execute" if sub_mode == "edit" else "plan",
+            diff_policy=diff_policy,
+            auto_approve_readonly_cmds=auto_approve_readonly_cmds,
+            command_policy=command_policy,
+            allowed_prefixes_provider=allowed_prefixes_provider,
+            command_timeout_s=self.settings.command_timeout_s,
+            subagent_runner=None,
+        )
+
+        # Reutilizar build_system_prefix(project_root) preserva reglas/AGENTS.md y favorece el KV Prefix Cache
+        sub_sys = build_system_prefix(project_root)
+        sub_task_msg = (
+            f"[SUBAGENTE ESPECIALIZADO: {role} | modo={sub_mode}]\n"
+            "Trabaja de forma autonoma con lecturas paralelas y rigor tecnico. "
+            "Devuelve al final evidencia cruda verificada (rutas exactas, rangos de lineas, simbolos y resultados medidos).\n\n"
+            f"Objetivo:\n{task}"
+        )
+        sub_msgs: list[dict[str, Any]] = [
+            {"role": "system", "content": sub_sys},
+            {"role": "user", "content": sub_task_msg},
+        ]
+
+        await emit_event({"type": "subagent_started", "role": role, "mode": sub_mode, "task": task[:180]})
+        files_touched: set[str] = set()
+        steps_used = 0
+        final_summary = ""
+        pure_ro = {"list_dir", "find_files", "grep_search", "read_file", "file_outline", "inspect_image"}
+        recent_sub_counts: dict[tuple[str, str], int] = {}
+        last_sub_sig: tuple[str, str] | None = None
+        sub_repeat_count = 0
+
+        for step in range(1, max_steps + 1):
+            if cancel_ev.is_set():
+                final_summary = "Subagente cancelado por el usuario."
+                break
+            steps_used = step
+            await emit_event({"type": "subagent_step", "role": role, "step": step, "max_steps": max_steps})
+
+            payload = sub_msgs
+            stream_res: StreamResult | None = None
+            for attempt in range(2):
+                try:
+                    async for ev in self.llama.stream_chat(
+                        messages=payload,
+                        tools=sub_tools,
+                        reasoning_effort=reasoning_effort,
+                        # Benchmark A/B: temp=0.4 logra 18/18 vs 14/18 a 0.6 en exactitud de tool calls edit_file
+                        temperature=0.4 if reasoning_effort != "off" else 0.1,
+                        max_tokens=(
+                            self.settings.max_output_tokens
+                            if sub_mode == "edit"
+                            else min(8192, self.settings.max_output_tokens)
+                        ),
+                    ):
+                        if cancel_ev.is_set():
+                            break
+                        if ev["type"] == "done":
+                            stream_res = ev["result"]
+                    break
+                except ContextSizeExceededError:
+                    if attempt == 0:
+                        payload = _fit_messages_to_context(sub_msgs, aggressive=True)
+                    else:
+                        raise
+
+            if cancel_ev.is_set():
+                final_summary = "Subagente cancelado por el usuario."
+                break
+            if stream_res is None:
+                final_summary = "El subagente no recibio respuesta del servidor."
+                break
+
+            assistant_entry: dict[str, Any] = {
+                "role": "assistant",
+                "content": stream_res.content or "",
+            }
+            if stream_res.tool_calls:
+                assistant_entry["tool_calls"] = stream_res.tool_calls
+            sub_msgs.append(assistant_entry)
+
+            if not stream_res.tool_calls:
+                final_summary = stream_res.content.strip()
+                break
+
+            parsed_items: list[tuple[dict[str, Any], str, dict[str, Any], str | None]] = []
+            for tc in stream_res.tool_calls:
+                fn_name = tc["function"]["name"]
+                args_dict = repair_json_args(tc["function"].get("arguments", "{}"))
+                if fn_name in ("edit_file", "write_file") and args_dict.get("path"):
+                    files_touched.add(str(args_dict["path"]))
+                preset: str | None = None
+                if fn_name in ("edit_file", "write_file"):
+                    recent_sub_counts.clear()
+                    sub_repeat_count = 0
+                    last_sub_sig = None
+                else:
+                    sig = (fn_name, json.dumps(args_dict, sort_keys=True, ensure_ascii=False))
+                    seen_n = recent_sub_counts.get(sig, 0) + 1
+                    recent_sub_counts[sig] = seen_n
+                    if sig == last_sub_sig or seen_n >= 2:
+                        sub_repeat_count += 1
+                    else:
+                        last_sub_sig = sig
+                        sub_repeat_count = 0
+                    if sub_repeat_count >= 1:
+                        preset = json.dumps(
+                            {
+                                "ok": False,
+                                "error": "Bucle repetitivo en subagente: no repitas exactamente esta llamada; usa la informacion previa o entrega tu resumen.",
+                            },
+                            ensure_ascii=False,
+                        )
+                parsed_items.append((tc, fn_name, args_dict, preset))
+
+            exec_indices = [i for i, item in enumerate(parsed_items) if item[3] is None]
+            results_map: dict[int, str] = {
+                i: str(item[3]) for i, item in enumerate(parsed_items) if item[3] is not None
+            }
+            if len(exec_indices) > 1 and all(parsed_items[i][1] in pure_ro for i in exec_indices):
+                parallel_outs = await asyncio.gather(
+                    *(sub_executor.execute(parsed_items[i][1], parsed_items[i][2]) for i in exec_indices)
+                )
+                for idx_pos, out in zip(exec_indices, parallel_outs):
+                    results_map[idx_pos] = out
+            else:
+                for i in exec_indices:
+                    if cancel_ev.is_set():
+                        final_summary = "Subagente cancelado por el usuario."
+                        break
+                    results_map[i] = await sub_executor.execute(parsed_items[i][1], parsed_items[i][2])
+                if cancel_ev.is_set():
+                    break
+
+            for i, (tc, _, _, _) in enumerate(parsed_items):
+                sub_msgs.append({"role": "tool", "tool_call_id": tc["id"], "content": results_map[i]})
+
+            if sub_repeat_count >= 2:
+                final_summary = f"Subagente '{role}' detenido por llamadas repetitivas tras {steps_used} pasos."
+                break
+
+        if not final_summary:
+            final_summary = f"Subagente '{role}' completo {steps_used} pasos."
+
+        await emit_event(
+            {
+                "type": "subagent_finished",
+                "role": role,
+                "steps_used": steps_used,
+                "files_touched": sorted(files_touched),
+            }
+        )
+        return {
+            "ok": True,
+            "role": role,
+            "mode": sub_mode,
+            "steps_used": steps_used,
+            "files_touched": sorted(files_touched),
+            "summary": _truncate_middle(final_summary, 4000),
+        }
+
     async def run_turn(
         self,
         *,
@@ -315,7 +988,7 @@ class AgentOrchestrator:
         if not project:
             raise KeyError(f"Proyecto no encontrado: {session['project_id']}")
 
-        project_root = Path(project["root_path"])
+        project_root = self.storage.resolve_workspace_root(project, session_id)
         cancel_ev = asyncio.Event()
         self._cancel_events[session_id] = cancel_ev
         self._running_sessions.add(session_id)
@@ -326,13 +999,49 @@ class AgentOrchestrator:
                 mode=req.mode,
                 reasoning_effort=req.reasoning_effort,
             )
+            user_context_note = self._build_turn_context_note(
+                mode=req.mode,
+                is_scratch=bool(project.get("is_scratch")),
+                editor_context=req.editor_context,
+            )
             user_msg = self.storage.add_message(
                 session_id,
                 "user",
                 req.content,
                 attachments=req.attachments,
+                context_note=user_context_note,
             )
+            # Resolve attachment previews in a single SQLite query
+            attachment_ids = user_msg.get("attachments") or []
+            if attachment_ids:
+                user_msg["attachment_previews"] = self.storage.get_attachment_previews(attachment_ids)
             await emit_event({"type": "user_message_saved", "message": user_msg})
+            self.storage.update_session_steps(session_id, [])
+            await emit_event({"type": "task_steps_updated", "steps": []})
+
+            def _allowed_prefixes_cb() -> list[str]:
+                raw_cfg = load_ui_settings(self.settings.ui_settings_path).get("allowed_command_prefixes")
+                return [str(x) for x in raw_cfg if isinstance(x, str)] if isinstance(raw_cfg, list) else []
+
+            effective_cmd_policy = req.command_policy or str(
+                load_ui_settings(self.settings.ui_settings_path).get("command_policy") or "smart"
+            )
+
+            async def _subagent_cb(sa_args: dict[str, Any]) -> dict[str, Any]:
+                return await self._execute_subagent(
+                    session_id=session_id,
+                    project_id=project["id"],
+                    project_root=project_root,
+                    diff_policy=req.diff_policy,
+                    auto_approve_readonly_cmds=req.auto_approve_readonly_cmds,
+                    command_policy=effective_cmd_policy,
+                    allowed_prefixes_provider=_allowed_prefixes_cb,
+                    reasoning_effort=req.reasoning_effort,
+                    allow_edit_subagent=(req.mode == "orchestrator"),
+                    emit_event=emit_event,
+                    cancel_ev=cancel_ev,
+                    args=sa_args,
+                )
 
             executor = ToolExecutor(
                 project_id=project["id"],
@@ -344,14 +1053,46 @@ class AgentOrchestrator:
                 mode=req.mode,
                 diff_policy=req.diff_policy,
                 auto_approve_readonly_cmds=req.auto_approve_readonly_cmds,
+                command_policy=effective_cmd_policy,
+                allowed_prefixes_provider=_allowed_prefixes_cb,
                 command_timeout_s=self.settings.command_timeout_s,
+                subagent_runner=_subagent_cb if req.mode in ("execute", "orchestrator") else None,
             )
-            active_tools = PLAN_TOOLS_SCHEMA if req.mode == "plan" else TOOLS_SCHEMA
+            if req.mode == "plan":
+                active_tools = PLAN_TOOLS_SCHEMA
+            elif req.mode == "orchestrator":
+                active_tools = ORCHESTRATOR_TOOLS_SCHEMA
+            else:
+                active_tools = EXECUTE_TOOLS_SCHEMA
 
             final_assistant: dict[str, Any] | None = None
             last_prompt_tokens = 0
+            last_usage_history_len = 0
             last_tool_sig: tuple[str, str] | None = None
+            recent_tool_counts: dict[tuple[str, str], int] = {}
             repeat_count = 0
+            steps_stale_iters = 0
+            length_continuations = 0
+            pending_length_continuation = False
+            pure_readonly_tools = {"list_dir", "find_files", "grep_search", "read_file", "file_outline", "inspect_image", "update_steps"}
+
+            def _tool_signature(name: str, args: dict[str, Any]) -> tuple[str, str]:
+                """Firma estable de una llamada de herramienta.
+
+                Normaliza los defaults de read_file para que leer un tramo
+                explícitamente (start_line/end_line) y leerlo por defecto
+                cuenten como la misma lectura.
+                """
+                norm_args = dict(args)
+                if name == "read_file":
+                    start = max(1, int(norm_args.get("start_line") or 1))
+                    end = max(start, int(norm_args.get("end_line") or (start + 199)))
+                    if (end - start + 1) > 400:
+                        end = start + 399
+                    norm_args["start_line"] = start
+                    norm_args["end_line"] = end
+                return (name, json.dumps(norm_args, sort_keys=True, ensure_ascii=False))
+            attachment_cache: dict[str, dict[str, Any] | None] = {}
 
             async with self._inference_lock:
                 for iteration in range(1, self.settings.max_iterations + 1):
@@ -361,35 +1102,194 @@ class AgentOrchestrator:
 
                     session = self.storage.get_session(session_id) or session
                     if last_prompt_tokens > 0:
+                        prev_rowid = int(session.get("compacted_before_rowid") or 0)
                         session = await self._maybe_compact(
                             session=session,
                             last_prompt_tokens=last_prompt_tokens,
                             emit_event=emit_event,
                         )
+                        if int(session.get("compacted_before_rowid") or 0) != prev_rowid:
+                            last_prompt_tokens = 0
+                            recent_tool_counts.clear()
+                            last_tool_sig = None
+                            repeat_count = 0
 
-                    history = self.storage.list_messages(session_id)
+                    history = self.storage.list_recent_llm_messages(
+                        session_id,
+                        int(session.get("compacted_before_rowid") or 0),
+                    )
                     llm_messages = self._build_llm_messages(
                         project_root=project_root,
                         session=session,
                         history=history,
                         mode=req.mode,
+                        editor_context=req.editor_context,
+                        attachment_cache=attachment_cache,
+                        is_scratch=bool(project.get("is_scratch")),
                     )
+
+                    est_tokens = 0
+                    req_max_tokens = self.settings.max_output_tokens
+                    if self.settings.ctx_size >= 2048:
+                        est_tokens = self._estimate_session_prompt_tokens(
+                            history=history,
+                            llm_messages=llm_messages,
+                            last_prompt_tokens=last_prompt_tokens,
+                            last_usage_history_len=last_usage_history_len,
+                            tools=active_tools,
+                        )
+                        preflight_limit = min(int(0.88 * self.settings.ctx_size), self.settings.ctx_size - 2048)
+                        if est_tokens >= preflight_limit:
+                            prev_rowid = int(session.get("compacted_before_rowid") or 0)
+                            session = await self._maybe_compact(
+                                session=session,
+                                last_prompt_tokens=est_tokens,
+                                emit_event=emit_event,
+                                force=True,
+                            )
+                            if int(session.get("compacted_before_rowid") or 0) != prev_rowid:
+                                last_prompt_tokens = 0
+                                recent_tool_counts.clear()
+                                last_tool_sig = None
+                                repeat_count = 0
+                            history = self.storage.list_recent_llm_messages(
+                                session_id,
+                                int(session.get("compacted_before_rowid") or 0),
+                            )
+                            llm_messages = self._build_llm_messages(
+                                project_root=project_root,
+                                session=session,
+                                history=history,
+                                mode=req.mode,
+                                attachment_cache=attachment_cache,
+                                is_scratch=bool(project.get("is_scratch")),
+                            )
+                            est_tokens = self._estimate_session_prompt_tokens(
+                                history=history,
+                                llm_messages=llm_messages,
+                                last_prompt_tokens=last_prompt_tokens,
+                                last_usage_history_len=last_usage_history_len,
+                                tools=active_tools,
+                            )
+                            if est_tokens >= preflight_limit:
+                                llm_messages = _fit_messages_to_context(
+                                    llm_messages,
+                                    aggressive=(est_tokens >= self.settings.ctx_size - 1024),
+                                )
+                                est_tokens = _estimate_payload_tokens(llm_messages, active_tools)
+
+                        if est_tokens > 0:
+                            available_out = max(512, self.settings.ctx_size - est_tokens - 128)
+                            req_max_tokens = min(req_max_tokens, available_out)
 
                     await emit_event({"type": "iteration_started", "iteration": iteration})
 
                     stream_res: StreamResult | None = None
-                    async for ev in self.llama.stream_chat(
-                        messages=llm_messages,
-                        tools=active_tools,
-                        reasoning_effort=req.reasoning_effort,
-                        max_tokens=self.settings.max_output_tokens,
+                    active_payload = llm_messages
+                    extra_ephemeral_notes: list[str] = []
+                    current_steps = session.get("steps") or []
+                    if steps_stale_iters >= 3 and any(
+                        isinstance(s, dict) and s.get("status") in ("in_progress", "pending")
+                        for s in current_steps
                     ):
-                        if cancel_ev.is_set():
+                        active_step = next(
+                            (s for s in current_steps if isinstance(s, dict) and s.get("status") == "in_progress"),
+                            None,
+                        )
+                        step_label = str(active_step.get("title")) if active_step else "paso actual"
+                        extra_ephemeral_notes.append(
+                            f"[RECORDATORIO DE CHECKLIST: llevas varias iteraciones con '{step_label}' en progreso. "
+                            "Si ya pasaste a otra etapa, actualiza `update_steps` en paralelo con tu siguiente herramienta.]"
+                        )
+                        steps_stale_iters = 0
+                    if self.settings.max_iterations >= 12 and iteration == self.settings.max_iterations - 4:
+                        extra_ephemeral_notes.append(
+                            "[AVISO DE PRESUPUESTO: quedan 5 iteraciones antes del limite de seguridad. "
+                            "Evita mas exploracion innecesaria y aplica, verifica o consolida ya los cambios pendientes.]"
+                        )
+                    if pending_length_continuation:
+                        extra_ephemeral_notes.append(
+                            "[AVISO DEL SISTEMA: Tu respuesta anterior se corto al alcanzar el limite de tokens de salida. "
+                            "Continua exactamente desde la ultima palabra sin repetir lo ya escrito.]"
+                        )
+                        pending_length_continuation = False
+                    if extra_ephemeral_notes:
+                        active_payload = [
+                            *llm_messages,
+                            {"role": "user", "content": "\n".join(extra_ephemeral_notes)},
+                        ]
+                    for attempt in range(3):
+                        pending_delta_type: str | None = None
+                        pending_delta_buf: list[str] = []
+                        last_delta_flush = time.monotonic()
+
+                        async def _flush_deltas() -> None:
+                            nonlocal pending_delta_type, pending_delta_buf, last_delta_flush
+                            if pending_delta_type and pending_delta_buf:
+                                await emit_event({"type": pending_delta_type, "delta": "".join(pending_delta_buf)})
+                            pending_delta_type = None
+                            pending_delta_buf = []
+                            last_delta_flush = time.monotonic()
+
+                        try:
+                            async for ev in self.llama.stream_chat(
+                                messages=active_payload,
+                                tools=active_tools,
+                                reasoning_effort=req.reasoning_effort,
+                                # Benchmark A/B: temp=0.4 logra 18/18 vs 14/18 a 0.6 en exactitud de tool calls edit_file
+                                temperature=0.4 if req.reasoning_effort != "off" else 0.1,
+                                max_tokens=req_max_tokens,
+                            ):
+                                if cancel_ev.is_set():
+                                    await _flush_deltas()
+                                    break
+                                ev_type = ev["type"]
+                                if ev_type in ("thinking_delta", "content_delta"):
+                                    delta_str = str(ev.get("delta") or "")
+                                    if not delta_str:
+                                        continue
+                                    if pending_delta_type and pending_delta_type != ev_type:
+                                        await _flush_deltas()
+                                    pending_delta_type = ev_type
+                                    pending_delta_buf.append(delta_str)
+                                    buf_len = sum(len(x) for x in pending_delta_buf)
+                                    if buf_len >= 120 or (time.monotonic() - last_delta_flush) >= 0.035:
+                                        await _flush_deltas()
+                                elif ev_type in ("llm_phase", "tool_call_progress"):
+                                    await _flush_deltas()
+                                    await emit_event(ev)
+                                elif ev_type == "done":
+                                    await _flush_deltas()
+                                    stream_res = ev["result"]
+                            await _flush_deltas()
                             break
-                        if ev["type"] in ("llm_phase", "thinking_delta", "content_delta", "tool_call_progress"):
-                            await emit_event(ev)
-                        elif ev["type"] == "done":
-                            stream_res = ev["result"]
+                        except ContextSizeExceededError as exc:
+                            await _flush_deltas()
+                            if attempt >= 2:
+                                raise
+                            reported_toks = exc.prompt_tokens or self.settings.ctx_size
+                            session = await self._maybe_compact(
+                                session=session,
+                                last_prompt_tokens=reported_toks,
+                                emit_event=emit_event,
+                                force=True,
+                                keep_recent=4 if attempt == 0 else 2,
+                            )
+                            last_prompt_tokens = 0
+                            history = self.storage.list_recent_llm_messages(
+                                session_id,
+                                int(session.get("compacted_before_rowid") or 0),
+                            )
+                            rebuilt = self._build_llm_messages(
+                                project_root=project_root,
+                                session=session,
+                                history=history,
+                                mode=req.mode,
+                                attachment_cache=attachment_cache,
+                            )
+                            active_payload = _fit_messages_to_context(rebuilt, aggressive=(attempt >= 1))
+                            if self.settings.ctx_size >= 2048:
+                                req_max_tokens = min(req_max_tokens, 2048 if attempt == 0 else 1024)
 
                     if cancel_ev.is_set():
                         await emit_event({"type": "run_cancelled", "iteration": iteration})
@@ -403,17 +1303,24 @@ class AgentOrchestrator:
                     prompt_toks = int(usage.get("prompt_tokens") or 0)
                     comp_toks = int(usage.get("completion_tokens") or 0)
                     last_prompt_tokens = prompt_toks
+                    last_usage_history_len = len(history)
                     self.storage.update_session_settings(
                         session_id,
                         add_prompt_tokens=prompt_toks,
                         add_completion_tokens=comp_toks,
                     )
                     if prompt_toks >= int(self.settings.compaction_threshold * self.settings.ctx_size):
+                        prev_rowid = int(session.get("compacted_before_rowid") or 0)
                         session = await self._maybe_compact(
                             session=session,
                             last_prompt_tokens=prompt_toks,
                             emit_event=emit_event,
                         )
+                        if int(session.get("compacted_before_rowid") or 0) != prev_rowid:
+                            last_prompt_tokens = 0
+                            recent_tool_counts.clear()
+                            last_tool_sig = None
+                            repeat_count = 0
 
                     assistant_msg = self.storage.add_message(
                         session_id,
@@ -427,6 +1334,15 @@ class AgentOrchestrator:
                     await emit_event({"type": "assistant_message", "message": assistant_msg})
 
                     if not stream_res.tool_calls:
+                        if (
+                            stream_res.finish_reason == "length"
+                            and length_continuations < 2
+                            and iteration < self.settings.max_iterations
+                            and not cancel_ev.is_set()
+                        ):
+                            length_continuations += 1
+                            pending_length_continuation = True
+                            continue
                         await emit_event(
                             {
                                 "type": "run_finished",
@@ -437,6 +1353,8 @@ class AgentOrchestrator:
                         )
                         return {"status": "completed", "message": final_assistant, "iterations": iteration}
 
+                    prepared_calls: list[dict[str, Any]] = []
+                    abort_threshold = 2
                     for tc in stream_res.tool_calls:
                         if cancel_ev.is_set():
                             break
@@ -461,29 +1379,90 @@ class AgentOrchestrator:
                                 )
                             else:
                                 err_msg = "Argumentos JSON invalidos en tool call."
-                            tool_output = json.dumps({"ok": False, "error": err_msg}, ensure_ascii=False)
+                            prepared_calls.append(
+                                {
+                                    "tc": tc,
+                                    "name": fn_name,
+                                    "args": parsed_args,
+                                    "preset_output": json.dumps({"ok": False, "error": err_msg}, ensure_ascii=False),
+                                }
+                            )
                         else:
-                            sig = (fn_name, json.dumps(parsed_args, sort_keys=True, ensure_ascii=False))
-                            if sig == last_tool_sig:
-                                repeat_count += 1
-                            else:
-                                last_tool_sig = sig
+                            sig = _tool_signature(fn_name, parsed_args)
+                            if fn_name in ("edit_file", "write_file", "run_command", "update_steps"):
+                                if fn_name != "update_steps":
+                                    recent_tool_counts.clear()
                                 repeat_count = 0
+                                last_tool_sig = sig
+                            else:
+                                seen_n = recent_tool_counts.get(sig, 0) + 1
+                                recent_tool_counts[sig] = seen_n
+                                if sig == last_tool_sig or seen_n >= 2:
+                                    repeat_count += 1
+                                else:
+                                    last_tool_sig = sig
+                                    repeat_count = 0
 
-                            if repeat_count >= 1:
-                                tool_output = json.dumps(
+                            # Umbrales por tipo: las llamadas de escritura/comando
+                            # duplicadas se cortan enseguida; las de solo lectura
+                            # (p.ej. releer un tramo tras editar) toleran más
+                            # repeticiones antes de abortar el turno.
+                            is_readonly = fn_name in pure_readonly_tools and fn_name != "update_steps"
+                            warn_threshold = 1
+                            abort_threshold = 2
+                            if is_readonly and sig != last_tool_sig:
+                                warn_threshold = 3
+                                abort_threshold = 4
+
+                            if repeat_count >= warn_threshold:
+                                prepared_calls.append(
                                     {
-                                        "ok": False,
-                                        "error": (
-                                            "Bucle repetitivo detectado: ya ejecutaste exactamente esta misma llamada "
-                                            "y obtuviste su resultado. No la repitas; pasa al siguiente paso o entrega tu respuesta final."
+                                        "tc": tc,
+                                        "name": fn_name,
+                                        "args": parsed_args,
+                                        "preset_output": json.dumps(
+                                            {
+                                                "ok": False,
+                                                "error": (
+                                                    "Bucle repetitivo detectado: ya ejecutaste exactamente esta misma llamada "
+                                                    "y obtuviste su resultado. No la repitas; pasa al siguiente paso o entrega tu respuesta final."
+                                                ),
+                                            },
+                                            ensure_ascii=False,
                                         ),
-                                    },
-                                    ensure_ascii=False,
+                                    }
                                 )
                             else:
-                                tool_output = await executor.execute(fn_name, parsed_args)
+                                prepared_calls.append(
+                                    {"tc": tc, "name": fn_name, "args": parsed_args, "preset_output": None}
+                                )
 
+                    exec_indices = [i for i, item in enumerate(prepared_calls) if item["preset_output"] is None]
+                    can_parallelize = len(exec_indices) > 1 and all(
+                        prepared_calls[i]["name"] in pure_readonly_tools for i in exec_indices
+                    )
+                    if can_parallelize:
+                        parallel_outputs = await asyncio.gather(
+                            *(
+                                executor.execute(prepared_calls[i]["name"], prepared_calls[i]["args"])
+                                for i in exec_indices
+                            )
+                        )
+                        for idx_pos, out_str in zip(exec_indices, parallel_outputs):
+                            prepared_calls[idx_pos]["preset_output"] = out_str
+                    else:
+                        for i in exec_indices:
+                            if cancel_ev.is_set():
+                                break
+                            item = prepared_calls[i]
+                            item["preset_output"] = await executor.execute(item["name"], item["args"])
+
+                    for item in prepared_calls:
+                        if item["preset_output"] is None:
+                            break
+                        tc = item["tc"]
+                        fn_name = item["name"]
+                        tool_output = str(item["preset_output"])
                         tool_msg = self.storage.add_message(
                             session_id,
                             "tool",
@@ -499,16 +1478,20 @@ class AgentOrchestrator:
                                 "message": tool_msg,
                             }
                         )
-                        if repeat_count >= 2:
-                            return await self._finalize_interrupted_turn(
-                                session_id=session_id,
-                                project_root=project_root,
-                                session=session,
-                                mode=req.mode,
-                                reason="loop_detected",
-                                iterations=iteration,
-                                emit_event=emit_event,
-                            )
+                    if any(item["name"] == "update_steps" for item in prepared_calls):
+                        steps_stale_iters = 0
+                    else:
+                        steps_stale_iters += 1
+                    if repeat_count >= abort_threshold:
+                        return await self._finalize_interrupted_turn(
+                            session_id=session_id,
+                            project_root=project_root,
+                            session=session,
+                            mode=req.mode,
+                            reason="loop_detected",
+                            iterations=iteration,
+                            emit_event=emit_event,
+                        )
                 else:
                     return await self._finalize_interrupted_turn(
                         session_id=session_id,
@@ -524,3 +1507,8 @@ class AgentOrchestrator:
         finally:
             self._running_sessions.discard(session_id)
             self._cancel_events.pop(session_id, None)
+            if cancel_ev.is_set():
+                try:
+                    self.storage.cancel_pending_approvals_for_session(session_id)
+                except Exception:
+                    pass

@@ -2,43 +2,36 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
+import codecs
 import difflib
+import fnmatch
 import json
 import os
 import re
 import shlex
 import subprocess
+import tempfile
+import time
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from .approvals import ApprovalManager
+from .command_guard import (
+    check_protected_process_kill,
+    classify_command,
+    is_readonly_command,
+    should_auto_approve,
+)
 from .config import resolve_rg_binary
+from .multimodal import process_image_frames
 from .storage import Storage
 from .workspace import IGNORED_DIRS, WorkspaceSecurityError, resolve_safe_path
 
 
 MAX_TOOL_OUTPUT_CHARS = 12_000
 MAX_READ_CHARS = 24_000
-
-SHELL_META_RE = re.compile(r"[;|&><`\r\n]|\$\(")
-READONLY_COMMAND_PREFIXES = (
-    ("git", "status"),
-    ("git", "diff"),
-    ("git", "log"),
-    ("git", "branch"),
-    ("git", "show"),
-    ("pytest",),
-    ("python", "--version"),
-    ("rg",),
-    ("get-childitem",),
-    ("get-content",),
-    ("select-string",),
-    ("get-location",),
-    ("dir",),
-    ("ls",),
-    ("pwd",),
-)
 
 TOOLS_SCHEMA: list[dict[str, Any]] = [
     {
@@ -80,6 +73,9 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                 "properties": {
                     "query": {"type": "string", "description": "Texto o regex a buscar."},
                     "path": {"type": "string", "description": "Ruta relativa o archivo donde buscar (por defecto '.')."},
+                    "glob": {"type": "string", "description": "Filtro glob opcional de archivos, ej. '*.py' o '!*.lock'."},
+                    "case_sensitive": {"type": "boolean", "description": "True para distinguir mayusculas/minusculas (por defecto true)."},
+                    "fixed_strings": {"type": "boolean", "description": "True para buscar texto literal sin interpretar regex (por defecto false)."},
                 },
                 "required": ["query"],
             },
@@ -104,16 +100,67 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "file_outline",
+            "description": (
+                "Devuelve el mapa de simbolos y secciones de un archivo (clases, funciones, componentes, "
+                "hooks, selectores CSS o encabezados Markdown) con sus numeros de linea. Ideal antes de read_file en archivos grandes (>300 lineas)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Ruta relativa del archivo."},
+                },
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "inspect_image",
+            "description": (
+                "Carga e inspecciona visualmente una imagen local del workspace (.png, .jpg, .webp) pasando `path`, "
+                "o recupera en contexto visual cualquier imagen o video adjuntado previamente en la sesion pasando `attachment_id`."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Ruta relativa de la imagen en el proyecto."},
+                    "attachment_id": {"type": "string", "description": "ID de un adjunto previo de la sesion para volver a verlo."},
+                    "max_px": {"type": "integer", "description": "Ancho o alto maximo legible (480 a 1600, por defecto 1280)."},
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "edit_file",
-            "description": "Reemplaza un bloque exacto y unico de texto en un archivo existente generando un diff.",
+            "description": (
+                "Reemplaza uno o varios bloques exactos de texto en un archivo existente generando un diff. "
+                "Usa target+replacement para un cambio, o edits=[{target, replacement}] para varios en la misma llamada."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "path": {"type": "string", "description": "Ruta relativa del archivo."},
                     "target": {"type": "string", "description": "Texto exacto actual (debe aparecer una unica vez)."},
                     "replacement": {"type": "string", "description": "Texto nuevo que lo sustituye."},
+                    "edits": {
+                        "type": "array",
+                        "description": "Lista opcional de varios reemplazos {target, replacement} en una sola llamada.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "target": {"type": "string"},
+                                "replacement": {"type": "string"},
+                            },
+                            "required": ["target", "replacement"],
+                        },
+                    },
                 },
-                "required": ["path", "target", "replacement"],
+                "required": ["path"],
             },
         },
     },
@@ -135,12 +182,30 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "delete_file",
+            "description": "Elimina un archivo existente del proyecto dejando respaldo reversible en el historial de diffs.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Ruta relativa del archivo a eliminar."},
+                },
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "run_command",
-            "description": "Ejecuta un comando en PowerShell dentro del directorio del proyecto (sujeto a aprobacion si modifica estado).",
+            "description": "Ejecuta un comando en PowerShell dentro del directorio del proyecto (tests, compilacion, herramientas CLI). NO lo uses para leer o buscar archivos del proyecto (usa read_file o grep_search).",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "command": {"type": "string", "description": "Comando de PowerShell a ejecutar."},
+                    "summary": {
+                        "type": "string",
+                        "description": "Resumen corto de 3 a 7 palabras de lo que hace el comando, ej. 'Ejecutar compilacion de TypeScript'.",
+                    },
                     "cwd": {"type": "string", "description": "Subcarpeta relativa donde ejecutar (por defecto '.')."},
                 },
                 "required": ["command"],
@@ -151,43 +216,157 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "save_artifact",
-            "description": "Guarda un plan, analisis o documento Markdown en los artefactos de la sesion.",
+            "description": "Guarda un plan, analisis o documento Markdown en los artefactos de la sesion. Si save_to_project es true, el archivo tambien se escribe en la raiz del proyecto y queda visible en el explorador de archivos.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "filename": {"type": "string", "description": "Nombre del archivo .md, ej. 'plan.md'."},
                     "title": {"type": "string", "description": "Titulo legible del artefacto."},
                     "content": {"type": "string", "description": "Contenido en formato Markdown."},
+                    "save_to_project": {"type": "boolean", "description": "Si es true, guarda tambien el archivo en la raiz del proyecto (visible en el explorador). Por defecto false (solo artefacto interno en .qwen4/artifacts)."},
                 },
                 "required": ["filename", "title", "content"],
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "update_steps",
+            "description": (
+                "Muestra y actualiza la lista de etapas del trabajo en curso para que el usuario vea el avance "
+                "(3 a 8 pasos cortos). Llamalo al inicio en paralelo con tus primeras herramientas y CADA VEZ "
+                "que cambies de etapa (en paralelo con la herramienta de la nueva etapa), marcando todo 'done' al terminar."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "steps": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "title": {"type": "string", "description": "Titulo corto (2-7 palabras)."},
+                                "status": {
+                                    "type": "string",
+                                    "enum": ["pending", "in_progress", "done", "failed", "skipped"],
+                                },
+                            },
+                            "required": ["title", "status"],
+                        },
+                    }
+                },
+                "required": ["steps"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "ask_question",
+            "description": (
+                "Hace una o varias preguntas de opcion multiple al usuario y pausa el turno hasta recibir su respuesta. "
+                "Usala tras inspeccionar el codigo cuando detectes discrepancias en reglas de negocio, flujos ambiguos "
+                "o multiples soluciones arquitectonicas validas antes de implementar."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "questions": {
+                        "type": "array",
+                        "description": "Lista de 1 a 4 preguntas claras con sus opciones.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "question": {
+                                    "type": "string",
+                                    "description": "Pregunta especifica para aclarar un flujo, regla o preferencia.",
+                                },
+                                "options": {
+                                    "type": "array",
+                                    "items": {"type": "string"},
+                                    "description": "De 2 a 5 opciones concretas. Prefija la mejor opcion con '(Recomendada)'. La UI anade 'Otra respuesta'.",
+                                },
+                                "is_multi_select": {
+                                    "type": "boolean",
+                                    "description": "True si el usuario puede marcar varias opciones; false para seleccion unica.",
+                                },
+                            },
+                            "required": ["question", "options"],
+                        },
+                    }
+                },
+                "required": ["questions"],
+            },
+        },
+    },
 ]
 
-READONLY_TOOL_NAMES = {"list_dir", "find_files", "grep_search", "read_file", "save_artifact"}
+READONLY_TOOL_NAMES = {"list_dir", "find_files", "grep_search", "read_file", "file_outline", "inspect_image", "save_artifact", "update_steps", "ask_question"}
 PLAN_TOOLS_SCHEMA = [t for t in TOOLS_SCHEMA if t["function"]["name"] in READONLY_TOOL_NAMES]
+SUBAGENT_EDIT_TOOLS_SCHEMA = [
+    t
+    for t in TOOLS_SCHEMA
+    if t["function"]["name"] in ("list_dir", "find_files", "grep_search", "read_file", "file_outline", "inspect_image", "edit_file", "write_file")
+]
+
+RUN_SUBAGENT_TOOL: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "run_subagent",
+        "description": (
+            "Delega una sub-tarea pesada a un subagente con contexto limpio e independiente. "
+            "En modo Ejecutar usalo SOLO con mode='readonly' para aislar exploracion extensa o diagnosticos largos (p. ej. scripts de video/logs); aplica tu mismo las ediciones finales. En modo Orquestador tambien admite mode='edit'."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "role": {
+                    "type": "string",
+                    "description": "Rol corto del subagente, ej. 'Explorador Backend' o 'Diagnostico Multimedia'.",
+                },
+                "task": {
+                    "type": "string",
+                    "description": "Objetivo exacto de la sub-tarea y formato de evidencia exacta a devolver (rutas, lineas, simbolos, cifras).",
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": ["readonly", "edit"],
+                    "description": "Usa 'readonly' para investigar/diagnosticar (unico permitido en Ejecutar) o 'edit' (solo en Orquestador).",
+                },
+                "max_steps": {
+                    "type": "integer",
+                    "description": "Limite de pasos del subagente (3 a 20, por defecto 12).",
+                },
+            },
+            "required": ["role", "task"],
+        },
+    },
+}
+
+ORCHESTRATOR_TOOLS_SCHEMA = [*TOOLS_SCHEMA, RUN_SUBAGENT_TOOL]
+EXECUTE_TOOLS_SCHEMA = [*TOOLS_SCHEMA, RUN_SUBAGENT_TOOL]
 
 
-def is_readonly_command(command: str) -> bool:
-    """Determina de forma estricta si un comando PowerShell es de solo lectura sin encadenamientos."""
-    stripped = (command or "").strip()
-    if not stripped or SHELL_META_RE.search(stripped):
-        return False
-    try:
-        tokens = shlex.split(stripped, posix=False)
-    except ValueError:
-        return False
-    if not tokens:
-        return False
+def _is_git_internal_path(rel_path: str) -> bool:
+    parts = [p for p in rel_path.replace("\\", "/").split("/") if p]
+    return ".git" in parts
 
-    norm = tuple(tok.strip("\"'").lower() for tok in tokens)
-    if norm[0] == "python" and len(norm) >= 3 and norm[1] == "-m" and norm[2] == "pytest":
-        return True
-    for prefix in READONLY_COMMAND_PREFIXES:
-        if len(norm) >= len(prefix) and norm[: len(prefix)] == prefix:
-            return True
-    return False
+
+def _check_syntax_light(rel_path: str, content: str) -> str | None:
+    """Validacion ligera (<5 ms) de sintaxis para .py y .json tras editar."""
+    lower = rel_path.lower()
+    if lower.endswith(".py"):
+        try:
+            ast.parse(content, filename=rel_path)
+        except SyntaxError as exc:
+            return f"Error de sintaxis Python en L{exc.lineno or '?'}: {exc.msg}"
+    elif lower.endswith(".json"):
+        try:
+            json.loads(content)
+        except json.JSONDecodeError as exc:
+            return f"JSON invalido en L{exc.lineno}:C{exc.colno}: {exc.msg}"
+    return None
 
 
 def _truncate(text: str, limit: int = MAX_TOOL_OUTPUT_CHARS) -> str:
@@ -196,15 +375,90 @@ def _truncate(text: str, limit: int = MAX_TOOL_OUTPUT_CHARS) -> str:
     return text[:limit] + f"\n...[salida truncada a {limit} caracteres]"
 
 
-def _unified_diff(rel_path: str, old: str, new: str) -> str:
+def _read_text_raw(target_path: Path) -> str:
+    """Lee UTF-8 preservando exactamente los saltos de linea originales (sin traduccion CRLF)."""
+    with target_path.open("r", encoding="utf-8", errors="replace", newline="") as f:
+        return f.read()
+
+
+def _write_text_raw(target_path: Path, content: str) -> None:
+    """Escribe UTF-8 preservando exactamente los saltos de linea de `content`."""
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    with target_path.open("w", encoding="utf-8", newline="") as f:
+        f.write(content)
+
+
+def _read_head_bytes(target_path: Path, limit: int = 4096) -> bytes:
+    with target_path.open("rb") as f:
+        return f.read(limit)
+
+
+def _match_eol(text: str, reference: str) -> str:
+    """Si `reference` usa CRLF y `text` solo usa LF, adapta `text` a CRLF."""
+    if "\r\n" in reference and "\r\n" not in text and "\n" in text:
+        return text.replace("\n", "\r\n")
+    return text
+
+
+def _find_closest_line_hint(original: str, target: str) -> str:
+    """Devuelve pista con numero de linea aproximado cuando falla un bloque target."""
+    probe = next((ln.strip() for ln in target.splitlines() if ln.strip()), "")
+    if not probe:
+        return ""
+    lines = original.splitlines()
+    for idx, ln in enumerate(lines, start=1):
+        if ln.strip() == probe:
+            return f" Hay una linea coincidente cerca de L{idx}; revisa indentacion/saltos."
+    probe_lower = probe.lower()
+    for idx, ln in enumerate(lines, start=1):
+        if probe_lower in ln.lower():
+            return f" Posible coincidencia parcial cerca de L{idx}; lee ese rango con read_file."
+    best_ratio = 0.0
+    best_line = 0
+    for idx, ln in enumerate(lines[:2000], start=1):
+        stripped = ln.strip().lower()
+        if not stripped:
+            continue
+        ratio = difflib.SequenceMatcher(None, probe_lower, stripped).ratio()
+        if ratio > best_ratio:
+            best_ratio = ratio
+            best_line = idx
+    if best_ratio >= 0.55 and best_line > 0:
+        return f" Linea similar detectada cerca de L{best_line}; usa read_file para verificar."
+    return ""
+
+
+def _unified_diff(rel_path: str, old: str, new: str, *, is_delete: bool = False) -> str:
     diff_lines = difflib.unified_diff(
         old.splitlines(keepends=True),
-        new.splitlines(keepends=True),
+        [] if is_delete else new.splitlines(keepends=True),
         fromfile=f"a/{rel_path}",
-        tofile=f"b/{rel_path}",
+        tofile="/dev/null" if is_delete else f"b/{rel_path}",
     )
     text = "".join(diff_lines)
     return text if text else "(sin cambios)"
+
+
+def _is_delete_diff_row(diff: dict[str, Any]) -> bool:
+    return (
+        bool(diff.get("existed_before"))
+        and diff.get("new_content") == ""
+        and "\n+++ /dev/null" in str(diff.get("diff_text") or "")
+    )
+
+
+def _diff_line_stats(diff_text: str) -> tuple[int, int]:
+    """Cuenta lineas agregadas y eliminadas en un diff unificado."""
+    if not diff_text or diff_text == "(sin cambios)":
+        return 0, 0
+    added = 0
+    removed = 0
+    for line in diff_text.splitlines():
+        if line.startswith("+") and not line.startswith("+++"):
+            added += 1
+        elif line.startswith("-") and not line.startswith("---"):
+            removed += 1
+    return added, removed
 
 
 def apply_diff_on_disk(storage: Storage, project_root: Path, diff_id: str) -> dict[str, Any]:
@@ -216,10 +470,13 @@ def apply_diff_on_disk(storage: Storage, project_root: Path, diff_id: str) -> di
         raise ValueError(f"Solo se pueden aplicar diffs en estado 'pending' (actual: {diff['status']})")
 
     target_path = resolve_safe_path(project_root, diff["rel_path"])
-    target_path.parent.mkdir(parents=True, exist_ok=True)
-    target_path.write_text(diff["new_content"], encoding="utf-8")
+    if _is_delete_diff_row(diff):
+        if target_path.exists():
+            target_path.unlink()
+    else:
+        _write_text_raw(target_path, diff["new_content"])
 
-    updated = storage.update_diff_status(diff_id, "approved")
+    updated = storage.update_diff_status(diff_id, "approved", review_status="accepted")
     assert updated is not None
     return updated
 
@@ -254,27 +511,122 @@ def execute_powershell_command(
     cwd_rel: str,
     command: str,
     timeout_s: int = 60,
+    on_output: Callable[[str, str], None] | None = None,
 ) -> tuple[int, str, str]:
-    """Ejecuta PowerShell de forma sincrona (compatible con cualquier event loop en Windows)."""
+    """Ejecuta PowerShell de forma sincrona evitando bloqueos de pipes heredados en Windows."""
     cwd_path = resolve_safe_path(project_root, cwd_rel)
     if not cwd_path.exists() or not cwd_path.is_dir():
         return -1, "", f"Directorio de trabajo invalido: {cwd_rel}"
 
     wrapped_cmd = f"[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; {command}"
-    try:
-        proc = subprocess.run(
-            ["powershell", "-NoProfile", "-Command", wrapped_cmd],
-            cwd=str(cwd_path),
-            env=_clean_child_env(),
-            capture_output=True,
-            timeout=timeout_s,
-        )
-    except subprocess.TimeoutExpired:
-        return -1, "", f"Timeout ejecutando comando tras {timeout_s}s."
+    popen_kwargs: dict[str, Any] = {}
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
 
-    stdout = proc.stdout.decode("utf-8", errors="replace")
-    stderr = proc.stderr.decode("utf-8", errors="replace")
-    return int(proc.returncode), stdout, stderr
+    # Usar archivos temporales independientes (no pipes) evita bloqueos de EOF con
+    # subprocesos en segundo plano (Start-Process) y permite tail incremental seguro.
+    with tempfile.TemporaryDirectory(prefix="qwen4_cmd_", ignore_cleanup_errors=True) as tmp_dir:
+        out_path = Path(tmp_dir) / "stdout.log"
+        err_path = Path(tmp_dir) / "stderr.log"
+        out_f = out_path.open("wb")
+        err_f = err_path.open("wb")
+        try:
+            proc = subprocess.Popen(
+                ["powershell", "-NoProfile", "-Command", wrapped_cmd],
+                cwd=str(cwd_path),
+                env=_clean_child_env(),
+                stdin=subprocess.DEVNULL,
+                stdout=out_f,
+                stderr=err_f,
+                **popen_kwargs,
+            )
+        finally:
+            out_f.close()
+            err_f.close()
+
+        timed_out = False
+        if on_output is None:
+            try:
+                proc.wait(timeout=timeout_s)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+        else:
+            dec_out = codecs.getincrementaldecoder("utf-8")(errors="replace")
+            dec_err = codecs.getincrementaldecoder("utf-8")(errors="replace")
+            pos_out = 0
+            pos_err = 0
+
+            def _drain(final: bool = False) -> None:
+                nonlocal pos_out, pos_err
+                for stream_name, p, pos_val, dec in (
+                    ("stdout", out_path, pos_out, dec_out),
+                    ("stderr", err_path, pos_err, dec_err),
+                ):
+                    try:
+                        with p.open("rb") as rf:
+                            rf.seek(pos_val)
+                            data = rf.read()
+                    except OSError:
+                        data = b""
+                    if data:
+                        if stream_name == "stdout":
+                            pos_out += len(data)
+                        else:
+                            pos_err += len(data)
+                        text = dec.decode(data, final=final)
+                    elif final:
+                        text = dec.decode(b"", final=True)
+                    else:
+                        text = ""
+                    if text:
+                        on_output(stream_name, text)
+
+            deadline = time.monotonic() + timeout_s
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    timed_out = True
+                    break
+                try:
+                    proc.wait(timeout=min(0.25, remaining))
+                    break
+                except subprocess.TimeoutExpired:
+                    _drain(final=False)
+            _drain(final=True)
+
+        if timed_out:
+            if os.name == "nt":
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                )
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+
+        try:
+            stdout = out_path.read_bytes().decode("utf-8", errors="replace")
+        except OSError:
+            stdout = ""
+        try:
+            stderr = err_path.read_bytes().decode("utf-8", errors="replace")
+        except OSError:
+            stderr = ""
+
+    if timed_out:
+        timeout_msg = f"Timeout ejecutando comando tras {timeout_s}s."
+        combined_err = f"{stderr.rstrip()}\n{timeout_msg}".strip() if stderr.strip() else timeout_msg
+        return -1, stdout, combined_err
+
+    return int(proc.returncode or 0), stdout, stderr
 
 
 def revert_diff_on_disk(storage: Storage, project_root: Path, diff_id: str) -> dict[str, Any]:
@@ -287,13 +639,12 @@ def revert_diff_on_disk(storage: Storage, project_root: Path, diff_id: str) -> d
 
     target_path = resolve_safe_path(project_root, diff["rel_path"])
     if diff["existed_before"]:
-        target_path.parent.mkdir(parents=True, exist_ok=True)
-        target_path.write_text(diff["original_content"], encoding="utf-8")
+        _write_text_raw(target_path, diff["original_content"])
     else:
         if target_path.exists():
             target_path.unlink()
 
-    updated = storage.update_diff_status(diff_id, "reverted")
+    updated = storage.update_diff_status(diff_id, "reverted", review_status="reverted")
     assert updated is not None
     return updated
 
@@ -313,7 +664,10 @@ class ToolExecutor:
         mode: str = "execute",
         diff_policy: str = "ask",
         auto_approve_readonly_cmds: bool = True,
+        command_policy: str = "strict",
+        allowed_prefixes_provider: Callable[[], list[str]] | None = None,
         command_timeout_s: int = 60,
+        subagent_runner: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
     ) -> None:
         self.project_id = project_id
         self.project_root = project_root.resolve()
@@ -324,7 +678,10 @@ class ToolExecutor:
         self.mode = mode
         self.diff_policy = diff_policy
         self.auto_approve_readonly_cmds = auto_approve_readonly_cmds
+        self.command_policy = command_policy
+        self.allowed_prefixes_provider = allowed_prefixes_provider
         self.command_timeout_s = command_timeout_s
+        self.subagent_runner = subagent_runner
 
     async def execute(self, name: str, args: dict[str, Any]) -> str:
         if self.mode == "plan" and name not in READONLY_TOOL_NAMES:
@@ -341,10 +698,16 @@ class ToolExecutor:
             "find_files": self._find_files,
             "grep_search": self._grep_search,
             "read_file": self._read_file,
+            "file_outline": self._file_outline,
+            "inspect_image": self._inspect_image,
             "edit_file": self._edit_file,
             "write_file": self._write_file,
+            "delete_file": self._delete_file,
             "run_command": self._run_command,
             "save_artifact": self._save_artifact,
+            "update_steps": self._update_steps,
+            "ask_question": self._ask_question,
+            "run_subagent": self._run_subagent,
         }
         handler = handlers.get(name)
         if not handler:
@@ -358,42 +721,82 @@ class ToolExecutor:
         except Exception as exc:
             return json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False)
 
+    async def _run_subagent(self, args: dict[str, Any]) -> dict[str, Any]:
+        if self.mode not in ("execute", "orchestrator") or self.subagent_runner is None:
+            return {
+                "ok": False,
+                "error": "'run_subagent' solo esta disponible en modos 'execute' y 'orchestrator'.",
+            }
+        return await self.subagent_runner(args)
+
     async def _list_dir(self, args: dict[str, Any]) -> dict[str, Any]:
         target = resolve_safe_path(self.project_root, str(args.get("path", ".")))
         if not target.exists() or not target.is_dir():
             return {"ok": False, "error": f"No es un directorio valido: {args.get('path', '.')}"}
-        items = []
-        for entry in sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower())):
-            if entry.name in IGNORED_DIRS:
-                continue
-            items.append(
-                {
-                    "name": entry.name,
-                    "type": "dir" if entry.is_dir() else "file",
-                    "size": None if entry.is_dir() else entry.stat().st_size,
-                }
-            )
-            if len(items) >= 200:
-                break
+
+        def _scan() -> tuple[list[dict[str, Any]], bool]:
+            items: list[dict[str, Any]] = []
+            truncated = False
+            with os.scandir(target) as it:
+                entries = sorted(
+                    it,
+                    key=lambda e: (not e.is_dir(follow_symlinks=False), e.name.lower()),
+                )
+            for entry in entries:
+                if entry.name in IGNORED_DIRS:
+                    continue
+                if len(items) >= 200:
+                    truncated = True
+                    break
+                is_dir = entry.is_dir(follow_symlinks=False)
+                items.append(
+                    {
+                        "name": entry.name,
+                        "type": "dir" if is_dir else "file",
+                        "size": None if is_dir else entry.stat(follow_symlinks=False).st_size,
+                    }
+                )
+            return items, truncated
+
+        items, truncated = await asyncio.to_thread(_scan)
         rel = target.relative_to(self.project_root).as_posix() if target != self.project_root else "."
-        return {"ok": True, "path": rel, "entries": items}
+        return {"ok": True, "path": rel, "entries": items, "truncated": truncated}
 
     async def _find_files(self, args: dict[str, Any]) -> dict[str, Any]:
-        pattern = str(args.get("pattern", "*")).strip() or "*"
+        pattern = str(args.get("pattern", "*")).strip().replace("\\", "/") or "*"
         base = resolve_safe_path(self.project_root, str(args.get("path", ".")))
         if not base.exists() or not base.is_dir():
             return {"ok": False, "error": f"Directorio base invalido: {args.get('path', '.')}"}
 
-        matches: list[str] = []
-        for candidate in base.rglob(pattern):
-            rel_parts = candidate.relative_to(self.project_root).parts
-            if any(part in IGNORED_DIRS for part in rel_parts):
-                continue
-            if candidate.is_file():
-                matches.append(candidate.relative_to(self.project_root).as_posix())
-                if len(matches) >= 200:
-                    break
-        return {"ok": True, "pattern": pattern, "count": len(matches), "files": sorted(matches)}
+        match_full_path = "/" in pattern
+        match_pat = pattern[3:] if pattern.startswith("**/") and "/" not in pattern[3:] else pattern
+
+        def _find() -> tuple[list[str], bool]:
+            matches: list[str] = []
+            resolved_root = self.project_root.resolve()
+            for dirpath, dirs, filenames in os.walk(base):
+                dirs[:] = sorted(d for d in dirs if d not in IGNORED_DIRS)
+                dir_p = Path(dirpath)
+                for fname in sorted(filenames):
+                    fpath = dir_p / fname
+                    rel = fpath.relative_to(resolved_root).as_posix()
+                    candidate_str = rel if (match_full_path and "/" in match_pat) else fname
+                    if fnmatch.fnmatch(candidate_str, match_pat) or (
+                        match_full_path and fnmatch.fnmatch(rel, pattern)
+                    ):
+                        if len(matches) >= 200:
+                            return sorted(matches), True
+                        matches.append(rel)
+            return sorted(matches), False
+
+        matches, truncated = await asyncio.to_thread(_find)
+        return {
+            "ok": True,
+            "pattern": pattern,
+            "count": len(matches),
+            "truncated": truncated,
+            "files": matches,
+        }
 
     async def _grep_search(self, args: dict[str, Any]) -> dict[str, Any]:
         query = str(args.get("query", ""))
@@ -402,6 +805,10 @@ class ToolExecutor:
         target = resolve_safe_path(self.project_root, str(args.get("path", ".")))
         if not target.exists():
             return {"ok": False, "error": f"Ruta no encontrada: {args.get('path', '.')}"}
+
+        glob_pat = str(args.get("glob") or "").strip()
+        case_sensitive = bool(args.get("case_sensitive", True))
+        fixed_strings = bool(args.get("fixed_strings", False))
 
         rg_bin = resolve_rg_binary()
         if rg_bin:
@@ -414,9 +821,16 @@ class ToolExecutor:
                 "--max-count",
                 "100",
             ]
-            for ig in sorted(IGNORED_DIRS):
-                cmd.extend(["--glob", f"!{ig}"])
-            cmd.extend([query, str(target)])
+            if not case_sensitive:
+                cmd.append("--ignore-case")
+            if fixed_strings:
+                cmd.append("--fixed-strings")
+            if target.is_dir():
+                for ig in sorted(IGNORED_DIRS):
+                    cmd.extend(["--glob", f"!{ig}"])
+                if glob_pat:
+                    cmd.extend(["--glob", glob_pat])
+            cmd.extend(["--", query, str(target)])
             proc = await asyncio.to_thread(
                 subprocess.run,
                 cmd,
@@ -427,47 +841,86 @@ class ToolExecutor:
                 timeout=20,
             )
             if proc.returncode not in (0, 1):
-                return {"ok": False, "error": proc.stderr.strip() or "Error ejecutando ripgrep"}
+                err_txt = proc.stderr.strip() or "Error ejecutando ripgrep"
+                if not fixed_strings and "regex parse error" in err_txt.lower():
+                    err_txt += " (Usa fixed_strings=true si buscas texto literal con simbolos)."
+                return {"ok": False, "error": err_txt}
             lines = proc.stdout.splitlines()[:100]
-            rel_lines = []
-            root_prefix = str(self.project_root) + "\\"
-            root_prefix_posix = self.project_root.as_posix() + "/"
+            root_re = re.compile(
+                rf"^(?:{re.escape(str(self.project_root))}|{re.escape(self.project_root.as_posix())})[\\/]+",
+                re.IGNORECASE,
+            )
+            rel_lines: list[str] = []
             for ln in lines:
-                cleaned = ln.replace(root_prefix, "").replace(root_prefix_posix, "").replace("\\", "/")
+                cleaned = root_re.sub("", ln).replace("\\", "/")
+                if target.is_file() and ":" in cleaned and "/" not in cleaned.split(":", 1)[0]:
+                    rel_target = target.relative_to(self.project_root).as_posix()
+                    _, rest = cleaned.split(":", 1)
+                    cleaned = f"{rel_target}:{rest}"
                 rel_lines.append(cleaned)
-            return {"ok": True, "engine": "ripgrep", "matches": len(rel_lines), "output": _truncate("\n".join(rel_lines))}
+            return {
+                "ok": True,
+                "engine": "ripgrep",
+                "matches": len(rel_lines),
+                "output": _truncate("\n".join(rel_lines)),
+            }
 
         # Fallback puro Python si rg no estuviera disponible
-        regex = re.compile(query)
-        hits: list[str] = []
-        files = [target] if target.is_file() else [p for p in target.rglob("*") if p.is_file()]
-        for fpath in files:
-            if any(part in IGNORED_DIRS for part in fpath.relative_to(self.project_root).parts):
-                continue
-            try:
-                content = fpath.read_text(encoding="utf-8", errors="ignore")
-            except OSError:
-                continue
-            for idx, line in enumerate(content.splitlines(), start=1):
-                if regex.search(line):
-                    rel = fpath.relative_to(self.project_root).as_posix()
-                    hits.append(f"{rel}:{idx}:{line}")
-                    if len(hits) >= 100:
-                        break
-            if len(hits) >= 100:
-                break
+        flags = 0 if case_sensitive else re.IGNORECASE
+        pattern_text = re.escape(query) if fixed_strings else query
+        try:
+            regex = re.compile(pattern_text, flags)
+        except re.error as exc:
+            return {
+                "ok": False,
+                "error": f"Regex invalido: {exc}. Usa fixed_strings=true para busqueda literal.",
+            }
+
+        def _py_grep() -> list[str]:
+            hits: list[str] = []
+            files = [target] if target.is_file() else [p for p in target.rglob("*") if p.is_file()]
+            for fpath in files:
+                rel = fpath.relative_to(self.project_root).as_posix()
+                if any(part in IGNORED_DIRS for part in fpath.relative_to(self.project_root).parts):
+                    continue
+                if glob_pat and not (fnmatch.fnmatch(fpath.name, glob_pat) or fnmatch.fnmatch(rel, glob_pat)):
+                    continue
+                try:
+                    raw = fpath.read_bytes()
+                    if b"\x00" in raw[:2048] or len(raw) > 1_048_576:
+                        continue
+                    content = raw.decode("utf-8", errors="replace")
+                except OSError:
+                    continue
+                for idx, line in enumerate(content.splitlines(), start=1):
+                    if regex.search(line):
+                        hits.append(f"{rel}:{idx}:{line}")
+                        if len(hits) >= 100:
+                            break
+                if len(hits) >= 100:
+                    break
+            return hits
+
+        hits = await asyncio.to_thread(_py_grep)
         return {"ok": True, "engine": "python", "matches": len(hits), "output": _truncate("\n".join(hits))}
 
     async def _read_file(self, args: dict[str, Any]) -> dict[str, Any]:
         target = resolve_safe_path(self.project_root, str(args.get("path", "")))
         if not target.exists() or not target.is_file():
             return {"ok": False, "error": f"Archivo no encontrado: {args.get('path', '')}"}
+        head = await asyncio.to_thread(_read_head_bytes, target, 4096)
+        if b"\x00" in head:
+            return {
+                "ok": False,
+                "error": f"El archivo '{args.get('path', '')}' parece binario y no puede leerse como texto.",
+            }
         start_line = max(1, int(args.get("start_line") or 1))
         end_line = max(start_line, int(args.get("end_line") or (start_line + 199)))
         if (end_line - start_line + 1) > 400:
             end_line = start_line + 399
 
-        raw_lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+        text = await asyncio.to_thread(_read_text_raw, target)
+        raw_lines = text.splitlines()
         total_lines = len(raw_lines)
         slice_lines = raw_lines[start_line - 1 : end_line]
         numbered = "\n".join(f"L{start_line + i}: {ln}" for i, ln in enumerate(slice_lines))
@@ -481,6 +934,192 @@ class ToolExecutor:
             "content": _truncate(numbered, MAX_READ_CHARS),
         }
 
+    async def _inspect_image(self, args: dict[str, Any]) -> dict[str, Any]:
+        attachment_id = str(args.get("attachment_id") or "").strip()
+        if attachment_id:
+            att = self.storage.get_attachment(attachment_id)
+            if not att or att.get("project_id") != self.project_id:
+                return {"ok": False, "error": f"Adjunto no encontrado en el proyecto: {attachment_id}"}
+            frames = att.get("frames") or []
+            meta = att.get("metadata") or {}
+            return {
+                "ok": True,
+                "attachment_id": att["id"],
+                "filename": att["original_filename"],
+                "kind": att["kind"],
+                "original_width": meta.get("original_width"),
+                "original_height": meta.get("original_height"),
+                "tiles": len(frames),
+                **({"extracted_text": meta.get("extracted_text")} if att["kind"] == "pdf" and meta.get("extracted_text") else {}),
+                "note": (
+                    f"Adjunto previo '{att['original_filename']}' ({att['kind']}, "
+                    f"{len(frames)} franja(s)) recuperado en contexto visual."
+                ),
+            }
+
+        raw_path = str(args.get("path") or "").strip()
+        if not raw_path:
+            return {"ok": False, "error": "Debes indicar 'path' o 'attachment_id'."}
+        target = resolve_safe_path(self.project_root, raw_path)
+        if not target.exists() or not target.is_file():
+            return {"ok": False, "error": f"Imagen no encontrada: {raw_path}"}
+        rel_path = target.relative_to(self.project_root).as_posix()
+        size_bytes = target.stat().st_size
+        if size_bytes > 30 * 1024 * 1024:
+            return {"ok": False, "error": f"La imagen '{rel_path}' supera el limite de 30 MB."}
+
+        max_px = max(480, min(1600, int(args.get("max_px") or 1280)))
+        raw_bytes = await asyncio.to_thread(target.read_bytes)
+        try:
+            frames = await asyncio.to_thread(
+                process_image_frames,
+                raw_bytes,
+                max_px=max_px,
+                keep_original=False,
+                max_tiles=4,
+            )
+        except Exception as exc:
+            return {"ok": False, "error": f"No se pudo leer '{rel_path}' como imagen: {exc}"}
+
+        first = frames[0]
+        att = self.storage.add_attachment(
+            project_id=self.project_id,
+            kind="image",
+            original_filename=rel_path,
+            stored_path=str(target),
+            processed_frames=frames,
+            metadata={
+                "original_width": first["original_width"],
+                "original_height": first["original_height"],
+                "width": first["width"],
+                "height": first["height"],
+                "resized": any(bool(f.get("resized")) for f in frames),
+                "tiles": len(frames),
+                "source": "inspect_image",
+            },
+        )
+        return {
+            "ok": True,
+            "path": rel_path,
+            "original_width": first["original_width"],
+            "original_height": first["original_height"],
+            "tiles": len(frames),
+            "attachment_id": att["id"],
+            "note": (
+                f"Imagen '{rel_path}' ({first['original_width']}x{first['original_height']} px, "
+                f"{len(frames)} franja(s)) cargada en contexto visual."
+            ),
+        }
+
+    async def _file_outline(self, args: dict[str, Any]) -> dict[str, Any]:
+        target = resolve_safe_path(self.project_root, str(args.get("path", "")))
+        if not target.exists() or not target.is_file():
+            return {"ok": False, "error": f"Archivo no encontrado: {args.get('path', '')}"}
+        head = await asyncio.to_thread(_read_head_bytes, target, 4096)
+        if b"\x00" in head:
+            return {"ok": False, "error": f"El archivo '{args.get('path', '')}' parece binario."}
+
+        text = await asyncio.to_thread(_read_text_raw, target)
+        lines = text.splitlines()
+        total_lines = len(lines)
+        rel = target.relative_to(self.project_root).as_posix()
+        ext = target.suffix.lower()
+
+        def _extract() -> list[str]:
+            items: list[str] = []
+            if ext == ".py":
+                try:
+                    tree = ast.parse(text)
+                    def _walk(node: ast.AST, prefix: str = "") -> None:
+                        for child in ast.iter_child_nodes(node):
+                            if isinstance(child, ast.ClassDef):
+                                end_ln = getattr(child, "end_lineno", child.lineno)
+                                items.append(f"L{child.lineno}-L{end_ln}: class {prefix}{child.name}")
+                                _walk(child, f"{prefix}{child.name}.")
+                            elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                                kind = "async def" if isinstance(child, ast.AsyncFunctionDef) else "def"
+                                end_ln = getattr(child, "end_lineno", child.lineno)
+                                items.append(f"L{child.lineno}-L{end_ln}: {kind} {prefix}{child.name}()")
+                    _walk(tree)
+                    if items:
+                        return items
+                except SyntaxError:
+                    pass
+
+            if ext in {".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts", ".py"}:
+                pat = re.compile(
+                    r"^\s*(?:export\s+(?:default\s+)?)?(?:async\s+)?(?:function\*?|class|interface|type|enum|def)\s+([A-Za-z_][\w$]*)"
+                    r"|^\s*(?:export\s+)?const\s+([A-Za-z_][\w$]*)\s*=\s*(?:memo\(|forwardRef\(|async\s*\(|\(|[A-Za-z_][\w$]*\s*=>)"
+                )
+                for idx, ln in enumerate(lines, start=1):
+                    m = pat.match(ln)
+                    if m:
+                        items.append(f"L{idx}: {ln.strip()[:100]}")
+            elif ext in {".css", ".scss", ".less"}:
+                sec_pat = re.compile(r"^\s*/\*\s*[=\-]{3,}\s*(.+?)\s*[=\-]*\s*\*/|^\s*(@media|@keyframes|[.#][A-Za-z_][\w\-]*[^{]*)\{")
+                for idx, ln in enumerate(lines, start=1):
+                    if sec_pat.match(ln):
+                        items.append(f"L{idx}: {ln.strip()[:100]}")
+            elif ext in {".md", ".mdx"}:
+                for idx, ln in enumerate(lines, start=1):
+                    if re.match(r"^\s{0,3}#{1,4}\s+\S", ln):
+                        items.append(f"L{idx}: {ln.strip()[:100]}")
+            elif ext in {".html", ".htm", ".vue", ".svelte"}:
+                tag_pat = re.compile(r"^\s*<(header|nav|main|section|footer|article|aside|script|style)\b[^>]*>|id=[\"']([^\"']+)[\"']", re.IGNORECASE)
+                for idx, ln in enumerate(lines, start=1):
+                    if tag_pat.search(ln):
+                        items.append(f"L{idx}: {ln.strip()[:100]}")
+            elif ext == ".json":
+                for idx, ln in enumerate(lines, start=1):
+                    if re.match(r'^\s{2}"[^"]+"\s*:', ln):
+                        items.append(f"L{idx}: {ln.strip()[:100]}")
+            return items
+
+        symbols = await asyncio.to_thread(_extract)
+        truncated = len(symbols) > 200
+        shown = symbols[:200]
+        return {
+            "ok": True,
+            "path": rel,
+            "total_lines": total_lines,
+            "symbol_count": len(symbols),
+            "truncated": truncated,
+            "outline": _truncate("\n".join(shown), MAX_TOOL_OUTPUT_CHARS) if shown else "(sin simbolos estructurales detectados; usa read_file por tramos de lineas)",
+        }
+
+    @staticmethod
+    def _build_diff_tool_result(
+        *,
+        diff_id: str,
+        rel_path: str,
+        existed_before: bool,
+        is_delete: bool,
+        additions: int,
+        deletions: int,
+        diff_text: str,
+        syntax_warning: str | None,
+    ) -> dict[str, Any]:
+        """Construye respuesta compacta para el LLM ahorrando tokens en diffs extensos."""
+        out: dict[str, Any] = {
+            "ok": True,
+            "applied": True,
+            "deleted": is_delete,
+            "diff_id": diff_id,
+            "rel_path": rel_path,
+            "existed_before": existed_before,
+            "additions": additions,
+            "deletions": deletions,
+        }
+        if len(diff_text) <= 1200:
+            out["diff"] = diff_text
+        else:
+            out["diff_summary"] = (
+                f"Cambio aplicado (+{additions}/-{deletions} lineas; {len(diff_text)} chars omitidos del historial LLM)"
+            )
+        if syntax_warning:
+            out["syntax_warning"] = syntax_warning
+        return out
+
     async def _apply_or_ask_diff(
         self,
         *,
@@ -489,23 +1128,40 @@ class ToolExecutor:
         original_content: str,
         new_content: str,
         existed_before: bool,
+        is_delete: bool = False,
     ) -> dict[str, Any]:
-        diff_text = _unified_diff(rel_path, original_content, new_content)
+        diff_text = await asyncio.to_thread(
+            _unified_diff, rel_path, original_content, new_content, is_delete=is_delete
+        )
+        additions, deletions = _diff_line_stats(diff_text)
+        syntax_warning = None if is_delete else _check_syntax_light(rel_path, new_content)
         if self.diff_policy == "auto":
-            target_path.parent.mkdir(parents=True, exist_ok=True)
-            target_path.write_text(new_content, encoding="utf-8")
+            if is_delete:
+                await asyncio.to_thread(target_path.unlink, missing_ok=True)
+            else:
+                await asyncio.to_thread(_write_text_raw, target_path, new_content)
             diff_row = self.storage.create_diff(
                 session_id=self.session_id,
                 project_id=self.project_id,
                 rel_path=rel_path,
                 diff_text=diff_text,
                 original_content=original_content,
-                new_content=new_content,
+                new_content="" if is_delete else new_content,
                 existed_before=existed_before,
                 status="approved",
+                review_status="unreviewed",
             )
             await self.emit_event({"type": "diff_applied", "diff": diff_row})
-            return {"ok": True, "applied": True, "diff_id": diff_row["id"], "rel_path": rel_path, "diff": _truncate(diff_text, 4000)}
+            return self._build_diff_tool_result(
+                diff_id=diff_row["id"],
+                rel_path=rel_path,
+                existed_before=existed_before,
+                is_delete=is_delete,
+                additions=additions,
+                deletions=deletions,
+                diff_text=diff_text,
+                syntax_warning=syntax_warning,
+            )
 
         diff_row = self.storage.create_diff(
             session_id=self.session_id,
@@ -513,41 +1169,112 @@ class ToolExecutor:
             rel_path=rel_path,
             diff_text=diff_text,
             original_content=original_content,
-            new_content=new_content,
+            new_content="" if is_delete else new_content,
             existed_before=existed_before,
             status="pending",
+            review_status="unreviewed",
         )
         await self.emit_event({"type": "diff_proposed", "diff": diff_row})
-        approved = await self.approvals.wait_for_diff(diff_row["id"])
+        approved = await self.approvals.wait_for_diff(diff_row["id"], session_id=self.session_id)
         if not approved:
-            self.storage.update_diff_status(diff_row["id"], "rejected")
+            self.storage.update_diff_status(diff_row["id"], "rejected", review_status="rejected")
             await self.emit_event({"type": "diff_rejected", "diff_id": diff_row["id"], "rel_path": rel_path})
-            return {"ok": False, "applied": False, "diff_id": diff_row["id"], "error": "Cambio rechazado por el usuario."}
+            return {
+                "ok": False,
+                "applied": False,
+                "diff_id": diff_row["id"],
+                "existed_before": existed_before,
+                "error": "Cambio rechazado por el usuario.",
+            }
 
-        target_path.parent.mkdir(parents=True, exist_ok=True)
-        target_path.write_text(new_content, encoding="utf-8")
-        updated = self.storage.update_diff_status(diff_row["id"], "approved")
+        await self.emit_event({"type": "llm_phase", "phase": "tool_exec"})
+        if is_delete:
+            await asyncio.to_thread(target_path.unlink, missing_ok=True)
+        else:
+            await asyncio.to_thread(_write_text_raw, target_path, new_content)
+        updated = self.storage.update_diff_status(diff_row["id"], "approved", review_status="accepted")
         await self.emit_event({"type": "diff_applied", "diff": updated})
-        return {"ok": True, "applied": True, "diff_id": diff_row["id"], "rel_path": rel_path, "diff": _truncate(diff_text, 4000)}
+        return self._build_diff_tool_result(
+            diff_id=diff_row["id"],
+            rel_path=rel_path,
+            existed_before=existed_before,
+            is_delete=is_delete,
+            additions=additions,
+            deletions=deletions,
+            diff_text=diff_text,
+            syntax_warning=syntax_warning,
+        )
+
+    @staticmethod
+    def _write_text_sync(target_path: Path, content: str) -> None:
+        _write_text_raw(target_path, content)
 
     async def _edit_file(self, args: dict[str, Any]) -> dict[str, Any]:
         target_path = resolve_safe_path(self.project_root, str(args.get("path", "")))
         if not target_path.exists() or not target_path.is_file():
             return {"ok": False, "error": f"Archivo no encontrado: {args.get('path', '')}"}
-        target_str = str(args.get("target", ""))
-        replacement = str(args.get("replacement", ""))
-        if not target_str:
-            return {"ok": False, "error": "'target' no puede estar vacio."}
 
-        original = target_path.read_text(encoding="utf-8", errors="replace")
-        occurrences = original.count(target_str)
-        if occurrences == 0:
-            return {"ok": False, "error": "No se encontro el bloque 'target' exacto en el archivo. Usa read_file primero."}
-        if occurrences > 1:
-            return {"ok": False, "error": f"El bloque 'target' aparece {occurrences} veces; incluye mas contexto para que sea unico."}
+        raw_edits = args.get("edits")
+        edit_pairs: list[tuple[str, str]] = []
+        if isinstance(raw_edits, list) and raw_edits:
+            for item in raw_edits:
+                if not isinstance(item, dict):
+                    return {"ok": False, "error": "Cada elemento de 'edits' debe ser un objeto {target, replacement}."}
+                t = str(item.get("target", ""))
+                r = str(item.get("replacement", ""))
+                if not t:
+                    return {"ok": False, "error": "Ningun 'target' en 'edits' puede estar vacio."}
+                edit_pairs.append((t, r))
+        else:
+            target_str = str(args.get("target", ""))
+            replacement = str(args.get("replacement", ""))
+            if not target_str:
+                return {"ok": False, "error": "'target' no puede estar vacio."}
+            edit_pairs.append((target_str, replacement))
 
-        updated = original.replace(target_str, replacement, 1)
+        original = await asyncio.to_thread(_read_text_raw, target_path)
+        spans: list[tuple[int, int, str]] = []
+        for idx, (t, r) in enumerate(edit_pairs):
+            occ = original.count(t)
+            effective_t = t
+            effective_r = r
+            if occ == 0:
+                alt_t = _match_eol(t, original)
+                if alt_t != t and original.count(alt_t) > 0:
+                    effective_t = alt_t
+                    effective_r = _match_eol(r, original)
+                    occ = original.count(effective_t)
+            if occ == 0:
+                hint = _find_closest_line_hint(original, t)
+                return {
+                    "ok": False,
+                    "error": f"No se encontro el bloque 'target' #{idx + 1} exacto en el archivo. Usa read_file primero.{hint}",
+                }
+            if occ > 1:
+                return {
+                    "ok": False,
+                    "error": f"El bloque 'target' #{idx + 1} aparece {occ} veces; incluye mas contexto para que sea unico.",
+                }
+            start = original.index(effective_t)
+            spans.append((start, start + len(effective_t), effective_r))
+
+        spans.sort(key=lambda s: s[0])
+        for i in range(1, len(spans)):
+            if spans[i][0] < spans[i - 1][1]:
+                return {"ok": False, "error": "Los bloques en 'edits' se solapan entre si."}
+
+        parts: list[str] = []
+        cursor = 0
+        for start, end, repl in spans:
+            parts.append(original[cursor:start])
+            parts.append(repl)
+            cursor = end
+        parts.append(original[cursor:])
+        updated = "".join(parts)
+
         rel_path = target_path.relative_to(self.project_root).as_posix()
+        if _is_git_internal_path(rel_path):
+            return {"ok": False, "error": "No se permite modificar archivos internos dentro de .git."}
         return await self._apply_or_ask_diff(
             target_path=target_path,
             rel_path=rel_path,
@@ -558,16 +1285,53 @@ class ToolExecutor:
 
     async def _write_file(self, args: dict[str, Any]) -> dict[str, Any]:
         target_path = resolve_safe_path(self.project_root, str(args.get("path", "")))
+        rel_path = target_path.relative_to(self.project_root).as_posix()
+        if _is_git_internal_path(rel_path):
+            return {"ok": False, "error": "No se permite modificar archivos internos dentro de .git."}
         content = str(args.get("content", ""))
         existed = target_path.exists()
-        original = target_path.read_text(encoding="utf-8", errors="replace") if existed else ""
-        rel_path = target_path.relative_to(self.project_root).as_posix()
+        original = (
+            await asyncio.to_thread(_read_text_raw, target_path)
+            if existed
+            else ""
+        )
+        if existed:
+            orig_lines = len(original.splitlines())
+            if orig_lines > 200:
+                return {
+                    "ok": False,
+                    "error": (
+                        f"'{rel_path}' ya existe y tiene {orig_lines} lineas. No uses write_file para "
+                        "sobrescribir archivos existentes grandes por riesgo de truncado o perdida de codigo; "
+                        "usa `edit_file` con cambios puntuales."
+                    ),
+                }
+            content = _match_eol(content, original)
         return await self._apply_or_ask_diff(
             target_path=target_path,
             rel_path=rel_path,
             original_content=original,
             new_content=content,
             existed_before=existed,
+        )
+
+    async def _delete_file(self, args: dict[str, Any]) -> dict[str, Any]:
+        target_path = resolve_safe_path(self.project_root, str(args.get("path", "")))
+        if not target_path.exists():
+            return {"ok": False, "error": f"Archivo no encontrado: {args.get('path', '')}"}
+        if target_path.is_dir():
+            return {"ok": False, "error": "delete_file solo elimina archivos individuales, no carpetas."}
+        rel_path = target_path.relative_to(self.project_root).as_posix()
+        if _is_git_internal_path(rel_path):
+            return {"ok": False, "error": "No se permite eliminar archivos internos dentro de .git."}
+        original = await asyncio.to_thread(_read_text_raw, target_path)
+        return await self._apply_or_ask_diff(
+            target_path=target_path,
+            rel_path=rel_path,
+            original_content=original,
+            new_content="",
+            existed_before=True,
+            is_delete=True,
         )
 
     async def _run_command(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -579,14 +1343,27 @@ class ToolExecutor:
             return {"ok": False, "error": f"Directorio de trabajo invalido: {args.get('cwd', '.')}"}
         cwd_rel = cwd_path.relative_to(self.project_root).as_posix() if cwd_path != self.project_root else "."
 
-        readonly = is_readonly_command(command)
-        if readonly and self.auto_approve_readonly_cmds:
+        kill_block = check_protected_process_kill(command)
+        if kill_block:
+            return {"ok": False, "error": kill_block}
+
+        allowed_prefixes = self.allowed_prefixes_provider() if self.allowed_prefixes_provider else []
+        classification = classify_command(command, self.project_root, cwd_path, allowed_prefixes)
+        auto_approved = should_auto_approve(
+            classification,
+            command_policy=self.command_policy,
+            auto_approve_readonly_cmds=self.auto_approve_readonly_cmds,
+        )
+        if auto_approved:
             approval_row = self.storage.create_command_approval(
                 session_id=self.session_id,
                 project_id=self.project_id,
                 command=command,
                 cwd_rel=cwd_rel,
                 status="approved",
+                risk_level=classification.risk_level,
+                risk_reason=classification.reason,
+                suggested_prefix=classification.suggested_prefix,
             )
             await self.emit_event({"type": "command_auto_approved", "approval": approval_row})
         else:
@@ -596,14 +1373,46 @@ class ToolExecutor:
                 command=command,
                 cwd_rel=cwd_rel,
                 status="pending",
+                risk_level=classification.risk_level,
+                risk_reason=classification.reason,
+                suggested_prefix=classification.suggested_prefix,
             )
             await self.emit_event({"type": "command_approval_required", "approval": approval_row})
-            approved = await self.approvals.wait_for_command(approval_row["id"])
+            approved = await self.approvals.wait_for_command(approval_row["id"], session_id=self.session_id)
             if not approved:
                 self.storage.update_command_approval(approval_row["id"], status="rejected")
                 await self.emit_event({"type": "command_rejected", "approval_id": approval_row["id"]})
                 return {"ok": False, "error": "Ejecucion de comando rechazada por el usuario."}
-            self.storage.update_command_approval(approval_row["id"], status="approved")
+            approved_row = self.storage.update_command_approval(approval_row["id"], status="approved")
+            await self.emit_event({"type": "command_executing", "approval": approved_row or approval_row})
+            await self.emit_event({"type": "llm_phase", "phase": "tool_exec"})
+
+        loop = asyncio.get_running_loop()
+        pending_tasks: set[asyncio.Task[Any]] = set()
+        streamed_chars = 0
+
+        def _on_cmd_output(stream_name: str, chunk: str) -> None:
+            nonlocal streamed_chars
+            if not chunk or streamed_chars > MAX_TOOL_OUTPUT_CHARS * 2:
+                return
+            clipped = chunk[:2000]
+            streamed_chars += len(clipped)
+
+            def _schedule() -> None:
+                task = loop.create_task(
+                    self.emit_event(
+                        {
+                            "type": "command_output",
+                            "approval_id": approval_row["id"],
+                            "stream": stream_name,
+                            "chunk": clipped,
+                        }
+                    )
+                )
+                pending_tasks.add(task)
+                task.add_done_callback(pending_tasks.discard)
+
+            loop.call_soon_threadsafe(_schedule)
 
         try:
             exit_code, stdout, stderr = await asyncio.to_thread(
@@ -612,7 +1421,10 @@ class ToolExecutor:
                 cwd_rel,
                 command,
                 self.command_timeout_s,
+                _on_cmd_output,
             )
+            if pending_tasks:
+                await asyncio.gather(*list(pending_tasks), return_exceptions=True)
         except Exception as exc:
             exit_code, stdout, stderr = -1, "", f"{type(exc).__name__}: {exc}"
 
@@ -624,9 +1436,12 @@ class ToolExecutor:
             stderr=stderr,
         )
         await self.emit_event({"type": "command_finished", "approval": updated})
+        summary = str(args.get("summary") or "").strip()
         return {
             "ok": exit_code == 0,
             "exit_code": exit_code,
+            "command": command,
+            **({"summary": summary} if summary else {}),
             "stdout": _truncate(stdout),
             "stderr": _truncate(stderr, 4000),
         }
@@ -638,10 +1453,19 @@ class ToolExecutor:
         safe_name = re.sub(r"[^a-zA-Z0-9._-]", "_", raw_name)
         title = str(args.get("title", safe_name))
         content = str(args.get("content", ""))
+        save_to_project = bool(args.get("save_to_project", False))
 
         artifacts_dir = self.project_root / ".qwen4" / "artifacts"
-        artifacts_dir.mkdir(parents=True, exist_ok=True)
-        (artifacts_dir / safe_name).write_text(content, encoding="utf-8")
+        await asyncio.to_thread(self._write_text_sync, artifacts_dir / safe_name, content)
+
+        project_rel_path: str | None = None
+        if save_to_project:
+            try:
+                project_target = resolve_safe_path(self.project_root, safe_name)
+                await asyncio.to_thread(self._write_text_sync, project_target, content)
+                project_rel_path = project_target.relative_to(self.project_root).as_posix()
+            except (WorkspaceSecurityError, OSError):
+                project_rel_path = None
 
         row = self.storage.save_artifact(
             session_id=self.session_id,
@@ -650,5 +1474,96 @@ class ToolExecutor:
             title=title,
             content=content,
         )
-        await self.emit_event({"type": "artifact_saved", "artifact": row})
-        return {"ok": True, "artifact_id": row["id"], "filename": safe_name}
+        event_payload: dict[str, Any] = {"type": "artifact_saved", "artifact": row}
+        if project_rel_path:
+            event_payload["project_path"] = project_rel_path
+        await self.emit_event(event_payload)
+        result: dict[str, Any] = {"ok": True, "artifact_id": row["id"], "filename": safe_name}
+        if project_rel_path:
+            result["project_path"] = project_rel_path
+        return result
+
+    async def _update_steps(self, args: dict[str, Any]) -> dict[str, Any]:
+        raw_steps = args.get("steps")
+        if not isinstance(raw_steps, list):
+            return {"ok": False, "error": "'steps' debe ser una lista."}
+        valid_statuses = {"pending", "in_progress", "done", "failed", "skipped"}
+        cleaned: list[dict[str, str]] = []
+        for item in raw_steps[:10]:
+            if not isinstance(item, dict):
+                continue
+            title = str(item.get("title") or "").strip()[:120]
+            if not title:
+                continue
+            status = str(item.get("status") or "pending").strip().lower()
+            if status not in valid_statuses:
+                status = "pending"
+            cleaned.append({"title": title, "status": status})
+
+        self.storage.update_session_steps(self.session_id, cleaned)
+        await self.emit_event({"type": "task_steps_updated", "steps": cleaned})
+        return {"ok": True, "steps_count": len(cleaned)}
+
+    async def _ask_question(self, args: dict[str, Any]) -> dict[str, Any]:
+        raw_questions = args.get("questions")
+        if not isinstance(raw_questions, list) or not raw_questions:
+            return {"ok": False, "error": "'questions' debe ser una lista no vacia."}
+
+        normalized: list[dict[str, Any]] = []
+        for item in raw_questions[:4]:
+            if not isinstance(item, dict):
+                continue
+            q_text = str(item.get("question") or "").strip()
+            if not q_text:
+                continue
+            raw_opts = item.get("options") or []
+            opts: list[str] = []
+            if isinstance(raw_opts, list):
+                for opt in raw_opts[:6]:
+                    clean_opt = str(opt or "").strip()
+                    if clean_opt and clean_opt not in opts:
+                        opts.append(clean_opt)
+            if len(opts) < 2:
+                opts = opts or ["Continuar con la opcion recomendada", "Especificar otro enfoque"]
+                if len(opts) == 1:
+                    opts.append("Especificar otro enfoque")
+            normalized.append(
+                {
+                    "question": q_text,
+                    "options": opts,
+                    "is_multi_select": bool(item.get("is_multi_select", False)),
+                }
+            )
+
+        if not normalized:
+            return {"ok": False, "error": "No se encontro ninguna pregunta valida en 'questions'."}
+
+        import uuid
+
+        question_id = f"q-{uuid.uuid4().hex[:12]}"
+        await self.emit_event(
+            {
+                "type": "user_question_required",
+                "question": {
+                    "id": question_id,
+                    "session_id": self.session_id,
+                    "questions": normalized,
+                },
+            }
+        )
+        response = await self.approvals.wait_for_question(question_id, session_id=self.session_id)
+        await self.emit_event(
+            {"type": "user_question_resolved", "question_id": question_id}
+        )
+
+        if not response or bool(response.get("cancelled")):
+            return {
+                "ok": False,
+                "cancelled": True,
+                "error": "El usuario cancelo la consulta o detuvo la ejecucion.",
+            }
+
+        return {
+            "ok": True,
+            "answers": response.get("answers", []),
+        }

@@ -4,12 +4,25 @@ import type {
   CommandApproval,
   DecisionType,
   DiffProposal,
+  FileKind,
   FileTreeEntry,
+  GitChangeItem,
+  HfCatalogItem,
+  HfInspectResult,
+  HfSearchResult,
+  LocalModelInfo,
+  ModelInstallJob,
   Project,
+  QuestionAnswerPayload,
   ReasoningEffort,
+  ReviewDecision,
+  SearchMatch,
+  SearchProjectOptions,
   Session,
   SessionDetail,
+  SessionSearchResult,
   Telemetry,
+  UiSettings,
 } from './types';
 
 const API_BASE = (import.meta.env.VITE_API_BASE as string | undefined)?.replace(/\/$/, '') ?? '';
@@ -38,21 +51,114 @@ export function buildSessionWsUrl(sessionId: string): string {
   return `${proto}//${window.location.host}/ws/sessions/${sessionId}`;
 }
 
+export function buildTerminalWsUrl(
+  projectId: string,
+  shell = 'powershell',
+  cwd = '.',
+  sessionId?: string | null,
+): string {
+  const params = new URLSearchParams({ shell, cwd });
+  if (sessionId) params.set('session_id', sessionId);
+  if (API_BASE) {
+    const wsBase = API_BASE.replace(/^http/i, 'ws');
+    return `${wsBase}/ws/terminal/${projectId}?${params.toString()}`;
+  }
+  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${proto}//${window.location.host}/ws/terminal/${projectId}?${params.toString()}`;
+}
+
 export const api = {
   getTelemetry: () => request<Telemetry>('/api/telemetry'),
 
-  browseDirectory: (path?: string) => {
-    const qs = path ? `?path=${encodeURIComponent(path)}` : '';
+  listModels: () =>
+    request<{ models_dir: string; catalog: HfCatalogItem[]; local: LocalModelInfo[] }>('/api/models'),
+
+  searchHfModels: (query: string, limit?: number) => {
+    const params = new URLSearchParams({ q: query });
+    if (limit !== undefined) params.set('limit', String(limit));
+    return request<{ results: HfSearchResult[] }>(`/api/models/search?${params.toString()}`);
+  },
+
+  inspectHfRepo: (repo: string) =>
+    request<HfInspectResult>('/api/models/inspect', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ repo }),
+    }),
+
+  installModel: (payload: {
+    repo: string;
+    variant_name: string;
+    files: { path: string; size_bytes: number }[];
+    mmproj_file?: { path: string; filename: string; size_bytes: number } | null;
+  }) =>
+    request<{ ok: boolean; job: ModelInstallJob }>('/api/models/install', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  getInstallStatus: (jobId: string) => request<ModelInstallJob>(`/api/models/install/${jobId}`),
+
+  cancelInstall: (jobId: string) =>
+    request<{ ok: boolean }>(`/api/models/install/${jobId}/cancel`, { method: 'POST' }),
+
+  activateModel: (
+    modelPath: string,
+    opts?: { nCpuMoe?: number; ctxSize?: number; enableVision?: boolean },
+  ) =>
+    request<{
+      ok: boolean;
+      active_model: string;
+      active_model_name: string;
+      ctx_size: number;
+      n_cpu_moe: number;
+      supports_vision: boolean;
+    }>('/api/models/activate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model_path: modelPath,
+        ...(opts?.nCpuMoe !== undefined ? { n_cpu_moe: opts.nCpuMoe } : {}),
+        ...(opts?.ctxSize !== undefined ? { ctx_size: opts.ctxSize } : {}),
+        ...(opts?.enableVision !== undefined ? { enable_vision: opts.enableVision } : {}),
+      }),
+    }),
+
+  deleteModel: (modelPath: string) =>
+    request<{ ok: boolean; deleted: string[] }>('/api/models/delete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model_path: modelPath }),
+    }),
+
+  getSettings: () => request<{ path: string; settings: UiSettings }>('/api/settings'),
+
+  updateSettings: (updates: Partial<UiSettings>) =>
+    request<{ path: string; settings: UiSettings }>('/api/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(updates),
+    }),
+
+  browseDirectory: (path?: string, showHidden = false) => {
+    const params = new URLSearchParams();
+    if (path) params.set('path', path);
+    if (showHidden) params.set('show_hidden', 'true');
+    const qs = params.toString() ? `?${params.toString()}` : '';
     return request<{
       current_path: string;
       parent_path: string | null;
       drives: string[];
       quick_paths: Array<{ label: string; path: string }>;
-      directories: Array<{ name: string; path: string }>;
+      directories: Array<{ name: string; path: string; hidden: boolean }>;
+      breadcrumbs: Array<{ name: string; path: string }>;
     }>(`/api/system/browse${qs}`);
   },
 
   listProjects: () => request<Project[]>('/api/projects'),
+
+  getScratchProject: () => request<Project>('/api/projects/scratch'),
 
   openProject: (rootPath: string, name?: string) =>
     request<Project>('/api/projects', {
@@ -61,14 +167,175 @@ export const api = {
       body: JSON.stringify({ root_path: rootPath, name }),
     }),
 
-  getProjectTree: (projectId: string) =>
-    request<{ project_id: string; entries: FileTreeEntry[] }>(
-      `/api/projects/${projectId}/tree?max_depth=4`,
+  getProjectTree: (projectId: string, path = '.', sessionId?: string | null) => {
+    const params = new URLSearchParams({ path });
+    if (sessionId) params.set('session_id', sessionId);
+    return request<{ project_id: string; path?: string; entries: FileTreeEntry[]; workspace_root?: string }>(
+      `/api/projects/${projectId}/tree?${params.toString()}`,
+    );
+  },
+
+  listProjectFiles: (projectId: string, sessionId?: string | null) => {
+    const qs = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : '';
+    return request<{ project_id: string; files: string[] }>(
+      `/api/projects/${projectId}/files${qs}`,
+    );
+  },
+
+  resolveProjectFile: (projectId: string, ref: string, sessionId?: string | null) => {
+    const params = new URLSearchParams({ ref });
+    if (sessionId) params.set('session_id', sessionId);
+    return request<{ path: string }>(
+      `/api/projects/${projectId}/resolve-file?${params.toString()}`,
+    );
+  },
+
+  readProjectFile: (projectId: string, path: string, sessionId?: string | null) => {
+    const params = new URLSearchParams({ path });
+    if (sessionId) params.set('session_id', sessionId);
+    return request<{ path: string; kind?: FileKind; content: string }>(
+      `/api/projects/${projectId}/file?${params.toString()}`,
+    );
+  },
+
+  writeProjectFile: (projectId: string, path: string, content: string, sessionId?: string | null) =>
+    request<{ ok: boolean; path: string; size: number }>(
+      `/api/projects/${projectId}/file`,
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path, content, ...(sessionId ? { session_id: sessionId } : {}) }),
+      },
     ),
 
-  readProjectFile: (projectId: string, path: string) =>
-    request<{ path: string; content: string }>(
-      `/api/projects/${projectId}/file?path=${encodeURIComponent(path)}`,
+  buildRawFileUrl: (projectId: string, path: string, sessionId?: string | null) => {
+    const params = new URLSearchParams({ path });
+    if (sessionId) params.set('session_id', sessionId);
+    return `${API_BASE}/api/projects/${projectId}/raw?${params.toString()}`;
+  },
+
+  runTerminalCommand: (projectId: string, command: string, cwd = '.', sessionId?: string | null) =>
+    request<{ ok: boolean; exit_code: number; stdout: string; stderr: string; cwd: string }>(
+      `/api/projects/${projectId}/terminal`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ command, cwd, ...(sessionId ? { session_id: sessionId } : {}) }),
+      },
+    ),
+
+  searchProject: (projectId: string, query: string, opts: SearchProjectOptions = {}) => {
+    const params = new URLSearchParams({
+      query,
+      path: opts.path ?? '.',
+      case_sensitive: String(Boolean(opts.caseSensitive)),
+      whole_word: String(Boolean(opts.wholeWord)),
+      use_regex: String(Boolean(opts.useRegex)),
+      include_glob: opts.includeGlob ?? '',
+      exclude_glob: opts.excludeGlob ?? '',
+      include_ignored: String(Boolean(opts.includeIgnored)),
+    });
+    if (opts.sessionId) params.set('session_id', opts.sessionId);
+    return request<{ matches: SearchMatch[]; truncated: boolean; error?: string }>(
+      `/api/projects/${projectId}/search?${params.toString()}`,
+      opts.signal ? { signal: opts.signal } : undefined,
+    );
+  },
+
+  replaceInProject: (
+    projectId: string,
+    payload: {
+      query: string;
+      replacement: string;
+      path?: string;
+      case_sensitive?: boolean;
+      whole_word?: boolean;
+      use_regex?: boolean;
+      preserve_case?: boolean;
+      include_glob?: string;
+      exclude_glob?: string;
+      include_ignored?: boolean;
+      target_path?: string;
+      target_line?: number;
+      session_id?: string | null;
+    },
+  ) =>
+    request<{ ok: boolean; files_modified: number; replacements: number; modified_paths: string[] }>(
+      `/api/projects/${projectId}/replace`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  getGitStatus: (projectId: string) =>
+    request<{ is_git_repo: boolean; branch: string | null; changes: GitChangeItem[] }>(
+      `/api/projects/${projectId}/git/status`,
+    ),
+
+  getGitDiff: (projectId: string, path: string) =>
+    request<{ path: string; status: string; diff_text: string }>(
+      `/api/projects/${projectId}/git/diff?path=${encodeURIComponent(path)}`,
+    ),
+
+  createFsItem: (projectId: string, path: string, isDir: boolean, sessionId?: string | null) =>
+    request<{ ok: boolean; path: string; is_dir: boolean }>(
+      `/api/projects/${projectId}/fs/create`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path, is_dir: isDir, ...(sessionId ? { session_id: sessionId } : {}) }),
+      },
+    ),
+
+  renameFsItem: (projectId: string, oldPath: string, newPath: string, sessionId?: string | null) =>
+    request<{ ok: boolean; path: string }>(
+      `/api/projects/${projectId}/fs/rename`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          old_path: oldPath,
+          new_path: newPath,
+          ...(sessionId ? { session_id: sessionId } : {}),
+        }),
+      },
+    ),
+
+  copyFsItem: (projectId: string, srcPath: string, dstPath: string, sessionId?: string | null) =>
+    request<{ ok: boolean; path: string }>(
+      `/api/projects/${projectId}/fs/copy`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          src_path: srcPath,
+          dst_path: dstPath,
+          ...(sessionId ? { session_id: sessionId } : {}),
+        }),
+      },
+    ),
+
+  deleteFsItem: (projectId: string, path: string, sessionId?: string | null) => {
+    const params = new URLSearchParams({ path });
+    if (sessionId) params.set('session_id', sessionId);
+    return request<{ ok: boolean; deleted: string }>(
+      `/api/projects/${projectId}/fs?${params.toString()}`,
+      {
+        method: 'DELETE',
+      },
+    );
+  },
+
+  revealFsItem: (projectId: string, path: string, sessionId?: string | null) =>
+    request<{ ok: boolean; path: string }>(
+      `/api/projects/${projectId}/fs/reveal`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path, ...(sessionId ? { session_id: sessionId } : {}) }),
+      },
     ),
 
   listSessions: (projectId: string) => request<Session[]>(`/api/projects/${projectId}/sessions`),
@@ -90,6 +357,28 @@ export const api = {
       method: 'POST',
     }),
 
+  deleteSession: (sessionId: string) =>
+    request<{ ok: boolean; deleted: boolean; session_id: string }>(`/api/sessions/${sessionId}`, {
+      method: 'DELETE',
+    }),
+
+  renameSession: (sessionId: string, title: string) =>
+    request<Session>(`/api/sessions/${sessionId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title }),
+    }),
+
+  searchSessions: (projectId: string, query: string, limit = 40) =>
+    request<{ results: SessionSearchResult[] }>(
+      `/api/projects/${projectId}/sessions/search?q=${encodeURIComponent(query)}&limit=${limit}`,
+    ),
+
+  exportSessionMarkdown: (sessionId: string) =>
+    request<{ session_id: string; title: string; markdown: string }>(
+      `/api/sessions/${sessionId}/export`,
+    ),
+
   decideDiff: (diffId: string, decision: DecisionType) =>
     request<{ ok: boolean; resolved_live: boolean; decision?: DecisionType; diff?: DiffProposal }>(
       `/api/diffs/${diffId}/decision`,
@@ -105,18 +394,68 @@ export const api = {
       method: 'POST',
     }),
 
-  decideCommand: (approvalId: string, decision: DecisionType) =>
+  reviewSessionDiffs: (sessionId: string, decision: ReviewDecision, relPath?: string) =>
+    request<{ ok: boolean; decision: ReviewDecision; diffs: DiffProposal[] }>(
+      `/api/sessions/${sessionId}/diffs/review`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ decision, ...(relPath ? { rel_path: relPath } : {}) }),
+      },
+    ),
+
+  revertLastTurnDiffs: (sessionId: string) =>
+    request<{ ok: boolean; reverted_count: number; diffs: DiffProposal[] }>(
+      `/api/sessions/${sessionId}/diffs/revert-last-turn`,
+      {
+        method: 'POST',
+      },
+    ),
+
+  restoreCheckpoint: (sessionId: string, messageId: string, restoreChat: boolean) =>
+    request<{
+      ok: boolean;
+      message_id: string;
+      restore_chat: boolean;
+      restored_prompt: string;
+      reverted_count: number;
+      reverted_paths: string[];
+      diffs: DiffProposal[];
+    }>(`/api/sessions/${sessionId}/checkpoints/restore`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message_id: messageId, restore_chat: restoreChat }),
+    }),
+
+  decideCommand: (approvalId: string, decision: DecisionType, alwaysAllowPrefix?: string) =>
     request<{
       ok: boolean;
       resolved_live: boolean;
       decision?: DecisionType;
       approval?: CommandApproval;
+      updated_settings?: UiSettings;
     }>(
       `/api/approvals/${approvalId}/decision`,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ decision }),
+        body: JSON.stringify({
+          decision,
+          ...(alwaysAllowPrefix ? { always_allow_prefix: alwaysAllowPrefix } : {}),
+        }),
+      },
+    ),
+
+  answerUserQuestion: (
+    questionId: string,
+    payload: { cancelled?: boolean; answers: QuestionAnswerPayload[] },
+  ) =>
+    request<{ ok: boolean; resolved: boolean; question_id: string }>(
+      `/api/questions/${questionId}/answer`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
       },
     ),
 
@@ -134,6 +473,41 @@ export const api = {
     return request<Attachment>('/api/uploads/media', {
       method: 'POST',
       body: form,
+    });
+  },
+
+  getAttachmentInfo: (attachmentId: string) =>
+    request<Attachment>(`/api/uploads/attachments/${encodeURIComponent(attachmentId)}`),
+
+  buildAttachmentRawUrl: (attachmentId: string) =>
+    `${API_BASE}/api/uploads/attachments/${encodeURIComponent(attachmentId)}/raw`,
+
+  transcribeAudio: (
+    blob: Blob,
+    options?: {
+      projectId?: string | null;
+      language?: string;
+      interim?: boolean;
+      refine?: boolean;
+      signal?: AbortSignal;
+    },
+  ) => {
+    const form = new FormData();
+    form.append('file', blob, 'dictation.wav');
+    if (options?.projectId) form.append('project_id', options.projectId);
+    form.append('language', options?.language ?? 'es');
+    form.append('interim', String(Boolean(options?.interim)));
+    form.append('refine', String(options?.refine ?? true));
+    return request<{
+      raw_text: string;
+      text: string;
+      refined: boolean;
+      language: string;
+      duration_s: number;
+    }>('/api/audio/transcribe', {
+      method: 'POST',
+      body: form,
+      signal: options?.signal,
     });
   },
 };

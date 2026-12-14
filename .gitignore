@@ -14,3 +14,5 @@ logs/
 benchmarks/*.png
 data/
 .pytest_cache/
+.qwen4/
+config/ui_settings.json

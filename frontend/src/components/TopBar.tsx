@@ -1,49 +1,78 @@
-import {
-  Cpu,
-  FolderOpen,
-  GitBranch,
-  PanelRightClose,
-  PanelRightOpen,
-  Play,
-  Compass,
-  ShieldCheck,
-  ShieldAlert,
-  Volume2,
-  VolumeX,
-} from 'lucide-react';
-import type { AgentMode, DiffPolicy, Project, Telemetry } from '../types';
+import { memo } from 'react';
+import { Cpu, FolderOpen, GitBranch, Settings } from 'lucide-react';
+import type { Project, Telemetry } from '../types';
 
 interface TopBarProps {
   projects: Project[];
   activeProject: Project | null;
   onSelectProject: (projectId: string) => void;
   onOpenProjectModal: () => void;
-  mode: AgentMode;
-  onChangeMode: (mode: AgentMode) => void;
-  diffPolicy: DiffPolicy;
-  onChangeDiffPolicy: (policy: DiffPolicy) => void;
-  panelOpen: boolean;
-  onTogglePanel: () => void;
+  sidebarOpen: boolean;
+  onToggleSidebar: () => void;
+  terminalOpen: boolean;
+  onToggleTerminal: () => void;
+  chatOpen: boolean;
+  onToggleChat: () => void;
   pendingCount: number;
-  soundEnabled: boolean;
-  onToggleSound: () => void;
+  onOpenApprovals: () => void;
+  onOpenSettings: () => void;
   telemetry: Telemetry | null;
 }
 
-export function TopBar({
+function PanelLayoutIcon({
+  side,
+  active,
+}: {
+  side: 'left' | 'bottom' | 'right';
+  active: boolean;
+}) {
+  return (
+    <svg width="20" height="20" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <rect
+        x="1.5"
+        y="2.5"
+        width="13"
+        height="11"
+        rx="1.8"
+        stroke="currentColor"
+        strokeWidth="1.2"
+      />
+      {side === 'left' &&
+        (active ? (
+          <rect x="2" y="3" width="5" height="10" rx="1" fill="currentColor" />
+        ) : (
+          <line x1="6.2" y1="2.8" x2="6.2" y2="13.2" stroke="currentColor" strokeWidth="1.2" />
+        ))}
+      {side === 'bottom' &&
+        (active ? (
+          <rect x="2" y="9" width="12" height="4" rx="0.8" fill="currentColor" />
+        ) : (
+          <line x1="1.8" y1="9.5" x2="14.2" y2="9.5" stroke="currentColor" strokeWidth="1.2" />
+        ))}
+      {side === 'right' &&
+        (active ? (
+          <rect x="9" y="3" width="5" height="10" rx="1" fill="currentColor" />
+        ) : (
+          <line x1="9.8" y1="2.8" x2="9.8" y2="13.2" stroke="currentColor" strokeWidth="1.2" />
+        ))}
+    </svg>
+  );
+}
+
+export const TopBar = memo(function TopBar({
   projects,
   activeProject,
   onSelectProject,
   onOpenProjectModal,
-  mode,
-  onChangeMode,
-  diffPolicy,
-  onChangeDiffPolicy,
-  panelOpen,
-  onTogglePanel,
+  sidebarOpen,
+  onToggleSidebar,
+  terminalOpen,
+  onToggleTerminal,
+  chatOpen,
+  onToggleChat,
   pendingCount,
-  soundEnabled,
-  onToggleSound,
+  onOpenApprovals,
+  onOpenSettings,
   telemetry,
 }: TopBarProps) {
   const llamaOnline = telemetry?.llama_server_online ?? false;
@@ -52,26 +81,22 @@ export function TopBar({
     <header className="top-bar">
       <div className="top-bar-group">
         <div className="brand-badge">
-          <Cpu size={17} className="brand-icon" />
+          <Cpu size={16} className="brand-icon" />
           <span>GraviQwen 4</span>
         </div>
 
         <select
           aria-label="Proyecto activo"
           className="select-compact"
-          value={activeProject?.id ?? ''}
+          value={activeProject?.is_scratch ? '__scratch__' : (activeProject?.id ?? '__scratch__')}
           onChange={(e) => onSelectProject(e.target.value)}
-          disabled={projects.length === 0}
         >
-          {projects.length === 0 ? (
-            <option value="">Sin proyecto abierto</option>
-          ) : (
-            projects.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.name}
-              </option>
-            ))
-          )}
+          <option value="__scratch__">Sin proyecto</option>
+          {projects.map((p) => (
+            <option key={p.id} value={p.id}>
+              {p.name}
+            </option>
+          ))}
         </select>
 
         <button type="button" className="btn-secondary" onClick={onOpenProjectModal}>
@@ -79,7 +104,7 @@ export function TopBar({
           <span>Abrir carpeta</span>
         </button>
 
-        {activeProject?.git?.is_git_repo && (
+        {activeProject && !activeProject.is_scratch && activeProject.git?.is_git_repo && (
           <span className="pill" title={`Rama Git actual (${activeProject.git.dirty_count ?? 0} cambios)`}>
             <GitBranch size={12} />
             <span>{activeProject.git.branch || 'HEAD'}</span>
@@ -91,47 +116,17 @@ export function TopBar({
       </div>
 
       <div className="top-bar-group">
-        <div className="segmented" role="group" aria-label="Modo del agente">
+        {pendingCount > 0 && (
           <button
             type="button"
-            className={mode === 'plan' ? 'active-plan' : ''}
-            onClick={() => onChangeMode('plan')}
-            title="Solo lectura y generacion de planes Markdown"
+            className="btn-pending-alert"
+            onClick={onOpenApprovals}
+            title="Ver aprobaciones de diffs o comandos pendientes"
           >
-            <Compass size={13} />
-            <span>Plan</span>
+            <span>Pendientes</span>
+            <span className="badge-count">{pendingCount}</span>
           </button>
-          <button
-            type="button"
-            className={mode === 'execute' ? 'active' : ''}
-            onClick={() => onChangeMode('execute')}
-            title="Lectura, edicion de codigo y ejecucion de comandos"
-          >
-            <Play size={13} />
-            <span>Ejecutar</span>
-          </button>
-        </div>
-
-        <div className="segmented" role="group" aria-label="Politica de diffs">
-          <button
-            type="button"
-            className={diffPolicy === 'ask' ? 'active' : ''}
-            onClick={() => onChangeDiffPolicy('ask')}
-            title="Pedir aprobacion antes de aplicar diffs"
-          >
-            <ShieldAlert size={13} />
-            <span>Revisar</span>
-          </button>
-          <button
-            type="button"
-            className={diffPolicy === 'auto' ? 'active' : ''}
-            onClick={() => onChangeDiffPolicy('auto')}
-            title="Aplicar diffs automaticamente con opcion de revertir"
-          >
-            <ShieldCheck size={13} />
-            <span>Auto</span>
-          </button>
-        </div>
+        )}
 
         <span
           className={`pill ${llamaOnline ? 'online' : 'offline'}`}
@@ -140,31 +135,50 @@ export function TopBar({
           <span>{llamaOnline ? 'llama-server ON' : 'llama-server OFF'}</span>
         </span>
 
-        <button
-          type="button"
-          className="btn-secondary"
-          onClick={onToggleSound}
-          aria-label={soundEnabled ? 'Silenciar avisos sonoros' : 'Activar avisos sonoros'}
-          title={soundEnabled ? 'Avisos sonoros activados (clic para silenciar)' : 'Avisos sonoros silenciados (clic para activar)'}
-        >
-          {soundEnabled ? (
-            <Volume2 size={14} style={{ color: 'var(--emerald)' }} />
-          ) : (
-            <VolumeX size={14} style={{ color: 'var(--text-muted)' }} />
-          )}
-        </button>
+        <div className="top-panel-controls" role="group" aria-label="Paneles de espacio de trabajo">
+          <button
+            type="button"
+            className={`top-icon-btn ${sidebarOpen ? 'active' : ''}`}
+            onClick={onToggleSidebar}
+            title={sidebarOpen ? 'Ocultar explorador izquierdo' : 'Mostrar explorador izquierdo'}
+            aria-label="Alternar explorador izquierdo"
+          >
+            <PanelLayoutIcon side="left" active={sidebarOpen} />
+          </button>
 
-        <button
-          type="button"
-          className="btn-secondary"
-          onClick={onTogglePanel}
-          aria-label={panelOpen ? 'Ocultar panel contextual' : 'Mostrar panel contextual'}
-        >
-          {panelOpen ? <PanelRightClose size={14} /> : <PanelRightOpen size={14} />}
-          <span>Panel</span>
-          {pendingCount > 0 && <span className="badge-count">{pendingCount}</span>}
-        </button>
+          <button
+            type="button"
+            className={`top-icon-btn ${terminalOpen ? 'active' : ''}`}
+            onClick={onToggleTerminal}
+            title={terminalOpen ? 'Ocultar panel inferior' : 'Mostrar panel inferior'}
+            aria-label="Alternar panel inferior"
+          >
+            <PanelLayoutIcon side="bottom" active={terminalOpen} />
+          </button>
+
+          <button
+            type="button"
+            className={`top-icon-btn ${chatOpen ? 'active' : ''}`}
+            onClick={onToggleChat}
+            title={chatOpen ? 'Ocultar chat lateral' : 'Mostrar chat lateral'}
+            aria-label="Alternar chat lateral"
+          >
+            <PanelLayoutIcon side="right" active={chatOpen} />
+          </button>
+
+          <span className="top-divider" aria-hidden="true" />
+
+          <button
+            type="button"
+            className="top-icon-btn"
+            onClick={onOpenSettings}
+            title="Configuracion y temas (config/ui_settings.json)"
+            aria-label="Abrir configuracion"
+          >
+            <Settings size={15} />
+          </button>
+        </div>
       </div>
     </header>
   );
-}
+});

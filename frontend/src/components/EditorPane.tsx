@@ -1,0 +1,1413 @@
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import {
+  Check,
+  Code2,
+  Columns2,
+  Copy,
+  Cpu,
+  ExternalLink,
+  Eye,
+  FileDiff,
+  FileText,
+  Film,
+  Image as ImageIcon,
+  Music,
+  Rows3,
+  Save,
+  X,
+  XCircle,
+  XSquare,
+  FolderOpen,
+  Copy as CopyIcon,
+} from 'lucide-react';
+import { copyTextToClipboard, MarkdownView } from './MarkdownView';
+import { computeDiffStats, UnifiedDiffView, type DiffViewMode } from './UnifiedDiffView';
+import { EditorFindBar } from './EditorFindBar';
+import { FileTypeIcon } from './FileTypeIcon';
+import { loadEditorPosition, saveEditorPosition } from '../utils/editorPositions';
+import type { EditorTab, Project } from '../types';
+
+interface EditorPaneProps {
+  tabs: EditorTab[];
+  activeTabId: string | null;
+  onSelectTab: (tabId: string) => void;
+  onCloseTab: (tabId: string) => void;
+  onCloseOtherTabs?: (tabId: string) => void;
+  onCloseTabsToRight?: (tabId: string) => void;
+  onCloseAllTabs?: () => void;
+  onCloseSavedTabs?: () => void;
+  onChangeFileContent: (tabId: string, content: string) => void;
+  onSaveFileTab: (tabId: string) => Promise<void>;
+  onOpenFile: (path: string, line?: number) => void;
+  onFindInProject?: () => void;
+  onUpdateTabCursor?: (tabId: string, cursorOffset: number, selectionLen?: number) => void;
+  onUpdateTabScroll?: (tabId: string, scrollTop: number) => void;
+  onQuickOpen?: () => void;
+  projects?: Project[];
+  hasFolderOpen?: boolean;
+  onOpenProjectModal?: () => void;
+  onSelectProject?: (projectId: string) => void;
+}
+
+function basename(path: string): string {
+  const parts = path.split(/[\\/]/);
+  return parts[parts.length - 1] ?? path;
+}
+
+const TOKEN_RE =
+  /(\/\/.*$|#.*$|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|\b\d+(?:\.\d+)?\b|\b(?:import|from|export|default|const|let|var|function|async|await|return|if|else|elif|for|while|break|continue|try|except|finally|raise|class|def|pass|with|as|in|not|and|or|is|True|False|None|true|false|null|undefined|interface|type|extends|implements|new|throw|catch|switch|case|break|yield|lambda|self|cls)\b)/gm;
+
+function highlightLine(line: string, ext: string): ReactNode {
+  if (!line) return ' ';
+  if (ext === 'txt' || ext === 'log') return line;
+  const parts: ReactNode[] = [];
+  let lastIndex = 0;
+  TOKEN_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  let keyIdx = 0;
+
+  while ((match = TOKEN_RE.exec(line)) !== null) {
+    if (match.index > lastIndex) {
+      parts.push(line.slice(lastIndex, match.index));
+    }
+    const tok = match[0];
+    let cls = 'tok-kw';
+    if (tok.startsWith('//') || tok.startsWith('#')) {
+      cls = 'tok-com';
+    } else if (tok.startsWith('"') || tok.startsWith("'") || tok.startsWith('`')) {
+      cls = 'tok-str';
+    } else if (/^\d/.test(tok)) {
+      cls = 'tok-num';
+    }
+    parts.push(
+      <span key={keyIdx++} className={cls}>
+        {tok}
+      </span>,
+    );
+    lastIndex = match.index + tok.length;
+  }
+  if (lastIndex < line.length) {
+    parts.push(line.slice(lastIndex));
+  }
+  return parts.length > 0 ? parts : ' ';
+}
+
+interface HighlightedCodeLineProps {
+  line: string;
+  ext: string;
+  isTarget: boolean;
+  lineMatches?: MatchHighlight[];
+  activeMatchCol: number | null;
+}
+
+const HighlightedCodeLine = memo(function HighlightedCodeLine({
+  line,
+  ext,
+  isTarget,
+  lineMatches,
+  activeMatchCol,
+}: HighlightedCodeLineProps) {
+  const hasMatches = Boolean(lineMatches && lineMatches.length > 0);
+  return (
+    <div className={`code-editor-hl-line ${isTarget ? 'highlight' : ''} ${hasMatches ? 'has-match' : ''}`}>
+      {hasMatches && lineMatches ? (
+        <span className="match-highlight-container">
+          {(() => {
+            const parts: ReactNode[] = [];
+            let lastIdx = 0;
+            const sorted = [...lineMatches].sort((a, b) => a.col - b.col);
+            for (let i = 0; i < sorted.length; i++) {
+              const m = sorted[i];
+              if (m.col > lastIdx) {
+                parts.push(<span key={`t${i}`}>{line.slice(lastIdx, m.col)}</span>);
+              }
+              const isActive = activeMatchCol !== null && activeMatchCol === m.col;
+              parts.push(
+                <span key={`m${i}`} className={`match-highlight ${isActive ? 'active' : ''}`}>
+                  {line.slice(m.col, m.col + m.length)}
+                </span>,
+              );
+              lastIdx = m.col + m.length;
+            }
+            if (lastIdx < line.length) {
+              parts.push(<span key="tail">{line.slice(lastIdx)}</span>);
+            }
+            return parts;
+          })()}
+        </span>
+      ) : (
+        highlightLine(line, ext)
+      )}
+    </div>
+  );
+});
+
+const TabIcon = memo(function TabIcon({ tab }: { tab: EditorTab }) {
+  if (tab.kind === 'artifact') {
+    return <FileText size={13} style={{ color: 'var(--violet)', flexShrink: 0 }} />;
+  }
+  if (tab.kind === 'diff') {
+    return <FileDiff size={13} style={{ color: 'var(--amber)', flexShrink: 0 }} />;
+  }
+  if (tab.fileKind === 'image') {
+    return <ImageIcon size={13} style={{ color: 'var(--emerald)', flexShrink: 0 }} />;
+  }
+  if (tab.fileKind === 'video') {
+    return <Film size={13} style={{ color: 'var(--accent)', flexShrink: 0 }} />;
+  }
+  if (tab.fileKind === 'audio') {
+    return <Music size={13} style={{ color: 'var(--amber)', flexShrink: 0 }} />;
+  }
+  if (tab.fileKind === 'pdf') {
+    return <FileText size={13} style={{ color: 'var(--rose)', flexShrink: 0 }} />;
+  }
+  return <FileTypeIcon name={tab.path} />;
+});
+
+interface MatchHighlight {
+  line: number;
+  col: number;
+  length: number;
+}
+
+const EDITOR_LINE_HEIGHT = 20;
+const EDITOR_PADDING_Y = 10;
+const VIRTUAL_LINE_THRESHOLD = 300;
+const VIRTUAL_CHUNK_LINES = 10;
+const VIRTUAL_OVERSCAN_LINES = 40;
+
+const CodeTextEditor = memo(function CodeTextEditor({
+  tabId: _tabId,
+  path,
+  content,
+  targetLine,
+  scrollNonce,
+  readOnly,
+  onChange,
+  onSave,
+  matchHighlights,
+  activeMatchIdx,
+  initialCursorOffset,
+  initialScrollTop,
+  onCursorChange,
+  onScrollChange,
+  wordWrap,
+}: {
+  tabId: string;
+  path: string;
+  content: string;
+  targetLine?: number;
+  scrollNonce?: number;
+  readOnly: boolean;
+  onChange: (next: string) => void;
+  onSave: () => void;
+  matchHighlights?: MatchHighlight[];
+  activeMatchIdx?: number;
+  initialCursorOffset?: number;
+  initialScrollTop?: number;
+  onCursorChange?: (offset: number, selectionLen: number) => void;
+  onScrollChange?: (top: number) => void;
+  wordWrap?: boolean;
+}) {
+  const shellRef = useRef<HTMLDivElement | null>(null);
+  const taRef = useRef<HTMLTextAreaElement | null>(null);
+  const gutterRef = useRef<HTMLDivElement | null>(null);
+  const highlightRef = useRef<HTMLPreElement | null>(null);
+
+  const ext = useMemo(() => {
+    const idx = path.lastIndexOf('.');
+    return idx >= 0 ? path.slice(idx + 1).toLowerCase() : '';
+  }, [path]);
+
+  const lines = useMemo(() => content.split('\n'), [content]);
+  const isVirtualized = !wordWrap && lines.length > VIRTUAL_LINE_THRESHOLD;
+  const lineCountRef = useRef(lines.length);
+  lineCountRef.current = lines.length;
+
+  const maxLineCols = useMemo(() => {
+    if (!isVirtualized) return 0;
+    let max = 0;
+    for (let i = 0; i < lines.length; i += 1) {
+      if (lines[i].length > max) max = lines[i].length;
+    }
+    return max;
+  }, [isVirtualized, lines]);
+
+  const [visibleRange, setVisibleRange] = useState<{ start: number; end: number }>({
+    start: 0,
+    end: 120,
+  });
+
+  const syncVisibleRange = useCallback(() => {
+    const total = lineCountRef.current;
+    if (wordWrap || total <= VIRTUAL_LINE_THRESHOLD) return;
+    const shell = shellRef.current;
+    const st = shell ? shell.scrollTop : 0;
+    const vh = shell && shell.clientHeight > 0 ? shell.clientHeight : 900;
+    const rawStart = Math.max(
+      0,
+      Math.floor(Math.max(0, st - EDITOR_PADDING_Y) / EDITOR_LINE_HEIGHT) - VIRTUAL_OVERSCAN_LINES,
+    );
+    const start = Math.floor(rawStart / VIRTUAL_CHUNK_LINES) * VIRTUAL_CHUNK_LINES;
+    const rawEnd = Math.min(
+      total,
+      Math.ceil(Math.max(0, st + vh - EDITOR_PADDING_Y) / EDITOR_LINE_HEIGHT) +
+        VIRTUAL_OVERSCAN_LINES,
+    );
+    const end = Math.min(total, Math.ceil(rawEnd / VIRTUAL_CHUNK_LINES) * VIRTUAL_CHUNK_LINES);
+    setVisibleRange((prev) => (prev.start === start && prev.end === end ? prev : { start, end }));
+  }, [wordWrap]);
+
+  // Build a map of line -> matches for quick lookup
+  const matchesByLine = useMemo(() => {
+    if (!matchHighlights || matchHighlights.length === 0) return new Map<number, MatchHighlight[]>();
+    const map = new Map<number, MatchHighlight[]>();
+    for (const m of matchHighlights) {
+      const arr = map.get(m.line) || [];
+      arr.push(m);
+      map.set(m.line, arr);
+    }
+    return map;
+  }, [matchHighlights]);
+
+  // Determine which match is active (focused)
+  const activeMatch = useMemo(() => {
+    if (activeMatchIdx === undefined || !matchHighlights || matchHighlights.length === 0) return null;
+    return matchHighlights[activeMatchIdx] || null;
+  }, [matchHighlights, activeMatchIdx]);
+
+  // Restaurar cursor y scroll al montar (solo si no hay targetLine).
+  // Prioridad: props del tab (sesión actual) > localStorage (entre sesiones).
+  useEffect(() => {
+    const shell = shellRef.current;
+    const ta = taRef.current;
+    if (!shell || !ta) return;
+
+    // Si hay targetLine, ese efecto se encarga; si no, restauramos posición guardada
+    if (!targetLine) {
+      const persisted = loadEditorPosition(path);
+      const scroll = initialScrollTop ?? persisted?.scrollTop;
+      const cursor = initialCursorOffset ?? persisted?.cursorOffset;
+      if (scroll !== undefined) {
+        shell.scrollTop = scroll;
+      }
+      if (cursor !== undefined && !readOnly) {
+        const clamped = Math.min(cursor, content.length);
+        ta.setSelectionRange(clamped, clamped);
+        onCursorChange?.(clamped, 0);
+      }
+      syncVisibleRange();
+    }
+  }, []); // Solo al montar
+
+  // Recalcular ventana visible al cambiar tamano del contenedor o numero de lineas
+  useLayoutEffect(() => {
+    syncVisibleRange();
+  }, [syncVisibleRange, lines.length, scrollNonce]);
+
+  useEffect(() => {
+    const shell = shellRef.current;
+    if (!shell || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => {
+      syncVisibleRange();
+    });
+    ro.observe(shell);
+    return () => ro.disconnect();
+  }, [syncVisibleRange]);
+
+  // Scroll a la linea objetivo solo cuando cambia scrollNonce.
+  // Ademas, colocamos el caret del textarea en la linea objetivo para que el
+  // usuario pueda editar de inmediato (focus real sobre la coincidencia).
+  useEffect(() => {
+    const shell = shellRef.current;
+    if (!shell) return;
+
+    if (targetLine && targetLine > 0) {
+      const rafId = window.requestAnimationFrame(() => {
+        const lineY = (targetLine - 1) * EDITOR_LINE_HEIGHT + EDITOR_PADDING_Y;
+        const targetTop = Math.max(0, lineY - shell.clientHeight * 0.35);
+        shell.scrollTop = targetTop;
+        shell.scrollLeft = 0;
+        syncVisibleRange();
+
+        // Colocar el caret al inicio de la linea objetivo dentro del textarea.
+        const ta = taRef.current;
+        if (ta && !readOnly) {
+          const linesArr = content.split('\n');
+          const clampedLine = Math.min(Math.max(targetLine, 1), linesArr.length);
+          let offset = 0;
+          for (let i = 0; i < clampedLine - 1; i += 1) {
+            offset += linesArr[i].length + 1; // +1 por el salto de linea
+          }
+          ta.focus({ preventScroll: true });
+          ta.setSelectionRange(offset, offset);
+          onCursorChange?.(offset, 0);
+        }
+      });
+      return () => window.cancelAnimationFrame(rafId);
+    }
+
+    shell.scrollTop = 0;
+    shell.scrollLeft = 0;
+    syncVisibleRange();
+  }, [scrollNonce]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Listen for custom navigation events from EditorFindBar
+  useEffect(() => {
+    function handleNavigateEvent(e: Event) {
+      const detail = (e as CustomEvent).detail;
+      if (!detail || detail.tabId !== _tabId) return;
+      const shell = shellRef.current;
+      if (!shell) return;
+      const line = detail.line as number;
+      const rafId = window.requestAnimationFrame(() => {
+        const lineY = (line - 1) * EDITOR_LINE_HEIGHT + EDITOR_PADDING_Y;
+        const targetTop = Math.max(0, lineY - shell.clientHeight * 0.35);
+        shell.scrollTop = targetTop;
+        shell.scrollLeft = 0;
+        syncVisibleRange();
+
+        const ta = taRef.current;
+        if (ta && !readOnly) {
+          const linesArr = content.split('\n');
+          const clampedLine = Math.min(Math.max(line, 1), linesArr.length);
+          let offset = 0;
+          for (let i = 0; i < clampedLine - 1; i += 1) {
+            offset += linesArr[i].length + 1;
+          }
+          const colOffset =
+            typeof detail.colOffset === 'number' ? Math.max(0, detail.colOffset) : 0;
+          const clampedCol = Math.min(colOffset, linesArr[clampedLine - 1]?.length ?? 0);
+          const finalOffset = offset + clampedCol;
+          ta.focus({ preventScroll: true });
+          ta.setSelectionRange(finalOffset, finalOffset);
+          onCursorChange?.(finalOffset, 0);
+        }
+      });
+      return () => window.cancelAnimationFrame(rafId);
+    }
+    window.addEventListener('editor-navigate-to-line', handleNavigateEvent);
+    return () => window.removeEventListener('editor-navigate-to-line', handleNavigateEvent);
+  }, [_tabId, content, readOnly]);
+
+  function handleKeyDown(e: React.KeyboardEvent<HTMLTextAreaElement>) {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+      e.preventDefault();
+      if (!readOnly) onSave();
+      return;
+    }
+    if (e.key === 'Tab' && !readOnly) {
+      e.preventDefault();
+      const ta = e.currentTarget;
+      const start = ta.selectionStart;
+      const end = ta.selectionEnd;
+      const next = content.slice(0, start) + '  ' + content.slice(end);
+      onChange(next);
+      window.requestAnimationFrame(() => {
+        if (taRef.current) {
+          taRef.current.selectionStart = start + 2;
+          taRef.current.selectionEnd = start + 2;
+          onCursorChange?.(start + 2, 0);
+        }
+      });
+    }
+  }
+
+  // Word wrap: sincronizar la altura de cada número de línea del gutter con la
+  // altura real de su línea en la capa de resaltado (que ya se envolvió).
+  // CRITICO: leer TODOS los offsetHeight antes de escribir g.style.height para
+  // evitar forced synchronous layout O(N^2) en archivos grandes (2000+ lineas).
+  const syncWrapHeights = useCallback(() => {
+    if (!wordWrap) return;
+    const gutter = gutterRef.current;
+    const highlight = highlightRef.current;
+    if (!gutter || !highlight) return;
+    const gutterLines = gutter.children;
+    const hlLines = highlight.children;
+    const count = Math.min(gutterLines.length, hlLines.length);
+    if (count === 0) return;
+
+    const heights = new Array<number>(count);
+    for (let i = 0; i < count; i += 1) {
+      heights[i] = (hlLines[i] as HTMLElement).offsetHeight;
+    }
+    for (let i = 0; i < count; i += 1) {
+      const g = gutterLines[i] as HTMLElement;
+      const next = `${heights[i]}px`;
+      if (g.style.height !== next) g.style.height = next;
+    }
+  }, [wordWrap]);
+
+  useEffect(() => {
+    if (!wordWrap) return;
+    const rafId = window.requestAnimationFrame(syncWrapHeights);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [wordWrap, content, matchHighlights, syncWrapHeights]);
+
+  useEffect(() => {
+    if (!wordWrap || typeof ResizeObserver === 'undefined') return;
+    const highlight = highlightRef.current;
+    if (!highlight) return;
+    let rafId = 0;
+    const ro = new ResizeObserver(() => {
+      if (rafId) window.cancelAnimationFrame(rafId);
+      rafId = window.requestAnimationFrame(syncWrapHeights);
+    });
+    ro.observe(highlight);
+    return () => {
+      if (rafId) window.cancelAnimationFrame(rafId);
+      ro.disconnect();
+    };
+  }, [wordWrap, syncWrapHeights]);
+
+  // Al desactivar word wrap, limpiar alturas inline del gutter.
+  useLayoutEffect(() => {
+    if (wordWrap) return;
+    const gutter = gutterRef.current;
+    if (!gutter) return;
+    for (let i = 0; i < gutter.children.length; i += 1) {
+      const g = gutter.children[i] as HTMLElement;
+      if (g.style.height) g.style.height = '';
+    }
+  }, [wordWrap]);
+
+  const posSaveTimerRef = useRef<number | null>(null);
+  const schedulePositionSave = useCallback(() => {
+    if (posSaveTimerRef.current !== null) {
+      window.clearTimeout(posSaveTimerRef.current);
+    }
+    posSaveTimerRef.current = window.setTimeout(() => {
+      const ta = taRef.current;
+      const shell = shellRef.current;
+      if (ta && shell) {
+        saveEditorPosition(path, ta.selectionStart, shell.scrollTop);
+      }
+    }, 600);
+  }, [path]);
+
+  // Notificar cambios de cursor y scroll al padre y persistir en localStorage cuando queda en reposo.
+  const handleSelect = useCallback(() => {
+    const ta = taRef.current;
+    if (ta && onCursorChange) {
+      onCursorChange(ta.selectionStart, Math.abs(ta.selectionEnd - ta.selectionStart));
+    }
+    schedulePositionSave();
+  }, [onCursorChange, schedulePositionSave]);
+
+  const handleScroll = useCallback(() => {
+    syncVisibleRange();
+    const shell = shellRef.current;
+    if (shell && onScrollChange) {
+      onScrollChange(shell.scrollTop);
+    }
+    schedulePositionSave();
+  }, [syncVisibleRange, onScrollChange, schedulePositionSave]);
+
+  // Guardar posicion al desmontar o cambiar de archivo, sin escribir en cada pulsacion.
+  useEffect(() => {
+    return () => {
+      if (posSaveTimerRef.current !== null) {
+        window.clearTimeout(posSaveTimerRef.current);
+      }
+      const ta = taRef.current;
+      const shell = shellRef.current;
+      if (ta && shell) {
+        saveEditorPosition(path, ta.selectionStart, shell.scrollTop);
+      }
+    };
+  }, [path]);
+
+  const startIdx = isVirtualized ? Math.min(visibleRange.start, lines.length) : 0;
+  const endIdx = isVirtualized
+    ? Math.min(Math.max(visibleRange.end, startIdx), lines.length)
+    : lines.length;
+  const visibleLines = isVirtualized ? lines.slice(startIdx, endIdx) : lines;
+  const topPadPx = startIdx * EDITOR_LINE_HEIGHT;
+  const bottomPadPx = Math.max(0, lines.length - endIdx) * EDITOR_LINE_HEIGHT;
+
+  const renderGutterLines = () =>
+    visibleLines.map((_, idx) => {
+      const lineNo = startIdx + idx + 1;
+      return (
+        <div
+          key={lineNo}
+          className={`code-editor-gutter-line ${targetLine === lineNo ? 'highlight' : ''} ${wordWrap ? 'wrap' : ''}`}
+        >
+          {lineNo}
+        </div>
+      );
+    });
+
+  const renderHighlightLines = () =>
+    visibleLines.map((ln, idx) => {
+      const lineNo = startIdx + idx + 1;
+      const lineMatches = matchesByLine.get(lineNo);
+      const activeMatchCol =
+        activeMatch && activeMatch.line === lineNo ? activeMatch.col : null;
+      return (
+        <HighlightedCodeLine
+          key={lineNo}
+          line={ln}
+          ext={ext}
+          isTarget={targetLine === lineNo}
+          lineMatches={lineMatches}
+          activeMatchCol={activeMatchCol}
+        />
+      );
+    });
+
+  return (
+    <div
+      ref={shellRef}
+      className={`code-editor-shell${wordWrap ? ' word-wrap' : ''}`}
+      onScroll={handleScroll}
+    >
+      <div className="code-editor-gutter" ref={gutterRef} aria-hidden="true">
+        {isVirtualized ? (
+          <div style={{ paddingTop: `${topPadPx}px`, paddingBottom: `${bottomPadPx}px` }}>
+            {renderGutterLines()}
+          </div>
+        ) : (
+          renderGutterLines()
+        )}
+      </div>
+      <div className="code-editor-surface">
+        <pre
+          className="code-editor-highlight"
+          ref={highlightRef}
+          aria-hidden="true"
+          style={
+            isVirtualized
+              ? { minWidth: `max(100%, calc(${maxLineCols}ch + 28px))` }
+              : undefined
+          }
+        >
+          {isVirtualized ? (
+            <div style={{ paddingTop: `${topPadPx}px`, paddingBottom: `${bottomPadPx}px` }}>
+              {renderHighlightLines()}
+            </div>
+          ) : (
+            renderHighlightLines()
+          )}
+        </pre>
+        <textarea
+          ref={taRef}
+          className="code-editor-textarea"
+          value={content}
+          readOnly={readOnly}
+          spellCheck={false}
+          autoCapitalize="off"
+          autoComplete="off"
+          autoCorrect="off"
+          wrap={wordWrap ? 'soft' : 'off'}
+          onChange={(e) => {
+            onChange(e.target.value);
+            onCursorChange?.(
+              e.target.selectionStart,
+              Math.abs(e.target.selectionEnd - e.target.selectionStart),
+            );
+          }}
+          onKeyDown={handleKeyDown}
+          onSelect={handleSelect}
+          onBlur={() => {
+            // Persistir al perder el foco
+            const ta = taRef.current;
+            const shell = shellRef.current;
+            if (ta && shell) {
+              saveEditorPosition(path, ta.selectionStart, shell.scrollTop);
+            }
+          }}
+          aria-label={`Editor de ${path}`}
+        />
+      </div>
+    </div>
+  );
+});
+
+export const EditorPane = memo(function EditorPane({
+  tabs,
+  activeTabId,
+  onSelectTab,
+  onCloseTab,
+  onCloseOtherTabs,
+  onCloseTabsToRight,
+  onCloseAllTabs,
+  onCloseSavedTabs,
+  onChangeFileContent,
+  onSaveFileTab,
+  onOpenFile,
+  onFindInProject,
+  onUpdateTabCursor,
+  onUpdateTabScroll,
+  onQuickOpen,
+  projects = [],
+  hasFolderOpen = true,
+  onOpenProjectModal,
+  onSelectProject,
+}: EditorPaneProps) {
+  const [savingId, setSavingId] = useState<string | null>(null);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [mdPreview, setMdPreview] = useState<Record<string, boolean>>({});
+  const [showSearchIndicator, setShowSearchIndicator] = useState(false);
+  const indicatorTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [findBarVisible, setFindBarVisible] = useState(false);
+  const [findBarReplaceVisible, setFindBarReplaceVisible] = useState(false);
+  const [goToLineVisible, setGoToLineVisible] = useState(false);
+  const [goToLineInput, setGoToLineInput] = useState('');
+  const goToLineInputRef = useRef<HTMLInputElement | null>(null);
+  const findBarContentRef = useRef<string>('');
+  const [matchHighlights, setMatchHighlights] = useState<MatchHighlight[]>([]);
+  const [activeMatchIdx, setActiveMatchIdx] = useState<number>(0);
+  const [tabContextMenu, setTabContextMenu] = useState<{ x: number; y: number; tabId: string } | null>(null);
+  // Word wrap global (Alt+Z), persistido en localStorage.
+  const [wordWrap, setWordWrap] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('qwen4-editor-word-wrap') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const toggleWordWrap = useCallback(() => {
+    setWordWrap((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem('qwen4-editor-word-wrap', next ? '1' : '0');
+      } catch {
+        // localStorage no disponible: se ignora.
+      }
+      return next;
+    });
+  }, []);
+
+  const [diffViewMode, setDiffViewMode] = useState<DiffViewMode>(() => {
+    try {
+      return localStorage.getItem('qwen4-diff-view-mode') === 'unified' ? 'unified' : 'side-by-side';
+    } catch {
+      return 'side-by-side';
+    }
+  });
+  const handleChangeDiffMode = useCallback((nextMode: DiffViewMode) => {
+    setDiffViewMode(nextMode);
+    try {
+      localStorage.setItem('qwen4-diff-view-mode', nextMode);
+    } catch {
+      // localStorage no disponible: se ignora.
+    }
+  }, []);
+
+  // Cerrar menú contextual al hacer clic fuera o presionar Esc
+  useEffect(() => {
+    if (!tabContextMenu) return;
+    const close = () => setTabContextMenu(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setTabContextMenu(null);
+    };
+    window.addEventListener('click', close);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('click', close);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [tabContextMenu]);
+
+  const activeTab = useMemo(() => tabs.find((t) => t.id === activeTabId) ?? tabs[tabs.length - 1] ?? null, [tabs, activeTabId]);
+  const activeDiffStats = useMemo(
+    () => (activeTab?.kind === 'diff' ? computeDiffStats(activeTab.diffText) : null),
+    [activeTab],
+  );
+
+  // Mostrar indicador visual brevemente cuando se abre un archivo desde búsqueda
+  useEffect(() => {
+    if (activeTab && activeTab.kind === 'file') {
+      const isTextFile = activeTab.fileKind === 'text';
+      const hasTargetLine = activeTab.line !== undefined;
+
+      if (isTextFile && hasTargetLine) {
+        setShowSearchIndicator(true);
+        // Limpiar timer anterior si existe
+        if (indicatorTimerRef.current) {
+          clearTimeout(indicatorTimerRef.current);
+        }
+        // Ocultar el indicador después de 2 segundos
+        indicatorTimerRef.current = setTimeout(() => {
+          setShowSearchIndicator(false);
+          indicatorTimerRef.current = null;
+        }, 2000);
+        return;
+      }
+    }
+    
+    setShowSearchIndicator(false);
+    if (indicatorTimerRef.current) {
+      clearTimeout(indicatorTimerRef.current);
+      indicatorTimerRef.current = null;
+    }
+    return () => {
+      if (indicatorTimerRef.current) {
+        clearTimeout(indicatorTimerRef.current);
+      }
+    };
+  }, [activeTab]);
+
+  async function handleSave(tab: EditorTab) {
+    if (tab.kind !== 'file' || tab.fileKind !== 'text') return;
+    setSavingId(tab.id);
+    try {
+      await onSaveFileTab(tab.id);
+    } finally {
+      setSavingId(null);
+    }
+  }
+
+  // Los hooks deben llamarse SIEMPRE en el nivel superior del componente,
+  // nunca dentro de ramas condicionales del JSX (Rules of Hooks).
+  const currentTabId = activeTab?.id ?? null;
+  const handleChangeContent = useCallback(
+    (next: string) => {
+      if (currentTabId !== null) onChangeFileContent(currentTabId, next);
+    },
+    [currentTabId, onChangeFileContent],
+  );
+  const handleEditorSave = useCallback(() => {
+    if (activeTab) void handleSave(activeTab);
+  }, [activeTab]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Handlers para persistir cursor y scroll
+  const handleCursorChange = useCallback((tabId: string, offset: number, selectionLen = 0) => {
+    onUpdateTabCursor?.(tabId, offset, selectionLen);
+  }, [onUpdateTabCursor]);
+
+  const handleScrollChange = useCallback((tabId: string, top: number) => {
+    onUpdateTabScroll?.(tabId, top);
+  }, [onUpdateTabScroll]);
+
+  // Ctrl+F / Ctrl+Shift+F / Ctrl+Shift+O / Alt+Z global handler
+  useEffect(() => {
+    function handleGlobalKeyDown(e: KeyboardEvent) {
+      if (e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === 'z') {
+        // Alt+Z: alternar word wrap del editor
+        e.preventDefault();
+        toggleWordWrap();
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'o') {
+        // Ctrl+Shift+O: Quick Open (buscar archivo por nombre)
+        e.preventDefault();
+        onQuickOpen?.();
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
+        e.preventDefault();
+        if (e.shiftKey) {
+          // Ctrl+Shift+F: focus project search in sidebar
+          onFindInProject?.();
+        } else {
+          // Ctrl+F: toggle find bar in current file
+          if (activeTab && activeTab.kind === 'file' && activeTab.fileKind === 'text') {
+            findBarContentRef.current = activeTab.content;
+            setGoToLineVisible(false);
+            setFindBarVisible(true);
+            setFindBarReplaceVisible(false);
+          }
+        }
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'h') {
+        if (activeTab && activeTab.kind === 'file' && activeTab.fileKind === 'text') {
+          e.preventDefault();
+          findBarContentRef.current = activeTab.content;
+          setGoToLineVisible(false);
+          setFindBarVisible(true);
+          setFindBarReplaceVisible(true);
+        }
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'g') {
+        if (activeTab && activeTab.kind === 'file' && activeTab.fileKind === 'text') {
+          e.preventDefault();
+          setFindBarVisible(false);
+          setGoToLineInput('');
+          setGoToLineVisible(true);
+          window.requestAnimationFrame(() => {
+            goToLineInputRef.current?.focus();
+          });
+        }
+      }
+    }
+    window.addEventListener('keydown', handleGlobalKeyDown);
+    return () => window.removeEventListener('keydown', handleGlobalKeyDown);
+  }, [activeTab, onFindInProject, onQuickOpen, toggleWordWrap]);
+
+  const handleFindNavigate = useCallback(
+    (line: number, col: number) => {
+      if (activeTab && activeTab.kind === 'file') {
+        window.dispatchEvent(
+          new CustomEvent('editor-navigate-to-line', {
+            detail: { tabId: activeTab.id, line, colOffset: col },
+          }),
+        );
+      }
+    },
+    [activeTab],
+  );
+
+  const handleGoToLineSubmit = useCallback(
+    (rawValue: string) => {
+      if (!activeTab || activeTab.kind !== 'file') return;
+      const trimmed = rawValue.trim();
+      const match = /^(\d+)(?::(\d+))?$/.exec(trimmed);
+      if (!match) return;
+      const totalLines = activeTab.content.split('\n').length;
+      const line = Math.max(1, Math.min(Number.parseInt(match[1], 10), totalLines));
+      const colNum = match[2] ? Math.max(1, Number.parseInt(match[2], 10)) : 1;
+      window.dispatchEvent(
+        new CustomEvent('editor-navigate-to-line', {
+          detail: { tabId: activeTab.id, line, colOffset: colNum - 1 },
+        }),
+      );
+      setGoToLineVisible(false);
+    },
+    [activeTab],
+  );
+
+  const handleMatchesChange = useCallback(
+    (matches: MatchHighlight[], idx: number) => {
+      setMatchHighlights(matches);
+      setActiveMatchIdx(idx);
+    },
+    [],
+  );
+
+  return (
+    <section className="editor-pane" aria-label="Editor y visor central">
+      {tabs.length > 0 && (
+        <div className="editor-tabs-bar" role="tablist">
+          {tabs.map((tab) => {
+            const isActive = activeTab?.id === tab.id;
+            const isDirty =
+              tab.kind === 'file' && tab.fileKind === 'text' && tab.content !== tab.savedContent;
+            const label =
+              tab.kind === 'artifact'
+                ? tab.artifact.filename
+                : tab.kind === 'diff'
+                  ? `${basename(tab.path)} (Cambios)`
+                  : basename(tab.path);
+            const fullTitle =
+              tab.kind === 'artifact'
+                ? tab.artifact.title
+                : tab.kind === 'diff'
+                  ? `Diff: ${tab.path}`
+                  : tab.path;
+            return (
+              <div
+                key={tab.id}
+                className={`editor-tab ${isActive ? 'active' : ''}`}
+                title={fullTitle}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setTabContextMenu({ x: e.clientX, y: e.clientY, tabId: tab.id });
+                  // Ajustar posicion tras renderizar para que el menu
+                  // quede completo en pantalla cerca de las orillas.
+                  window.requestAnimationFrame(() => {
+                    const el = document.querySelector<HTMLElement>('.context-menu');
+                    if (!el) return;
+                    const rect = el.getBoundingClientRect();
+                    const margin = 8;
+                    const x = Math.min(
+                      e.clientX,
+                      Math.max(margin, window.innerWidth - rect.width - margin),
+                    );
+                    const y = Math.min(
+                      e.clientY,
+                      Math.max(margin, window.innerHeight - rect.height - margin),
+                    );
+                    setTabContextMenu((prev) => (prev ? { ...prev, x, y } : prev));
+                  });
+                }}
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={isActive}
+                  className="editor-tab-btn"
+                  onClick={() => onSelectTab(tab.id)}
+                >
+                  <TabIcon tab={tab} />
+                  <span className="editor-tab-label">{label}</span>
+                  {isDirty && <span className="editor-dirty-dot" title="Cambios sin guardar" />}
+                </button>
+                <button
+                  type="button"
+                  className="editor-tab-close"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onCloseTab(tab.id);
+                  }}
+                  aria-label={`Cerrar ${label}`}
+                >
+                  <X size={12} />
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {!activeTab ? (
+        !hasFolderOpen ? (
+          <div className="editor-welcome">
+            <div className="editor-welcome-brand">
+              <Cpu size={40} strokeWidth={1.6} className="editor-welcome-icon" />
+              <h1 className="editor-welcome-title">GraviQwen 4 IDE</h1>
+              <p className="editor-welcome-subtitle">
+                Chatea libremente a la derecha sin abrir carpeta o selecciona un proyecto local.
+              </p>
+            </div>
+
+            {onOpenProjectModal && (
+              <div className="editor-welcome-actions">
+                <button
+                  type="button"
+                  className="btn-primary editor-welcome-primary-btn"
+                  onClick={onOpenProjectModal}
+                >
+                  <FolderOpen size={15} />
+                  <span>Abrir carpeta</span>
+                </button>
+              </div>
+            )}
+
+            {projects.length > 0 && onSelectProject && (
+              <div className="editor-welcome-recent">
+                <div className="editor-welcome-recent-title">Proyectos recientes</div>
+                <div className="editor-welcome-recent-list">
+                  {projects.slice(0, 6).map((proj) => (
+                    <button
+                      key={proj.id}
+                      type="button"
+                      className="editor-welcome-recent-item"
+                      onClick={() => onSelectProject(proj.id)}
+                      title={proj.root_path}
+                    >
+                      <span className="editor-welcome-recent-name">{proj.name}</span>
+                      <span className="editor-welcome-recent-path">{proj.root_path}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        ) : (
+          <div className="editor-empty">
+            <Code2 size={32} style={{ color: 'var(--accent)', opacity: 0.7 }} />
+            <div style={{ fontWeight: 600, fontSize: '14px', color: 'var(--text-primary)' }}>
+              Editor y Visor Multimedia
+            </div>
+            <p style={{ margin: 0, fontSize: '12.5px', color: 'var(--text-muted)', maxWidth: '380px' }}>
+              Abre cualquier archivo desde el explorador izquierdo (<kbd>Ctrl+Shift+O</kbd>) o haz clic en un enlace del chat para editar codigo (<kbd>Ctrl+S</kbd> para guardar), ver imagenes, PDFs o reproducir videos.
+            </p>
+          </div>
+        )
+      ) : activeTab.kind === 'artifact' ? (
+        <div className="editor-body-wrap">
+          <div className="editor-breadcrumb-bar">
+            <span className="editor-breadcrumb-text">
+              Planes &gt; {activeTab.artifact.filename}
+            </span>
+            <span className="pill">{activeTab.artifact.title}</span>
+          </div>
+          <div className="editor-markdown-scroll markdown-body">
+            <MarkdownView content={activeTab.artifact.content} onOpenFile={onOpenFile} />
+          </div>
+        </div>
+      ) : activeTab.kind === 'diff' ? (
+        <div className="editor-body-wrap">
+          <div className="editor-breadcrumb-bar">
+            <span className="editor-breadcrumb-text" title={activeTab.path}>
+              Cambios › {activeTab.path}
+            </span>
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', flexShrink: 0 }}>
+              {activeDiffStats && (
+                <span className="diff-tab-stats" title="Lineas agregadas y eliminadas">
+                  <span style={{ color: 'var(--emerald)' }}>+{activeDiffStats.added}</span>{' '}
+                  <span style={{ color: 'var(--rose)' }}>-{activeDiffStats.removed}</span>
+                </span>
+              )}
+              <div className="diff-mode-switch" role="group" aria-label="Modo de vista del diff">
+                <button
+                  type="button"
+                  className={`diff-mode-btn ${diffViewMode === 'side-by-side' ? 'active' : ''}`}
+                  onClick={() => handleChangeDiffMode('side-by-side')}
+                  aria-pressed={diffViewMode === 'side-by-side'}
+                  title="Vista lado a lado"
+                >
+                  <Columns2 size={12} />
+                  <span>Lado a lado</span>
+                </button>
+                <button
+                  type="button"
+                  className={`diff-mode-btn ${diffViewMode === 'unified' ? 'active' : ''}`}
+                  onClick={() => handleChangeDiffMode('unified')}
+                  aria-pressed={diffViewMode === 'unified'}
+                  title="Vista unificada"
+                >
+                  <Rows3 size={12} />
+                  <span>Unificado</span>
+                </button>
+              </div>
+              <span className="pill">{activeTab.status}</span>
+              <button
+                type="button"
+                className="btn-secondary"
+                style={{ padding: '3px 8px', fontSize: '11.5px' }}
+                onClick={() => onOpenFile(activeTab.path)}
+              >
+                <Code2 size={12} />
+                <span>Abrir archivo</span>
+              </button>
+            </div>
+          </div>
+          <div className="editor-diff-scroll">
+            <UnifiedDiffView
+              diffText={activeTab.diffText}
+              mode={diffViewMode}
+              showLineNumbers
+            />
+          </div>
+        </div>
+      ) : (
+        <div className="editor-body-wrap">
+          <div className="editor-breadcrumb-bar">
+            <span className="editor-breadcrumb-text" title={activeTab.path}>
+              {activeTab.path.split('/').join(' › ')}
+              {activeTab.line ? ` (L${activeTab.line})` : ''}
+            </span>
+            {showSearchIndicator && (
+              <span className="search-indicator-badge" title="Archivo abierto desde búsqueda — listo para editar">
+                ✏️ Listo para editar
+              </span>
+            )}
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', flexShrink: 0 }}>
+              {activeTab.fileKind === 'text' && activeTab.path.toLowerCase().endsWith('.md') && (
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  style={{ padding: '3px 8px', fontSize: '11.5px' }}
+                  onClick={() =>
+                    setMdPreview((prev) => ({ ...prev, [activeTab.id]: !prev[activeTab.id] }))
+                  }
+                >
+                  <Eye size={12} />
+                  <span>{mdPreview[activeTab.id] ? 'Editar' : 'Vista previa'}</span>
+                </button>
+              )}
+              {activeTab.fileKind === 'pdf' && activeTab.rawUrl && (
+                <a
+                  href={activeTab.rawUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="btn-secondary"
+                  style={{ padding: '3px 8px', fontSize: '11.5px', textDecoration: 'none' }}
+                  title="Abrir PDF en una pestana nueva del navegador"
+                >
+                  <ExternalLink size={12} />
+                  <span>Abrir externo</span>
+                </a>
+              )}
+              {activeTab.fileKind === 'text' && (
+                <>
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    style={{ padding: '3px 8px', fontSize: '11.5px' }}
+                    onClick={async () => {
+                      const ok = await copyTextToClipboard(activeTab.content);
+                      if (ok) {
+                        setCopiedId(activeTab.id);
+                        window.setTimeout(() => setCopiedId(null), 1500);
+                      }
+                    }}
+                  >
+                    {copiedId === activeTab.id ? (
+                      <Check size={12} style={{ color: 'var(--emerald)' }} />
+                    ) : (
+                      <Copy size={12} />
+                    )}
+                    <span>{copiedId === activeTab.id ? 'Copiado' : 'Copiar'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className={
+                      activeTab.content !== activeTab.savedContent ? 'btn-primary' : 'btn-secondary'
+                    }
+                    style={{ padding: '3px 9px', fontSize: '11.5px' }}
+                    disabled={
+                      activeTab.content === activeTab.savedContent || savingId === activeTab.id
+                    }
+                    onClick={() => void handleSave(activeTab)}
+                    title="Guardar cambios en disco (Ctrl+S)"
+                  >
+                    <Save size={12} />
+                    <span>{savingId === activeTab.id ? 'Guardando...' : 'Guardar'}</span>
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+
+          {activeTab.fileKind === 'image' && activeTab.rawUrl ? (
+            <div className="media-stage">
+              <img
+                src={activeTab.rawUrl}
+                alt={activeTab.path}
+                className="media-image-preview"
+              />
+            </div>
+          ) : activeTab.fileKind === 'video' && activeTab.rawUrl ? (
+            <div className="media-stage">
+              <video
+                key={activeTab.rawUrl}
+                src={activeTab.rawUrl}
+                controls
+                preload="metadata"
+                className="media-video-player"
+              />
+            </div>
+          ) : activeTab.fileKind === 'audio' && activeTab.rawUrl ? (
+            <div className="media-stage">
+              <div className="media-audio-card">
+                <Music size={28} style={{ color: 'var(--amber)' }} />
+                <div style={{ fontFamily: 'var(--font-mono)', fontSize: '13px' }}>
+                  {basename(activeTab.path)}
+                </div>
+                <audio
+                  key={activeTab.rawUrl}
+                  src={activeTab.rawUrl}
+                  controls
+                  className="media-audio-player"
+                />
+              </div>
+            </div>
+          ) : activeTab.fileKind === 'pdf' && activeTab.rawUrl ? (
+            <div className="media-pdf-stage">
+              <iframe
+                key={activeTab.rawUrl}
+                src={activeTab.rawUrl}
+                title={activeTab.path}
+                className="media-pdf-frame"
+              />
+            </div>
+          ) : activeTab.fileKind === 'text' && mdPreview[activeTab.id] ? (
+            <div className="editor-markdown-scroll markdown-body">
+              <MarkdownView content={activeTab.content} onOpenFile={onOpenFile} />
+            </div>
+          ) : (
+            <>
+              <CodeTextEditor
+                key={activeTab.id}
+                tabId={activeTab.id}
+                path={activeTab.path}
+                content={activeTab.content}
+                targetLine={activeTab.line}
+                scrollNonce={activeTab.scrollNonce}
+                readOnly={activeTab.fileKind !== 'text'}
+                onChange={handleChangeContent}
+                onSave={handleEditorSave}
+                matchHighlights={findBarVisible ? matchHighlights : undefined}
+                activeMatchIdx={findBarVisible ? activeMatchIdx : undefined}
+                initialCursorOffset={activeTab.cursorOffset}
+                initialScrollTop={activeTab.scrollTop}
+                onCursorChange={(offset, selectionLen) =>
+                  handleCursorChange(activeTab.id, offset, selectionLen)
+                }
+                onScrollChange={(top) => handleScrollChange(activeTab.id, top)}
+                wordWrap={wordWrap}
+              />
+              <EditorFindBar
+                content={activeTab.content}
+                visible={findBarVisible}
+                showReplace={findBarReplaceVisible}
+                readOnly={activeTab.fileKind !== 'text'}
+                onToggleReplace={() => setFindBarReplaceVisible((v) => !v)}
+                onReplaceContent={handleChangeContent}
+                onClose={() => {
+                  setFindBarVisible(false);
+                  setFindBarReplaceVisible(false);
+                  setMatchHighlights([]);
+                  setActiveMatchIdx(0);
+                }}
+                onNavigate={handleFindNavigate}
+                onMatchesChange={handleMatchesChange}
+              />
+              {goToLineVisible && (
+                <div
+                  className="editor-goto-bar"
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape') {
+                      e.preventDefault();
+                      setGoToLineVisible(false);
+                    }
+                  }}
+                >
+                  <input
+                    ref={goToLineInputRef}
+                    type="text"
+                    className="editor-goto-input"
+                    value={goToLineInput}
+                    onChange={(e) => setGoToLineInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        handleGoToLineSubmit(goToLineInput);
+                      }
+                    }}
+                    placeholder={`Ir a linea (1-${activeTab.content.split('\n').length}) o L:Col`}
+                    aria-label="Ir a linea"
+                  />
+                  <button
+                    type="button"
+                    className="editor-find-close"
+                    onClick={() => setGoToLineVisible(false)}
+                    title="Cerrar (Esc)"
+                    aria-label="Cerrar Ir a linea"
+                  >
+                    <X size={14} />
+                  </button>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      )}
+
+      {tabContextMenu && (
+        <div
+          className="context-menu"
+          style={{ left: `${tabContextMenu.x}px`, top: `${tabContextMenu.y}px` }}
+          onClick={(e) => e.stopPropagation()}
+          role="menu"
+        >
+          {(() => {
+            const tab = tabs.find((t) => t.id === tabContextMenu.tabId);
+            if (!tab) return null;
+            const isDirty =
+              tab.kind === 'file' && tab.fileKind === 'text' && tab.content !== tab.savedContent;
+
+            return (
+              <>
+                <button
+                  type="button"
+                  className="context-menu-item"
+                  onClick={() => {
+                    setTabContextMenu(null);
+                    onCloseTab(tab.id);
+                  }}
+                >
+                  <XCircle size={13} />
+                  <span>Cerrar</span>
+                  <span className="context-menu-kbd">Ctrl+F4</span>
+                </button>
+                <button
+                  type="button"
+                  className="context-menu-item"
+                  onClick={() => {
+                    setTabContextMenu(null);
+                    onCloseOtherTabs?.(tab.id);
+                  }}
+                >
+                  <XSquare size={13} />
+                  <span>Cerrar otros</span>
+                </button>
+                <button
+                  type="button"
+                  className="context-menu-item"
+                  onClick={() => {
+                    setTabContextMenu(null);
+                    onCloseTabsToRight?.(tab.id);
+                  }}
+                >
+                  <XSquare size={13} />
+                  <span>Cerrar a la derecha</span>
+                </button>
+                <button
+                  type="button"
+                  className="context-menu-item"
+                  onClick={() => {
+                    setTabContextMenu(null);
+                    onCloseSavedTabs?.();
+                  }}
+                >
+                  <XCircle size={13} />
+                  <span>Cerrar guardados</span>
+                  <span className="context-menu-kbd">Ctrl+K U</span>
+                </button>
+                <button
+                  type="button"
+                  className="context-menu-item"
+                  onClick={() => {
+                    setTabContextMenu(null);
+                    onCloseAllTabs?.();
+                  }}
+                >
+                  <XCircle size={13} />
+                  <span>Cerrar todos</span>
+                  <span className="context-menu-kbd">Ctrl+K W</span>
+                </button>
+
+                <div className="context-menu-sep" />
+
+                <button
+                  type="button"
+                  className="context-menu-item"
+                  onClick={() => {
+                    setTabContextMenu(null);
+                    if (tab.kind === 'file') {
+                      void copyTextToClipboard(tab.path);
+                    }
+                  }}
+                >
+                  <CopyIcon size={13} />
+                  <span>Copiar ruta</span>
+                </button>
+                <button
+                  type="button"
+                  className="context-menu-item"
+                  onClick={() => {
+                    setTabContextMenu(null);
+                    if (tab.kind === 'file') {
+                      onOpenFile(tab.path);
+                    }
+                  }}
+                >
+                  <FolderOpen size={13} />
+                  <span>Revelar en explorador</span>
+                </button>
+
+                {isDirty && (
+                  <>
+                    <div className="context-menu-sep" />
+                    <button
+                      type="button"
+                      className="context-menu-item"
+                      onClick={() => {
+                        setTabContextMenu(null);
+                        void handleSave(tab);
+                      }}
+                    >
+                      <Save size={13} />
+                      <span>Guardar</span>
+                      <span className="context-menu-kbd">Ctrl+S</span>
+                    </button>
+                  </>
+                )}
+              </>
+            );
+          })()}
+        </div>
+      )}
+    </section>
+  );
+});
+
+export default EditorPane;

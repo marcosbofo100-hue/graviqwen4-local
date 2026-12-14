@@ -6,12 +6,73 @@ import json
 import os
 import shutil
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PROFILE_PATH = REPO_ROOT / "config" / "llama_profile.json"
+UI_SETTINGS_PATH = REPO_ROOT / "config" / "ui_settings.json"
+
+DEFAULT_UI_SETTINGS: dict[str, Any] = {
+    "theme": "antigravity",
+    "mode": "execute",
+    "reasoning_effort": "high",
+    "diff_policy": "auto",
+    "auto_approve_readonly_cmds": True,
+    "command_policy": "smart",
+    "allowed_command_prefixes": [],
+    "keep_original_image": False,
+    "sound_enabled": True,
+    "dictation_language": "es",
+    "auto_refine_voice": True,
+    "whisper_model": "small",
+    "sidebar_width": 250,
+    "chat_width": 440,
+    "terminal_height": 210,
+    "sidebar_open": True,
+    "terminal_open": True,
+    "chat_open": True,
+}
+
+
+def load_ui_settings(settings_path: Path = UI_SETTINGS_PATH) -> dict[str, Any]:
+    """Lee las preferencias de interfaz desde JSON, creandolo con defaults si no existe."""
+    merged = dict(DEFAULT_UI_SETTINGS)
+    if settings_path.exists():
+        try:
+            raw = json.loads(settings_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                for k, v in raw.items():
+                    if k in DEFAULT_UI_SETTINGS:
+                        merged[k] = v
+        except (OSError, json.JSONDecodeError):
+            pass
+    else:
+        try:
+            settings_path.parent.mkdir(parents=True, exist_ok=True)
+            settings_path.write_text(
+                json.dumps(merged, indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
+    return merged
+
+
+def save_ui_settings(updates: dict[str, Any], settings_path: Path = UI_SETTINGS_PATH) -> dict[str, Any]:
+    """Actualiza parcialmente y persiste las preferencias de interfaz en JSON."""
+    current = load_ui_settings(settings_path)
+    for k, v in updates.items():
+        if k in DEFAULT_UI_SETTINGS and v is not None:
+            current[k] = v
+    settings_path.parent.mkdir(parents=True, exist_ok=True)
+    settings_path.write_text(
+        json.dumps(current, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    return current
 
 
 def load_llama_profile(profile_path: Path = PROFILE_PATH) -> dict[str, Any]:
@@ -24,6 +85,7 @@ def load_llama_profile(profile_path: Path = PROFILE_PATH) -> dict[str, Any]:
         return {}
 
 
+@lru_cache(maxsize=1)
 def resolve_rg_binary() -> str | None:
     """Localiza ripgrep (rg.exe) en PATH o en paquetes WinGet del usuario."""
     found = shutil.which("rg")
@@ -43,6 +105,7 @@ def resolve_rg_binary() -> str | None:
     return None
 
 
+@lru_cache(maxsize=1)
 def resolve_ffmpeg_binary() -> str | None:
     """Localiza ffmpeg.exe en PATH o en WinGet Links."""
     found = shutil.which("ffmpeg")
@@ -71,7 +134,12 @@ class Settings:
     default_video_max_frames: int
     command_timeout_s: int
     profile: dict[str, Any]
-    max_output_tokens: int = 8192
+    max_output_tokens: int = 16384
+    whisper_model: str = "small"
+    whisper_device: str = "cpu"
+    whisper_compute_type: str = "int8"
+    ui_settings_path: Path = UI_SETTINGS_PATH
+    models_dir: Path = Path(r"C:\models")
 
     @classmethod
     def load(cls) -> Settings:
@@ -82,17 +150,24 @@ class Settings:
 
         db_env = os.environ.get("QWEN4_DB_PATH")
         uploads_env = os.environ.get("QWEN4_UPLOADS_DIR")
+        ui_settings_env = os.environ.get("QWEN4_UI_SETTINGS_PATH")
+        models_env = os.environ.get("QWEN4_MODELS_DIR")
         return cls(
             repo_root=REPO_ROOT,
             llama_base_url=os.environ.get("QWEN4_LLAMA_URL", default_url).rstrip("/"),
             db_path=Path(db_env) if db_env else (REPO_ROOT / "data" / "qwen4_agent.sqlite"),
             uploads_dir=Path(uploads_env) if uploads_env else (REPO_ROOT / "data" / "uploads"),
-            ctx_size=int(os.environ.get("QWEN4_CTX_SIZE", profile.get("ctx_size", 32768))),
+            ctx_size=int(os.environ.get("QWEN4_CTX_SIZE", profile.get("ctx_size", 65536))),
             compaction_threshold=float(os.environ.get("QWEN4_COMPACTION_THRESHOLD", "0.75")),
-            max_iterations=int(os.environ.get("QWEN4_MAX_ITERATIONS", "30")),
+            max_iterations=int(os.environ.get("QWEN4_MAX_ITERATIONS", "90")),
             default_image_max_px=int(os.environ.get("QWEN4_IMAGE_MAX_PX", "1280")),
             default_video_max_frames=int(os.environ.get("QWEN4_VIDEO_MAX_FRAMES", "12")),
             command_timeout_s=int(os.environ.get("QWEN4_COMMAND_TIMEOUT_S", "60")),
             profile=profile,
-            max_output_tokens=int(os.environ.get("QWEN4_MAX_OUTPUT_TOKENS", "8192")),
+            max_output_tokens=int(os.environ.get("QWEN4_MAX_OUTPUT_TOKENS", "16384")),
+            whisper_model=os.environ.get("QWEN4_WHISPER_MODEL", "small"),
+            whisper_device=os.environ.get("QWEN4_WHISPER_DEVICE", "cpu"),
+            whisper_compute_type=os.environ.get("QWEN4_WHISPER_COMPUTE_TYPE", "int8"),
+            ui_settings_path=Path(ui_settings_env) if ui_settings_env else UI_SETTINGS_PATH,
+            models_dir=Path(models_env) if models_env else Path(r"C:\models"),
         )

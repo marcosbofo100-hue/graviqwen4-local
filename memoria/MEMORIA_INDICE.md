@@ -4,9 +4,9 @@
 
 | Ámbito | Entradas Activas | Diario Canónico |
 | :--- | :---: | :--- |
-| `backend` | 5 (5 VERIFIED / 0 PROVISIONAL) | [`backend.md`](diarios/backend.md) |
-| `frontend` | 2 (2 VERIFIED / 0 PROVISIONAL) | [`frontend.md`](diarios/frontend.md) |
-| `inference` | 2 (2 VERIFIED / 0 PROVISIONAL) | [`inference.md`](diarios/inference.md) |
+| `backend` | 6 (6 VERIFIED / 0 PROVISIONAL) | [`backend.md`](diarios/backend.md) |
+| `frontend` | 3 (3 VERIFIED / 0 PROVISIONAL) | [`frontend.md`](diarios/frontend.md) |
+| `inference` | 3 (3 VERIFIED / 0 PROVISIONAL) | [`inference.md`](diarios/inference.md) |
 | `infra` | 1 (1 VERIFIED / 0 PROVISIONAL) | [`infra.md`](diarios/infra.md) |
 | `tools` | 0 (0 VERIFIED / 0 PROVISIONAL) | [`tools.md`](diarios/tools.md) |
 
@@ -21,3 +21,6 @@
 - `QW4-EP-008` [V x1] Fuga de .venv de uv hacia subprocesos del usuario, reinicio de uv...
 - `QW4-EP-009` [V x1] Bucle repetitivo por perdida del turno user tras compactacion (hi...
 - `QW4-EP-010` [V x1] Resumen final persistido al agotar max_iterations/bucle y desacop...
+- `QW4-EP-011` [V x1] Previews de adjuntos resueltos server-side en GET /api/sessions/{id}...
+- `QW4-EP-012` [V x1] Miniaturas de adjuntos en historial y TS18047 con opcional chaining...
+- `QW4-EP-013` [V x1] Calibración A/B en Ryzen 5 9600X + 64 GB + RTX 5070 Ti con Qwen4-UD-Q6_K_XL...

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { ArrowUp, Folder, FolderOpen, HardDrive, Navigation, X } from 'lucide-react';
+import { ArrowUp, Eye, EyeOff, Folder, FolderOpen, HardDrive, Navigation, X } from 'lucide-react';
 import { api } from '../api';
 import type { Project } from '../types';
 
@@ -16,33 +16,36 @@ export function OpenProjectModal({
   onClose,
   onOpenPath,
 }: OpenProjectModalProps) {
-  const [pathInput, setPathInput] = useState('c:\\Users\\educa\\Documents\\qwen4');
+  const [pathInput, setPathInput] = useState('');
   const [currentDir, setCurrentDir] = useState<string>('');
   const [parentDir, setParentDir] = useState<string | null>(null);
   const [drives, setDrives] = useState<string[]>([]);
   const [quickPaths, setQuickPaths] = useState<Array<{ label: string; path: string }>>([]);
-  const [directories, setDirectories] = useState<Array<{ name: string; path: string }>>([]);
+  const [directories, setDirectories] = useState<Array<{ name: string; path: string; hidden: boolean }>>([]);
+  const [breadcrumbs, setBreadcrumbs] = useState<Array<{ name: string; path: string }>>([]);
+  const [showHidden, setShowHidden] = useState(false);
   const [loadingDir, setLoadingDir] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const navigateTo = useCallback(async (targetPath?: string) => {
+  const navigateTo = useCallback(async (targetPath?: string, hidden = showHidden) => {
     setLoadingDir(true);
     setError(null);
     try {
-      const res = await api.browseDirectory(targetPath);
+      const res = await api.browseDirectory(targetPath, hidden);
       setCurrentDir(res.current_path);
       setParentDir(res.parent_path);
       setDrives(res.drives);
       setQuickPaths(res.quick_paths);
       setDirectories(res.directories);
+      setBreadcrumbs(res.breadcrumbs ?? []);
       setPathInput(res.current_path);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'No se pudo listar la carpeta');
     } finally {
       setLoadingDir(false);
     }
-  }, []);
+  }, [showHidden]);
 
   useEffect(() => {
     if (open) {
@@ -146,6 +149,55 @@ export function OpenProjectModal({
             ))}
           </div>
 
+          {breadcrumbs.length > 0 && (
+            <div
+              className="quick-pills"
+              aria-label="Ruta actual"
+              style={{ alignItems: 'center', gap: '2px', flexWrap: 'wrap' }}
+            >
+              {breadcrumbs.map((crumb, idx) => (
+                <span key={crumb.path} style={{ display: 'inline-flex', alignItems: 'center', gap: '2px' }}>
+                  {idx > 0 && (
+                    <span style={{ color: 'var(--text-muted)', fontSize: '11px' }}>/</span>
+                  )}
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    onClick={() => void navigateTo(crumb.path)}
+                    disabled={loadingDir}
+                    title={crumb.path}
+                    style={{
+                      padding: '2px 6px',
+                      fontSize: '11.5px',
+                      maxWidth: '140px',
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap',
+                      fontWeight: idx === breadcrumbs.length - 1 ? 700 : 400,
+                    }}
+                  >
+                    {crumb.name}
+                  </button>
+                </span>
+              ))}
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={() => {
+                  const next = !showHidden;
+                  setShowHidden(next);
+                  void navigateTo(currentDir || undefined, next);
+                }}
+                disabled={loadingDir}
+                title={showHidden ? 'Ocultar carpetas ocultas' : 'Mostrar carpetas ocultas'}
+                style={{ padding: '2px 6px', fontSize: '11.5px', marginLeft: 'auto' }}
+              >
+                {showHidden ? <EyeOff size={12} /> : <Eye size={12} />}
+                <span>{showHidden ? 'Ocultas: sí' : 'Ocultas: no'}</span>
+              </button>
+            </div>
+          )}
+
           <div className="folder-browser-list" aria-label="Subcarpetas disponibles">
             {loadingDir ? (
               <div style={{ padding: '12px', color: 'var(--text-muted)', fontSize: '12.5px' }}>
@@ -163,8 +215,11 @@ export function OpenProjectModal({
                   className="tree-item"
                   onClick={() => void navigateTo(dir.path)}
                 >
-                  <Folder size={13} style={{ color: 'var(--amber)', flexShrink: 0 }} />
-                  <span>{dir.name}</span>
+                  <Folder size={13} style={{ color: dir.hidden ? 'var(--text-muted)' : 'var(--amber)', flexShrink: 0 }} />
+                  <span style={dir.hidden ? { color: 'var(--text-muted)', fontStyle: 'italic' } : undefined}>{dir.name}</span>
+                  {dir.hidden && (
+                    <span style={{ marginLeft: 'auto', fontSize: '10.5px', color: 'var(--text-muted)' }}>oculta</span>
+                  )}
                 </button>
               ))
             )}

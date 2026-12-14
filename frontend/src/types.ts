@@ -1,7 +1,59 @@
-export type AgentMode = 'plan' | 'execute';
+export type AgentMode = 'plan' | 'execute' | 'orchestrator';
 export type ReasoningEffort = 'off' | 'low' | 'high' | 'xhigh';
 export type DiffPolicy = 'ask' | 'auto';
+export type CommandPolicy = 'strict' | 'smart' | 'workspace_auto';
 export type DecisionType = 'approve' | 'reject';
+export type DiffReviewStatus = 'unreviewed' | 'accepted' | 'rejected' | 'reverted';
+export type ReviewDecision = 'accept' | 'reject';
+export type ThemeName = 'antigravity' | 'midnight' | 'monokai' | 'light';
+export type DictationLanguage = 'es' | 'en' | 'auto';
+export type WhisperModelName = 'small' | 'medium' | 'large-v3-turbo';
+export type FileKind = 'text' | 'image' | 'video' | 'audio' | 'pdf' | 'binary';
+
+export interface UiSettings {
+  theme: ThemeName;
+  mode: AgentMode;
+  reasoning_effort: ReasoningEffort;
+  diff_policy: DiffPolicy;
+  auto_approve_readonly_cmds: boolean;
+  command_policy: CommandPolicy;
+  allowed_command_prefixes: string[];
+  keep_original_image: boolean;
+  sound_enabled: boolean;
+  dictation_language: DictationLanguage;
+  auto_refine_voice: boolean;
+  whisper_model: WhisperModelName;
+  sidebar_width: number;
+  chat_width: number;
+  terminal_height: number;
+  sidebar_open: boolean;
+  terminal_open: boolean;
+  chat_open: boolean;
+}
+
+export interface GitChangeItem {
+  path: string;
+  status: 'M' | 'U' | 'A' | 'D' | 'R' | string;
+}
+
+export interface SearchMatch {
+  path: string;
+  line: number;
+  text: string;
+  highlights?: [number, number][];
+}
+
+export interface SearchProjectOptions {
+  path?: string;
+  caseSensitive?: boolean;
+  wholeWord?: boolean;
+  useRegex?: boolean;
+  includeGlob?: string;
+  excludeGlob?: string;
+  includeIgnored?: boolean;
+  sessionId?: string | null;
+  signal?: AbortSignal;
+}
 
 export interface GitSummary {
   is_git_repo: boolean;
@@ -13,6 +65,7 @@ export interface Project {
   id: string;
   name: string;
   root_path: string;
+  is_scratch?: boolean;
   git: GitSummary;
   created_at: string;
   updated_at: string;
@@ -24,6 +77,14 @@ export interface FileTreeEntry {
   is_dir: boolean;
   depth: number;
   size: number | null;
+  has_children?: boolean;
+}
+
+export type TaskStepStatus = 'pending' | 'in_progress' | 'done' | 'failed' | 'skipped';
+
+export interface TaskStepItem {
+  title: string;
+  status: TaskStepStatus;
 }
 
 export interface Session {
@@ -35,6 +96,7 @@ export interface Session {
   total_prompt_tokens: number;
   total_completion_tokens: number;
   compacted_summary: string | null;
+  steps?: TaskStepItem[];
   created_at: string;
   updated_at: string;
 }
@@ -51,12 +113,13 @@ export interface ToolCallItem {
 export interface Message {
   id: string;
   session_id: string;
-  role: 'user' | 'assistant' | 'tool' | 'system';
+  role: 'user' | 'assistant' | 'tool' | 'system' | 'error';
   content: string | null;
   reasoning_content: string | null;
   tool_calls: ToolCallItem[] | null;
   tool_call_id: string | null;
   attachments: string[];
+  attachment_previews?: Record<string, string> | null;
   usage: {
     prompt_tokens?: number;
     completion_tokens?: number;
@@ -76,6 +139,7 @@ export interface DiffProposal {
   diff_text: string;
   existed_before: boolean;
   status: 'pending' | 'approved' | 'rejected' | 'reverted';
+  review_status?: DiffReviewStatus;
   created_at: string;
   resolved_at: string | null;
 }
@@ -87,6 +151,9 @@ export interface CommandApproval {
   command: string;
   cwd_rel: string;
   status: 'pending' | 'approved' | 'rejected' | 'executed';
+  risk_level?: string | null;
+  risk_reason?: string | null;
+  suggested_prefix?: string | null;
   exit_code: number | null;
   stdout: string | null;
   stderr: string | null;
@@ -107,9 +174,10 @@ export interface Artifact {
 export interface Attachment {
   id: string;
   project_id: string;
-  kind: 'image' | 'video';
+  kind: 'image' | 'video' | 'pdf';
   original_filename: string;
   frame_count: number;
+  preview_url?: string | null;
   metadata: {
     original_width?: number;
     original_height?: number;
@@ -118,6 +186,10 @@ export interface Attachment {
     resized?: boolean;
     fps?: number;
     max_frames?: number;
+    page_count?: number;
+    rendered_pages?: number;
+    has_text?: boolean;
+    text_truncated?: boolean;
   };
   created_at: string;
 }
@@ -149,10 +221,119 @@ export interface Telemetry {
   mtp_enabled: boolean | null;
 }
 
+export interface LocalModelInfo {
+  id: string;
+  name: string;
+  folder: string;
+  quant: string;
+  path: string;
+  mmproj_path: string | null;
+  supports_vision: boolean;
+  shards: number;
+  size_bytes: number;
+  size_gb: number;
+  recommended_n_cpu_moe: number;
+  recommended_ctx_size: number;
+  is_active: boolean;
+}
+
+export interface HfCatalogItem {
+  repo: string;
+  name: string;
+  description: string;
+  recommended_note: string;
+}
+
+export interface HfSearchResult {
+  repo: string;
+  name: string;
+  author: string;
+  downloads: number;
+  likes: number;
+  updated_at: string;
+  tags: string[];
+}
+
+export interface HfRepoVariant {
+  id: string;
+  name: string;
+  quant: string;
+  files: { path: string; size_bytes: number }[];
+  size_bytes: number;
+  size_gb: number;
+  shards: number;
+}
+
+export interface HfInspectResult {
+  repo: string;
+  variants: HfRepoVariant[];
+  mmproj_files: { path: string; filename: string; size_bytes: number }[];
+}
+
+export interface ModelInstallJob {
+  job_id: string;
+  repo: string;
+  variant_name: string;
+  dest_dir: string;
+  total_bytes: number;
+  bytes_downloaded: number;
+  percent: number;
+  status: 'queued' | 'downloading' | 'completed' | 'failed' | 'cancelled';
+  current_file: string;
+  speed_mbps: number;
+  error: string | null;
+}
+
+export interface SubagentStatus {
+  role: string;
+  mode: string;
+  step?: number;
+  max_steps?: number;
+}
+
 export type ViewerTarget =
-  | { kind: 'file'; path: string; content: string }
+  | { kind: 'file'; path: string; content: string; line?: number }
   | { kind: 'artifact'; artifact: Artifact }
   | null;
+
+export type EditorTab =
+  | {
+      id: string;
+      kind: 'file';
+      path: string;
+      fileKind: FileKind;
+      content: string;
+      savedContent: string;
+      rawUrl?: string;
+      line?: number;
+      scrollNonce?: number;
+      cursorOffset?: number;
+      selectionLen?: number;
+      scrollTop?: number;
+    }
+  | {
+      id: string;
+      kind: 'artifact';
+      artifact: Artifact;
+    }
+  | {
+      id: string;
+      kind: 'diff';
+      path: string;
+      status: string;
+      diffText: string;
+    };
+
+export interface TerminalEntry {
+  id: string;
+  command: string;
+  cwd: string;
+  exit_code: number;
+  stdout: string;
+  stderr: string;
+  timestamp: string;
+  source: 'user' | 'agent';
+}
 
 export type RunPhase =
   | 'prefill'
@@ -187,10 +368,14 @@ export interface WsEvent {
   iteration?: number;
   message?: Message;
   diff?: DiffProposal;
+  diffs?: DiffProposal[];
   diff_id?: string;
+  decision?: string;
   rel_path?: string;
   approval?: CommandApproval;
   approval_id?: string;
+  stream?: 'stdout' | 'stderr';
+  chunk?: string;
   artifact?: Artifact;
   tool_call_id?: string;
   name?: string;
@@ -199,4 +384,42 @@ export interface WsEvent {
   summary?: string;
   reason?: string;
   detail?: string;
+  role?: string;
+  mode?: string;
+  step?: number;
+  max_steps?: number;
+  steps?: TaskStepItem[];
+  question?: PendingUserQuestion;
+  question_id?: string;
+  project_path?: string;
+  message_id?: string;
+  restore_chat?: boolean;
+  reverted_paths?: string[];
+}
+
+export interface PendingQuestionItem {
+  question: string;
+  options: string[];
+  is_multi_select: boolean;
+}
+
+export interface PendingUserQuestion {
+  id: string;
+  session_id: string;
+  questions: PendingQuestionItem[];
+}
+
+export interface QuestionAnswerPayload {
+  question: string;
+  selected: string[];
+  custom_text: string;
+}
+
+export interface SessionSearchResult {
+  message_id: string;
+  session_id: string;
+  session_title: string;
+  role: string;
+  snippet: string;
+  created_at: string;
 }

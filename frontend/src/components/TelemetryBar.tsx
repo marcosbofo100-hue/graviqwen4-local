@@ -1,18 +1,27 @@
+import { memo } from 'react';
 import { Activity, Cpu, HardDrive, Layers } from 'lucide-react';
 import type { Session, Telemetry } from '../types';
+
+export interface EditorCursorInfo {
+  line: number;
+  col: number;
+  selected: number;
+}
 
 interface TelemetryBarProps {
   telemetry: Telemetry | null;
   session: Session | null;
   currentContextTokens: number;
   wsConnected: boolean;
+  editorCursor?: EditorCursorInfo | null;
 }
 
-export function TelemetryBar({
+export const TelemetryBar = memo(function TelemetryBar({
   telemetry,
   session,
   currentContextTokens,
   wsConnected,
+  editorCursor = null,
 }: TelemetryBarProps) {
   const vramUsedGb =
     telemetry?.vram_used_mib != null ? (telemetry.vram_used_mib / 1024).toFixed(2) : '--';
@@ -83,6 +92,18 @@ export function TelemetryBar({
       </div>
 
       <div className="telemetry-items">
+        {editorCursor && (
+          <span
+            className="telemetry-item"
+            style={{ fontFamily: 'var(--font-mono)', color: 'var(--text-secondary)' }}
+            title="Posicion del cursor en el editor activo"
+          >
+            <span>
+              Ln {editorCursor.line}, Col {editorCursor.col}
+              {editorCursor.selected > 0 ? ` (${editorCursor.selected} sel.)` : ''}
+            </span>
+          </span>
+        )}
         {telemetry?.llama_server_online && (
           <span
             className="telemetry-item"
@@ -108,4 +129,4 @@ export function TelemetryBar({
       </div>
     </footer>
   );
-}
+});

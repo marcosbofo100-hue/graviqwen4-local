@@ -1,37 +1,99 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { api, buildSessionWsUrl } from './api';
 import { playApprovalChime, playDoneChime, playErrorTone, unlockAudio } from './sound';
+import { loadPersistedTabs, savePersistedTabs } from './utils/tabPersistence';
+import { loadPersistedDirs, savePersistedDirs } from './utils/dirPersistence';
 import { ChatPane } from './components/ChatPane';
-import { ContextPanel, type RightPanelTab } from './components/ContextPanel';
-import { OpenProjectModal } from './components/OpenProjectModal';
+import { EditorPane } from './components/EditorPane';
+import { ResizeHandle } from './components/ResizeHandle';
 import { Sidebar } from './components/Sidebar';
 import { TelemetryBar } from './components/TelemetryBar';
+import { TerminalPanel, type BottomPanelTab } from './components/TerminalPanel';
 import { TopBar } from './components/TopBar';
+
+const ModelManagerModal = lazy(() =>
+  import('./components/ModelManagerModal').then((m) => ({ default: m.ModelManagerModal })),
+);
+const OpenProjectModal = lazy(() =>
+  import('./components/OpenProjectModal').then((m) => ({ default: m.OpenProjectModal })),
+);
+const QuickOpenModal = lazy(() =>
+  import('./components/QuickOpenModal').then((m) => ({ default: m.QuickOpenModal })),
+);
+const SettingsModal = lazy(() =>
+  import('./components/SettingsModal').then((m) => ({ default: m.SettingsModal })),
+);
+
+function useEventCallback<Args extends unknown[], R>(fn: (...args: Args) => R): (...args: Args) => R {
+  const ref = useRef(fn);
+  useLayoutEffect(() => {
+    ref.current = fn;
+  });
+  return useCallback((...args: Args) => ref.current(...args), []);
+}
 import type {
   AgentMode,
   Artifact,
   Attachment,
   CommandApproval,
   DecisionType,
-  DiffPolicy,
   DiffProposal,
+  EditorTab,
   FileTreeEntry,
+  GitChangeItem,
+  HfCatalogItem,
   LiveToolEvent,
+  LocalModelInfo,
   Message,
+  PendingUserQuestion,
   Project,
+  QuestionAnswerPayload,
   ReasoningEffort,
+  ReviewDecision,
   RunPhase,
   Session,
   StreamingToolDraft,
+  SubagentStatus,
+  TaskStepItem,
   Telemetry,
-  ViewerTarget,
+  TerminalEntry,
+  UiSettings,
   WsEvent,
 } from './types';
 
+const DEFAULT_UI_SETTINGS: UiSettings = {
+  theme: 'antigravity',
+  mode: 'execute',
+  reasoning_effort: 'high',
+  diff_policy: 'auto',
+  auto_approve_readonly_cmds: true,
+  command_policy: 'smart',
+  allowed_command_prefixes: [],
+  keep_original_image: false,
+  sound_enabled: true,
+  dictation_language: 'es',
+  auto_refine_voice: true,
+  whisper_model: 'small',
+  sidebar_width: 250,
+  chat_width: 440,
+  terminal_height: 210,
+  sidebar_open: true,
+  terminal_open: true,
+  chat_open: true,
+};
+
 export function App() {
+  const [uiSettings, setUiSettings] = useState<UiSettings>(DEFAULT_UI_SETTINGS);
+  const [settingsPath, setSettingsPath] = useState<string>('config/ui_settings.json');
+  const [settingsModalOpen, setSettingsModalOpen] = useState(false);
+  const [quickOpenVisible, setQuickOpenVisible] = useState(false);
+
   const [projects, setProjects] = useState<Project[]>([]);
   const [activeProject, setActiveProject] = useState<Project | null>(null);
-  const [tree, setTree] = useState<FileTreeEntry[]>([]);
+  const [treeByDir, setTreeByDir] = useState<Record<string, FileTreeEntry[]>>({});
+  const [scratchWorkspaceRoot, setScratchWorkspaceRoot] = useState<string | null>(null);
+  const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean>>({});
+  const [loadingDirs, setLoadingDirs] = useState<Record<string, boolean>>({});
   const [sessions, setSessions] = useState<Session[]>([]);
   const [activeSession, setActiveSession] = useState<Session | null>(null);
 
@@ -42,49 +104,184 @@ export function App() {
 
   const [mode, setMode] = useState<AgentMode>('execute');
   const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffort>('low');
-  const [diffPolicy, setDiffPolicy] = useState<DiffPolicy>('ask');
-  const [autoApproveReadonly, setAutoApproveReadonly] = useState(true);
 
   const [isRunning, setIsRunning] = useState(false);
+  const isRunningRef = useRef(isRunning);
+  useEffect(() => {
+    isRunningRef.current = isRunning;
+  }, [isRunning]);
   const [runPhase, setRunPhase] = useState<RunPhase>('prefill');
   const [runStartedAt, setRunStartedAt] = useState<number | null>(null);
   const [streamThinking, setStreamThinking] = useState('');
   const [streamContent, setStreamContent] = useState('');
   const [draftingTools, setDraftingTools] = useState<StreamingToolDraft[]>([]);
   const [liveTools, setLiveTools] = useState<LiveToolEvent[]>([]);
+  const [subagentStatus, setSubagentStatus] = useState<SubagentStatus | null>(null);
+  const [liveTaskSteps, setLiveTaskSteps] = useState<TaskStepItem[]>([]);
+  const [pendingQuestion, setPendingQuestion] = useState<PendingUserQuestion | null>(null);
+  const [sessionInterruptNote, setSessionInterruptNote] = useState<{
+    sessionId: string;
+    kind: 'disconnect' | 'error' | 'max_iterations';
+    message: string;
+  } | null>(null);
+
+  const [modelsDir, setModelsDir] = useState('C:\\models');
+  const [localModels, setLocalModels] = useState<LocalModelInfo[]>([]);
+  const [modelCatalog, setModelCatalog] = useState<HfCatalogItem[]>([]);
+  const [modelManagerOpen, setModelManagerOpen] = useState(false);
+  const [modelManagerLoaded, setModelManagerLoaded] = useState(false);
+  const [activatingModelPath, setActivatingModelPath] = useState<string | null>(null);
 
   const [pendingAttachments, setPendingAttachments] = useState<Attachment[]>([]);
   const [uploadingMedia, setUploadingMedia] = useState(false);
-  const [keepOriginalImage, setKeepOriginalImage] = useState(false);
 
-  const [panelOpen, setPanelOpen] = useState(true);
-  const [rightTab, setRightTab] = useState<RightPanelTab>('actions');
-  const [viewer, setViewer] = useState<ViewerTarget>(null);
+  // Editor central con pestanas (codigo, imagenes, videos, audio, planes)
+  const [openTabs, setOpenTabs] = useState<EditorTab[]>([]);
+  const [activeTabId, setActiveTabId] = useState<string | null>(null);
   const [selectedFilePath, setSelectedFilePath] = useState<string | null>(null);
+
+  // Panel inferior central (Terminal, Aprobaciones y Diffs, Salida), sidebar y chat derecho
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [terminalOpen, setTerminalOpen] = useState(true);
+  const [bottomTab, setBottomTab] = useState<BottomPanelTab>('terminal');
+  const [terminalEntries, setTerminalEntries] = useState<TerminalEntry[]>([]);
+  const [terminalCwd, setTerminalCwd] = useState<string>('.');
+  const [openTerminalNonce, setOpenTerminalNonce] = useState(0);
+  const [outputLines, setOutputLines] = useState<string[]>([]);
+  const [chatOpen, setChatOpen] = useState(true);
+  const [gitBranch, setGitBranch] = useState<string | null>(null);
+  const [gitChanges, setGitChanges] = useState<GitChangeItem[]>([]);
+  const [chatInsertReq, setChatInsertReq] = useState<{ text: string; nonce: number; replace?: boolean } | null>(null);
+  const [sidebarFocusSearchNonce, setSidebarFocusSearchNonce] = useState<number>(0);
+
+  const [sidebarWidth, setSidebarWidth] = useState<number>(250);
+  const [chatWidth, setChatWidth] = useState<number>(440);
+  const [terminalHeight, setTerminalHeight] = useState<number>(210);
 
   const [projectModalOpen, setProjectModalOpen] = useState(false);
   const [telemetry, setTelemetry] = useState<Telemetry | null>(null);
   const [wsConnected, setWsConnected] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [soundEnabled, setSoundEnabled] = useState<boolean>(() => {
-    try {
-      return window.localStorage.getItem('qwen4_sound_enabled') !== 'false';
-    } catch {
-      return true;
-    }
-  });
 
   const wsRef = useRef<WebSocket | null>(null);
-  const soundEnabledRef = useRef(soundEnabled);
+  const soundEnabledRef = useRef(uiSettings.sound_enabled);
+  const uiSettingsRef = useRef(uiSettings);
+  const openTabsRef = useRef(openTabs);
+  const activeTabIdRef = useRef(activeTabId);
+  const activeProjectRef = useRef(activeProject);
+  const activeSessionRef = useRef(activeSession);
+  const restoringWorkspaceRef = useRef(false);
+  const handleSelectFileRef = useRef<(path: string, line?: number) => Promise<void>>(async () => {});
+  const settingsTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
-    soundEnabledRef.current = soundEnabled;
-    try {
-      window.localStorage.setItem('qwen4_sound_enabled', String(soundEnabled));
-    } catch {
-      // Ignorar si localStorage no esta disponible
+    soundEnabledRef.current = uiSettings.sound_enabled;
+    uiSettingsRef.current = uiSettings;
+    document.documentElement.dataset.theme = uiSettings.theme;
+  }, [uiSettings]);
+
+  useEffect(() => {
+    openTabsRef.current = openTabs;
+  }, [openTabs]);
+
+  useEffect(() => {
+    activeTabIdRef.current = activeTabId;
+  }, [activeTabId]);
+
+  useEffect(() => {
+    activeProjectRef.current = activeProject;
+  }, [activeProject]);
+
+  useEffect(() => {
+    activeSessionRef.current = activeSession;
+  }, [activeSession]);
+
+  const reloadCleanFileTabs = useCallback((paths: string[]) => {
+    const cleanSet = new Set(paths);
+    for (const tab of openTabsRef.current) {
+      if (tab.kind === 'file' && cleanSet.has(tab.path) && tab.content === tab.savedContent) {
+        void handleSelectFileRef.current(tab.path);
+      }
     }
-  }, [soundEnabled]);
+  }, []);
+
+  // Persistir tabs abiertos en localStorage (debounced 500ms)
+  const tabSaveTimerRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (!activeProject || activeProject.is_scratch || restoringWorkspaceRef.current) return;
+    if (tabSaveTimerRef.current !== null) {
+      window.clearTimeout(tabSaveTimerRef.current);
+    }
+    tabSaveTimerRef.current = window.setTimeout(() => {
+      if (restoringWorkspaceRef.current) return;
+      const filePaths = openTabs
+        .filter((t): t is EditorTab & { kind: 'file' } => t.kind === 'file' && !t.id.startsWith('attachment:'))
+        .map((t) => t.path);
+      savePersistedTabs(activeProject.id, filePaths, activeTabId);
+    }, 500);
+    return () => {
+      if (tabSaveTimerRef.current !== null) {
+        window.clearTimeout(tabSaveTimerRef.current);
+      }
+    };
+  }, [openTabs, activeTabId, activeProject]);
+
+  // Persistir carpetas expandidas en localStorage (debounced 500ms)
+  const dirSaveTimerRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (!activeProject || activeProject.is_scratch || restoringWorkspaceRef.current) return;
+    if (dirSaveTimerRef.current !== null) {
+      window.clearTimeout(dirSaveTimerRef.current);
+    }
+    dirSaveTimerRef.current = window.setTimeout(() => {
+      if (restoringWorkspaceRef.current) return;
+      savePersistedDirs(activeProject.id, expandedDirs);
+    }, 500);
+    return () => {
+      if (dirSaveTimerRef.current !== null) {
+        window.clearTimeout(dirSaveTimerRef.current);
+      }
+    };
+  }, [expandedDirs, activeProject]);
+
+  const persistUiSettings = useCallback(async (updates: Partial<UiSettings>) => {
+    setUiSettings((prev) => ({ ...prev, ...updates }));
+    try {
+      const res = await api.updateSettings(updates);
+      setUiSettings(res.settings);
+      setSettingsPath(res.path);
+    } catch {
+      // Mantener cambio local si falla red transitoriamente
+    }
+  }, []);
+
+  const schedulePersistLayout = useCallback(
+    (updates: Partial<UiSettings>) => {
+      if (settingsTimerRef.current !== null) {
+        window.clearTimeout(settingsTimerRef.current);
+      }
+      settingsTimerRef.current = window.setTimeout(() => {
+        void persistUiSettings(updates);
+      }, 350);
+    },
+    [persistUiSettings],
+  );
+
+  const appendOutput = useCallback((line: string) => {
+    const ts = new Date().toLocaleTimeString();
+    setOutputLines((prev) => [...prev.slice(-199), `[${ts}] ${line}`]);
+  }, []);
+
+  const refreshModels = useCallback(async () => {
+    try {
+      const res = await api.listModels();
+      setModelsDir(res.models_dir);
+      setLocalModels(res.local);
+      setModelCatalog(res.catalog);
+    } catch {
+      // Silenciar si el backend aun esta iniciando
+    }
+  }, []);
 
   const refreshTelemetry = useCallback(async () => {
     try {
@@ -95,8 +292,32 @@ export function App() {
     }
   }, []);
 
+  const prevLoadedSessionRef = useRef<string | null>(null);
   const loadSessionDetail = useCallback(async (sessionId: string) => {
+    const isScratchActive = Boolean(activeProjectRef.current?.is_scratch);
+    if (
+      isScratchActive &&
+      prevLoadedSessionRef.current &&
+      prevLoadedSessionRef.current !== sessionId
+    ) {
+      setOpenTabs([]);
+      setActiveTabId(null);
+      setSelectedFilePath(null);
+      setTreeByDir({});
+      setExpandedDirs({});
+      setLoadingDirs({});
+      setScratchWorkspaceRoot(null);
+    }
     const detail = await api.getSessionDetail(sessionId);
+    prevLoadedSessionRef.current = detail.session.id;
+    try {
+      window.localStorage.setItem(
+        `graviqwen4.activeSession:${detail.session.project_id}`,
+        detail.session.id,
+      );
+    } catch {
+      // Ignorar si localStorage no esta disponible
+    }
     setActiveSession(detail.session);
     setMode(detail.session.mode);
     setReasoningEffort(detail.session.reasoning_effort);
@@ -104,58 +325,315 @@ export function App() {
     setDiffs(detail.diffs);
     setCommands(detail.command_approvals);
     setArtifacts(detail.artifacts);
+    setLiveTaskSteps(detail.session.steps ?? []);
+    setPendingQuestion(null);
     setIsRunning(detail.is_running);
+
+    if (activeProjectRef.current?.is_scratch && activeProjectRef.current.id === detail.session.project_id) {
+      try {
+        const treeRes = await api.getProjectTree(detail.session.project_id, '.', detail.session.id);
+        if (prevLoadedSessionRef.current === detail.session.id) {
+          setTreeByDir({ '.': treeRes.entries });
+          setScratchWorkspaceRoot(treeRes.workspace_root ?? null);
+        }
+      } catch {
+        // Ignorar si el arbol temporal aun no esta listo
+      }
+    }
+
+    return detail;
+  }, []);
+
+  const expandedDirsRef = useRef(expandedDirs);
+  useEffect(() => {
+    expandedDirsRef.current = expandedDirs;
+  }, [expandedDirs]);
+
+  const refreshTree = useCallback(async (projectId: string, sessionIdOverride?: string | null) => {
+    const sid =
+      sessionIdOverride !== undefined
+        ? sessionIdOverride
+        : activeProjectRef.current?.id === projectId && activeProjectRef.current?.is_scratch
+          ? (activeSessionRef.current?.id ?? null)
+          : null;
+    const dirsToRefresh = [
+      '.',
+      ...Object.keys(expandedDirsRef.current).filter((k) => expandedDirsRef.current[k]),
+    ];
+    const results = await Promise.all(
+      dirsToRefresh.map(async (dir) => {
+        try {
+          const res = await api.getProjectTree(projectId, dir, sid);
+          return [dir, res.entries, res.workspace_root] as const;
+        } catch {
+          return [dir, null, undefined] as const;
+        }
+      }),
+    );
+    const rootMeta = results.find(([dir]) => dir === '.');
+    if (
+      rootMeta?.[2] &&
+      activeProjectRef.current?.id === projectId &&
+      activeProjectRef.current?.is_scratch
+    ) {
+      setScratchWorkspaceRoot(rootMeta[2]);
+    }
+    setTreeByDir((prev) => {
+      const next = { ...prev };
+      for (const [dir, entries] of results) {
+        if (entries !== null) next[dir] = entries;
+      }
+      return next;
+    });
+  }, []);
+
+  const refreshGit = useCallback(async (projectId: string) => {
+    if (activeProjectRef.current?.id === projectId && activeProjectRef.current?.is_scratch) {
+      setGitBranch(null);
+      setGitChanges([]);
+      return;
+    }
+    try {
+      const res = await api.getGitStatus(projectId);
+      setGitBranch(res.is_git_repo ? res.branch : null);
+      setGitChanges(res.changes ?? []);
+    } catch {
+      setGitBranch(null);
+      setGitChanges([]);
+    }
   }, []);
 
   const loadProjectWorkspace = useCallback(
     async (project: Project) => {
+      const prevProj = activeProjectRef.current;
+      if (prevProj && prevProj.id !== project.id && !prevProj.is_scratch) {
+        const prevPaths = openTabsRef.current
+          .filter((t): t is EditorTab & { kind: 'file' } => t.kind === 'file' && !t.id.startsWith('attachment:'))
+          .map((t) => t.path);
+        savePersistedTabs(prevProj.id, prevPaths, activeTabIdRef.current);
+        savePersistedDirs(prevProj.id, expandedDirsRef.current);
+      }
+
+      restoringWorkspaceRef.current = true;
+      try {
+        window.localStorage.setItem(
+          'graviqwen4.lastProjectId',
+          project.is_scratch ? '__scratch__' : project.id,
+        );
+      } catch {
+        // Ignorar si localStorage no esta disponible
+      }
+
       setActiveProject(project);
-      setViewer(null);
+      setOpenTabs([]);
+      setActiveTabId(null);
       setSelectedFilePath(null);
       setPendingAttachments([]);
+      setTreeByDir({});
+      setScratchWorkspaceRoot(null);
+      setExpandedDirs({});
+      setLoadingDirs({});
+      setTerminalEntries([]);
+      setTerminalCwd('.');
 
-      const [treeRes, sessList] = await Promise.all([
-        api.getProjectTree(project.id),
-        api.listSessions(project.id),
-      ]);
-      setTree(treeRes.entries);
+      try {
+        if (project.is_scratch) {
+          setGitBranch(null);
+          setGitChanges([]);
+          const sessList = await api.listSessions(project.id);
+          if (sessList.length > 0) {
+            setSessions(sessList);
+            let targetSessionId = sessList[0].id;
+            try {
+              const savedSid = window.localStorage.getItem(`graviqwen4.activeSession:${project.id}`);
+              if (savedSid && sessList.some((s) => s.id === savedSid)) {
+                targetSessionId = savedSid;
+              }
+            } catch {
+              // Ignorar si localStorage no esta disponible
+            }
+            await loadSessionDetail(targetSessionId);
+          } else {
+            const created = await api.createSession(project.id, {
+              title: 'Chat libre',
+              mode: uiSettingsRef.current.mode,
+              reasoning_effort: uiSettingsRef.current.reasoning_effort,
+            });
+            setSessions([created]);
+            await loadSessionDetail(created.id);
+          }
+          return;
+        }
 
-      if (sessList.length > 0) {
-        setSessions(sessList);
-        await loadSessionDetail(sessList[0].id);
-      } else {
-        const created = await api.createSession(project.id, {
-          title: 'Sesion inicial',
-          mode: 'execute',
-          reasoning_effort: 'low',
-        });
-        setSessions([created]);
-        await loadSessionDetail(created.id);
+        const [treeRes, sessList] = await Promise.all([
+          api.getProjectTree(project.id, '.'),
+          api.listSessions(project.id),
+        ]);
+        setTreeByDir({ '.': treeRes.entries });
+        void refreshGit(project.id);
+
+        // Restaurar carpetas expandidas persistidas
+        const persistedDirs = loadPersistedDirs(project.id);
+        if (persistedDirs && persistedDirs.length > 0) {
+          const dirsMap: Record<string, boolean> = {};
+          for (const dir of persistedDirs) {
+            dirsMap[dir] = true;
+          }
+          setExpandedDirs(dirsMap);
+          const dirResults = await Promise.allSettled(
+            persistedDirs.map(async (dir) => {
+              const res = await api.getProjectTree(project.id, dir);
+              return [dir, res.entries] as const;
+            }),
+          );
+          setTreeByDir((prev) => {
+            const next = { ...prev };
+            for (const result of dirResults) {
+              if (result.status === 'fulfilled') {
+                const [dir, entries] = result.value;
+                next[dir] = entries;
+              }
+            }
+            return next;
+          });
+        }
+
+        // Restaurar tabs persistidos en paralelo
+        const persisted = loadPersistedTabs(project.id);
+        if (persisted && persisted.filePaths.length > 0) {
+          const fileResults = await Promise.allSettled(
+            persisted.filePaths.map((filePath) => api.readProjectFile(project.id, filePath)),
+          );
+          const restoredTabs: EditorTab[] = [];
+          let lastActiveTabId: string | null = null;
+          for (const result of fileResults) {
+            if (result.status !== 'fulfilled') continue;
+            const res = result.value;
+            const fKind =
+              res.kind && ['image', 'video', 'audio', 'pdf', 'binary'].includes(res.kind)
+                ? res.kind
+                : 'text';
+            const rawUrl =
+              fKind === 'image' || fKind === 'video' || fKind === 'audio' || fKind === 'pdf'
+                ? api.buildRawFileUrl(project.id, res.path)
+                : undefined;
+            const tabId = `file:${res.path}`;
+            restoredTabs.push({
+              id: tabId,
+              kind: 'file',
+              path: res.path,
+              fileKind: fKind,
+              content: res.content,
+              savedContent: res.content,
+              rawUrl,
+              scrollNonce: 1,
+            });
+            if (persisted.activeTabId === tabId) {
+              lastActiveTabId = tabId;
+            }
+          }
+          if (restoredTabs.length > 0) {
+            setOpenTabs(restoredTabs);
+            const fallbackActive = restoredTabs[restoredTabs.length - 1].id;
+            const resolvedActive = lastActiveTabId || fallbackActive;
+            setActiveTabId(resolvedActive);
+            const activeTabItem = restoredTabs.find((t) => t.id === resolvedActive);
+            if (activeTabItem && activeTabItem.kind === 'file') {
+              setSelectedFilePath(activeTabItem.path);
+            }
+          }
+        }
+
+        // Restaurar ultima sesion activa recordada para este proyecto (o la mas reciente)
+        if (sessList.length > 0) {
+          setSessions(sessList);
+          let targetSessionId = sessList[0].id;
+          try {
+            const savedSid = window.localStorage.getItem(`graviqwen4.activeSession:${project.id}`);
+            if (savedSid && sessList.some((s) => s.id === savedSid)) {
+              targetSessionId = savedSid;
+            }
+          } catch {
+            // Ignorar si localStorage no esta disponible
+          }
+          await loadSessionDetail(targetSessionId);
+        } else {
+          const created = await api.createSession(project.id, {
+            title: 'Sesion inicial',
+            mode: uiSettingsRef.current.mode,
+            reasoning_effort: uiSettingsRef.current.reasoning_effort,
+          });
+          setSessions([created]);
+          await loadSessionDetail(created.id);
+        }
+      } finally {
+        restoringWorkspaceRef.current = false;
       }
     },
-    [loadSessionDetail],
+    [loadSessionDetail, refreshGit],
   );
 
-  // Carga inicial de proyectos + polling de telemetria cada 2.5s
+  // Carga inicial de settings JSON + proyectos + modelos + polling de telemetria (pausado si la pestana esta oculta)
   useEffect(() => {
     void refreshTelemetry();
-    const timer = window.setInterval(() => {
-      void refreshTelemetry();
-    }, 2500);
-    return () => window.clearInterval(timer);
-  }, [refreshTelemetry]);
+    void refreshModels();
+    const tick = () => {
+      if (!document.hidden) {
+        void refreshTelemetry();
+      }
+    };
+    const onVisibility = () => {
+      if (!document.hidden) {
+        void refreshTelemetry();
+      }
+    };
+    const timer = window.setInterval(tick, 2500);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [refreshTelemetry, refreshModels]);
 
   useEffect(() => {
     let mounted = true;
     async function init() {
       try {
+        try {
+          const cfgRes = await api.getSettings();
+          if (mounted && cfgRes.settings) {
+            setUiSettings(cfgRes.settings);
+            setSettingsPath(cfgRes.path);
+            setSidebarWidth(Math.max(180, Math.min(480, cfgRes.settings.sidebar_width || 250)));
+            setChatWidth(Math.max(300, Math.min(720, cfgRes.settings.chat_width || 440)));
+            setTerminalHeight(Math.max(110, Math.min(460, cfgRes.settings.terminal_height || 210)));
+            setSidebarOpen(cfgRes.settings.sidebar_open ?? true);
+            setTerminalOpen(cfgRes.settings.terminal_open);
+            setChatOpen(cfgRes.settings.chat_open ?? true);
+            setMode(cfgRes.settings.mode);
+            setReasoningEffort(cfgRes.settings.reasoning_effort);
+          }
+        } catch {
+          // Usar defaults si /api/settings aun no responde
+        }
+
         const list = await api.listProjects();
         if (!mounted) return;
         setProjects(list);
-        if (list.length > 0) {
-          await loadProjectWorkspace(list[0]);
+        let savedProjId: string | null = null;
+        try {
+          savedProjId = window.localStorage.getItem('graviqwen4.lastProjectId');
+        } catch {
+          // Ignorar si localStorage no esta disponible
+        }
+
+        if (savedProjId === '__scratch__' || list.length === 0) {
+          const scratch = await api.getScratchProject();
+          if (!mounted) return;
+          await loadProjectWorkspace(scratch);
         } else {
-          setProjectModalOpen(true);
+          const foundSaved = savedProjId ? list.find((p) => p.id === savedProjId) : undefined;
+          await loadProjectWorkspace(foundSaved ?? list[0]);
         }
       } catch (err) {
         if (mounted) {
@@ -178,6 +656,8 @@ export function App() {
     const sid = activeSession.id;
     let closedByEffect = false;
     let reconnectTimer: number | null = null;
+    let disconnectGraceTimer: number | null = null;
+    let lostConnectionDuringRun = false;
 
     function connectWs() {
       if (closedByEffect) return;
@@ -186,11 +666,54 @@ export function App() {
 
       ws.onopen = () => {
         if (closedByEffect) return;
+        if (disconnectGraceTimer !== null) {
+          window.clearTimeout(disconnectGraceTimer);
+          disconnectGraceTimer = null;
+        }
         setWsConnected(true);
-        void loadSessionDetail(sid);
+        const wasInterrupted = lostConnectionDuringRun;
+        lostConnectionDuringRun = false;
+        void loadSessionDetail(sid).then((detail) => {
+          if (closedByEffect) return;
+          if (detail.is_running) {
+            setSessionInterruptNote((prev) => (prev?.sessionId === sid ? null : prev));
+            return;
+          }
+          if (!wasInterrupted) return;
+          setRunStartedAt(null);
+          setStreamThinking('');
+          setStreamContent('');
+          setDraftingTools([]);
+          setLiveTools([]);
+          setSubagentStatus(null);
+          const notice =
+            'El backend se reinició o perdió la conexión durante la ejecución. Puedes pedirle que continúe.';
+          appendOutput(notice);
+          setSessionInterruptNote({ sessionId: sid, kind: 'disconnect', message: notice });
+        });
       };
       ws.onclose = () => {
         if (closedByEffect) return;
+        if (isRunningRef.current) {
+          lostConnectionDuringRun = true;
+          if (disconnectGraceTimer !== null) window.clearTimeout(disconnectGraceTimer);
+          disconnectGraceTimer = window.setTimeout(() => {
+            disconnectGraceTimer = null;
+            if (closedByEffect) return;
+            setIsRunning(false);
+            setRunStartedAt(null);
+            setStreamThinking('');
+            setStreamContent('');
+            setDraftingTools([]);
+            setLiveTools([]);
+            setSubagentStatus(null);
+            if (soundEnabledRef.current) playErrorTone();
+            const notice =
+              'Se perdió la conexión con el backend (servidor detenido o caído). Cuando vuelva a estar activo podrás pulsar Continuar.';
+            appendOutput(notice);
+            setSessionInterruptNote({ sessionId: sid, kind: 'disconnect', message: notice });
+          }, 2500);
+        }
         setWsConnected(false);
         if (wsRef.current === ws) wsRef.current = null;
         reconnectTimer = window.setTimeout(connectWs, 2000);
@@ -213,6 +736,7 @@ export function App() {
             setStreamContent('');
             setDraftingTools([]);
             setLiveTools([]);
+            if (ev.iteration) appendOutput(`Iteracion #${ev.iteration} iniciada`);
             break;
           case 'llm_phase':
             if (ev.phase) setRunPhase(ev.phase);
@@ -249,6 +773,7 @@ export function App() {
             if (ev.tool_call_id && ev.name) {
               const toolCallId = ev.tool_call_id;
               const name = ev.name;
+              appendOutput(`Herramienta: ${name}`);
               setLiveTools((prev) => [
                 ...prev,
                 {
@@ -270,6 +795,15 @@ export function App() {
                 ),
               );
             }
+            if (
+              activeProject &&
+              ev.name &&
+              ['write_file', 'edit_file', 'delete_file', 'run_command', 'delegate_subagent'].includes(
+                ev.name,
+              )
+            ) {
+              void refreshTree(activeProject.id, sid);
+            }
             break;
           case 'assistant_message':
             if (ev.message) {
@@ -286,8 +820,8 @@ export function App() {
               const d = ev.diff;
               setDiffs((prev) => [d, ...prev]);
               setRunPhase('waiting_approval');
-              setPanelOpen(true);
-              setRightTab('actions');
+              setChatOpen(true);
+              appendOutput(`Diff pendiente: ${d.rel_path}`);
               if (soundEnabledRef.current) playApprovalChime();
             }
             break;
@@ -298,16 +832,59 @@ export function App() {
                 const exists = prev.some((x) => x.id === d.id);
                 return exists ? prev.map((x) => (x.id === d.id ? d : x)) : [d, ...prev];
               });
+              appendOutput(`Diff aplicado: ${d.rel_path}`);
+              reloadCleanFileTabs([d.rel_path]);
               if (activeProject) {
-                void api.getProjectTree(activeProject.id).then((t) => setTree(t.entries));
+                void refreshTree(activeProject.id, sid);
               }
             }
             break;
           case 'diff_rejected':
             if (ev.diff_id) {
               setDiffs((prev) =>
-                prev.map((x) => (x.id === ev.diff_id ? { ...x, status: 'rejected' } : x)),
+                prev.map((x) =>
+                  x.id === ev.diff_id ? { ...x, status: 'rejected', review_status: 'rejected' } : x,
+                ),
               );
+            }
+            break;
+          case 'diff_reverted':
+            if (ev.diff) {
+              const rev = ev.diff;
+              setDiffs((prev) => prev.map((x) => (x.id === rev.id ? rev : x)));
+              reloadCleanFileTabs([rev.rel_path]);
+              if (activeProject) {
+                void refreshTree(activeProject.id, sid);
+                void refreshGit(activeProject.id);
+              }
+            }
+            break;
+          case 'diffs_reviewed':
+            if (Array.isArray(ev.diffs) && ev.diffs.length > 0) {
+              const byId = new Map(ev.diffs.map((d) => [d.id, d]));
+              setDiffs((prev) => prev.map((x) => byId.get(x.id) ?? x));
+              if (ev.decision === 'reject') {
+                reloadCleanFileTabs(ev.diffs.map((d) => d.rel_path));
+                if (activeProject) {
+                  void refreshTree(activeProject.id, sid);
+                  void refreshGit(activeProject.id);
+                }
+              }
+            }
+            break;
+          case 'checkpoint_restored':
+            if (Array.isArray(ev.reverted_paths) && ev.reverted_paths.length > 0) {
+              reloadCleanFileTabs(ev.reverted_paths);
+              if (activeProject) {
+                void refreshTree(activeProject.id, sid);
+                void refreshGit(activeProject.id);
+              }
+            }
+            if (ev.restore_chat) {
+              void loadSessionDetail(sid);
+            } else if (Array.isArray(ev.diffs) && ev.diffs.length > 0) {
+              const byId = new Map(ev.diffs.map((d) => [d.id, d]));
+              setDiffs((prev) => prev.map((x) => byId.get(x.id) ?? x));
             }
             break;
           case 'command_approval_required':
@@ -315,21 +892,60 @@ export function App() {
               const cmd = ev.approval;
               setCommands((prev) => [cmd, ...prev]);
               setRunPhase('waiting_approval');
-              setPanelOpen(true);
-              setRightTab('actions');
+              setChatOpen(true);
+              appendOutput(`Comando pendiente de aprobacion: ${cmd.command}`);
               if (soundEnabledRef.current) playApprovalChime();
             }
             break;
           case 'command_auto_approved':
+          case 'command_executing':
             if (ev.approval) {
               const cmd = ev.approval;
-              setCommands((prev) => [cmd, ...prev]);
+              setCommands((prev) => {
+                const exists = prev.some((x) => x.id === cmd.id);
+                return exists ? prev.map((x) => (x.id === cmd.id ? cmd : x)) : [cmd, ...prev];
+              });
+              if (ev.type === 'command_executing') {
+                setRunPhase('tool_exec');
+              }
+            }
+            break;
+          case 'command_output':
+            if (ev.approval_id && ev.chunk) {
+              const aid = ev.approval_id;
+              const chunkText = ev.chunk;
+              const streamName = ev.stream === 'stderr' ? 'stderr' : 'stdout';
+              setCommands((prev) =>
+                prev.map((x) =>
+                  x.id === aid
+                    ? { ...x, [streamName]: `${x[streamName] ?? ''}${chunkText}` }
+                    : x,
+                ),
+              );
+              const trimmed = chunkText.trimEnd();
+              if (trimmed) appendOutput(trimmed);
             }
             break;
           case 'command_finished':
             if (ev.approval) {
               const cmd = ev.approval;
               setCommands((prev) => prev.map((x) => (x.id === cmd.id ? cmd : x)));
+              setTerminalEntries((prev) => [
+                ...prev.slice(-99),
+                {
+                  id: cmd.id,
+                  command: cmd.command,
+                  cwd: cmd.cwd_rel,
+                  exit_code: cmd.exit_code ?? -1,
+                  stdout: cmd.stdout ?? '',
+                  stderr: cmd.stderr ?? '',
+                  timestamp: cmd.resolved_at ?? cmd.created_at,
+                  source: 'agent',
+                },
+              ]);
+              if (activeProject) {
+                void refreshTree(activeProject.id, sid);
+              }
             }
             break;
           case 'command_rejected':
@@ -343,49 +959,123 @@ export function App() {
             if (ev.artifact) {
               const art = ev.artifact;
               setArtifacts((prev) => [art, ...prev]);
+              appendOutput(`Artefacto guardado: ${art.filename}`);
+              // Si el artefacto se guardo tambien en el proyecto, abrirlo como archivo y refrescar arbol
+              if (ev.project_path && activeProject) {
+                void refreshTree(activeProject.id, sid);
+                void handleSelectFileRef.current(ev.project_path);
+              }
+            }
+            break;
+          case 'subagent_started':
+            setSubagentStatus({ role: ev.role || 'Subagente', mode: ev.mode || 'readonly' });
+            appendOutput(`Subagente iniciado: ${ev.role ?? 'Subagente'} (${ev.mode ?? 'readonly'})`);
+            break;
+          case 'subagent_step':
+            setSubagentStatus((prev) => ({
+              role: ev.role || prev?.role || 'Subagente',
+              mode: prev?.mode || 'readonly',
+              step: ev.step,
+              max_steps: ev.max_steps,
+            }));
+            break;
+          case 'subagent_finished':
+            setSubagentStatus(null);
+            appendOutput(`Subagente finalizado: ${ev.role ?? 'Subagente'}`);
+            break;
+          case 'task_steps_updated':
+            if (Array.isArray(ev.steps)) {
+              setLiveTaskSteps(ev.steps);
+            }
+            break;
+          case 'user_question_required':
+            if (ev.question) {
+              setPendingQuestion(ev.question);
+              setRunPhase('waiting_approval');
+              setChatOpen(true);
+              if (soundEnabledRef.current) playApprovalChime();
+            }
+            break;
+          case 'user_question_resolved':
+            if (!ev.question_id || pendingQuestion?.id === ev.question_id) {
+              setPendingQuestion(null);
+              setRunPhase('thinking');
             }
             break;
           case 'run_finished':
+            lostConnectionDuringRun = false;
+            setPendingQuestion(null);
             if (ev.reason === 'max_iterations') {
-              setErrorMsg(
-                'El agente alcanzo el limite de iteraciones del turno y se detuvo automaticamente. Puedes pedirle que continue desde aqui.',
-              );
+              setSessionInterruptNote({
+                sessionId: sid,
+                kind: 'max_iterations',
+                message:
+                  'Se alcanzo el limite de iteraciones del turno y quedo trabajo o resumen pendiente. Haz clic en Continuar para retomarlo.',
+              });
               if (soundEnabledRef.current) playErrorTone();
             } else if (ev.reason === 'loop_detected') {
-              setErrorMsg(
-                'Se detuvo automaticamente un bucle repetitivo de herramientas para evitar llamadas duplicadas.',
-              );
+              setSessionInterruptNote({
+                sessionId: sid,
+                kind: 'error',
+                message:
+                  'Se detuvo automaticamente un bucle repetitivo de herramientas para evitar llamadas duplicadas.',
+              });
               if (soundEnabledRef.current) playErrorTone();
             } else if (soundEnabledRef.current) {
               playDoneChime();
             }
+            appendOutput(`Turno finalizado (${ev.reason ?? 'completed'})`);
             setIsRunning(false);
             setRunStartedAt(null);
             setStreamThinking('');
             setStreamContent('');
             setDraftingTools([]);
             setLiveTools([]);
+            setSubagentStatus(null);
+            if (activeProject) {
+              void refreshTree(activeProject.id, sid);
+            }
             void loadSessionDetail(sid);
             void refreshTelemetry();
             break;
           case 'run_cancelled':
+            lostConnectionDuringRun = false;
+            setPendingQuestion(null);
+            appendOutput('Turno cancelado por el usuario');
             setIsRunning(false);
             setRunStartedAt(null);
             setStreamThinking('');
             setStreamContent('');
             setDraftingTools([]);
             setLiveTools([]);
+            setSubagentStatus(null);
+            if (activeProject) {
+              void refreshTree(activeProject.id, sid);
+            }
             void loadSessionDetail(sid);
             void refreshTelemetry();
             break;
-          case 'error':
+          case 'error': {
+            lostConnectionDuringRun = false;
+            setPendingQuestion(null);
             if (soundEnabledRef.current) playErrorTone();
+            const errDetail = ev.detail ?? 'Error en la ejecucion del agente';
+            appendOutput(`ERROR: ${errDetail}`);
             setIsRunning(false);
             setRunStartedAt(null);
             setDraftingTools([]);
-            setErrorMsg(ev.detail ?? 'Error en la ejecucion del agente');
+            setLiveTools([]);
+            setSubagentStatus(null);
+            if (ev.message) {
+              const savedErr = ev.message;
+              setMessages((prev) => (prev.some((m) => m.id === savedErr.id) ? prev : [...prev, savedErr]));
+              setSessionInterruptNote(null);
+            } else {
+              setSessionInterruptNote({ sessionId: sid, kind: 'error', message: errDetail });
+            }
             void loadSessionDetail(sid);
             break;
+          }
           default:
             break;
         }
@@ -397,12 +1087,13 @@ export function App() {
     return () => {
       closedByEffect = true;
       if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+      if (disconnectGraceTimer !== null) window.clearTimeout(disconnectGraceTimer);
       if (wsRef.current) {
         wsRef.current.close();
         wsRef.current = null;
       }
     };
-  }, [activeSession?.id, activeProject, loadSessionDetail, refreshTelemetry]);
+  }, [activeSession?.id, activeProject, loadSessionDetail, refreshTelemetry, refreshTree, appendOutput]);
 
   async function handleOpenPath(rootPath: string) {
     const opened = await api.openProject(rootPath);
@@ -412,8 +1103,15 @@ export function App() {
   }
 
   async function handleSelectProject(projectId: string) {
+    if (projectId === '__scratch__') {
+      const scratch = await api.getScratchProject();
+      await loadProjectWorkspace(scratch);
+      return;
+    }
     const found = projects.find((p) => p.id === projectId);
-    if (found) await loadProjectWorkspace(found);
+    if (found) {
+      await loadProjectWorkspace(found);
+    }
   }
 
   async function handleCreateSession() {
@@ -427,13 +1125,426 @@ export function App() {
     await loadSessionDetail(created.id);
   }
 
-  async function handleSelectFile(path: string) {
+  async function handleDeleteSession(sessionId: string) {
+    const target = sessions.find((s) => s.id === sessionId);
+    const label = target?.title ?? sessionId;
+    const ok = window.confirm(
+      `¿Eliminar la sesion "${label}"?\n\nSe borraran tambien sus mensajes, diffs y artefactos. Esta accion no se puede deshacer.`,
+    );
+    if (!ok) return;
+    try {
+      await api.deleteSession(sessionId);
+      const remaining = sessions.filter((s) => s.id !== sessionId);
+      setSessions(remaining);
+      if (activeSession?.id === sessionId) {
+        if (remaining.length > 0) {
+          await loadSessionDetail(remaining[0].id);
+        } else {
+          setActiveSession(null);
+          setMessages([]);
+          setDiffs([]);
+          setCommands([]);
+          setArtifacts([]);
+          setIsRunning(false);
+        }
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'No se pudo eliminar la sesion');
+    }
+  }
+
+  async function handleRenameSession(sessionId: string, title: string) {
+    const clean = title.trim();
+    if (!clean) return;
+    try {
+      const updated = await api.renameSession(sessionId, clean);
+      setSessions((prev) => prev.map((s) => (s.id === sessionId ? updated : s)));
+      setActiveSession((prev) => (prev?.id === sessionId ? updated : prev));
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'No se pudo renombrar la sesion');
+    }
+  }
+
+  async function handleExportSession(sessionId: string) {
+    try {
+      const res = await api.exportSessionMarkdown(sessionId);
+      const safeName = (res.title || 'sesion')
+        .toLowerCase()
+        .replace(/[^a-z0-9-_]+/g, '-')
+        .replace(/^-+|-+$/g, '') || 'sesion';
+      const blob = new Blob([res.markdown], { type: 'text/markdown;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${safeName}.md`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      appendOutput(`Sesion exportada a Markdown: ${safeName}.md`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'No se pudo exportar la sesion');
+    }
+  }
+
+  async function handleToggleDir(dirPath: string) {
     if (!activeProject) return;
-    setSelectedFilePath(path);
-    const res = await api.readProjectFile(activeProject.id, path);
-    setViewer({ kind: 'file', path: res.path, content: res.content });
-    setPanelOpen(true);
-    setRightTab('viewer');
+    const scratchSid = activeProject.is_scratch ? (activeSession?.id ?? null) : null;
+    const willExpand = !expandedDirs[dirPath];
+    setExpandedDirs((prev) => ({ ...prev, [dirPath]: willExpand }));
+    if (willExpand && !treeByDir[dirPath]) {
+      setLoadingDirs((prev) => ({ ...prev, [dirPath]: true }));
+      try {
+        const res = await api.getProjectTree(activeProject.id, dirPath, scratchSid);
+        setTreeByDir((prev) => ({ ...prev, [dirPath]: res.entries }));
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : `No se pudo abrir la carpeta: ${dirPath}`);
+      } finally {
+        setLoadingDirs((prev) => {
+          const copy = { ...prev };
+          delete copy[dirPath];
+          return copy;
+        });
+      }
+    }
+  }
+
+  /**
+   * Expande en cascada todas las carpetas ancestro de `relPath` (de la raiz hacia
+   * el directorio padre), cargando el arbol de las que aun no se han abierto.
+   * Se usa al abrir un archivo desde busqueda para que el explorador muestre
+   * el archivo visible y se pueda hacer focus sobre el.
+   */
+  async function handleRevealPath(relPath: string) {
+    if (!activeProject) return;
+    const normalized = relPath.replace(/\\/g, '/');
+    const lastSlash = normalized.lastIndexOf('/');
+    if (lastSlash < 0) return; // archivo en la raiz: no hay carpetas que expandir
+    const ancestors: string[] = [];
+    let dir = normalized.slice(0, lastSlash);
+    while (dir.length > 0) {
+      ancestors.unshift(dir);
+      const idx = dir.lastIndexOf('/');
+      dir = idx >= 0 ? dir.slice(0, idx) : '';
+    }
+    for (const ancestor of ancestors) {
+      if (!expandedDirsRef.current[ancestor]) {
+        await handleToggleDir(ancestor);
+      }
+    }
+  }
+
+  async function handleSelectFile(path: string, line?: number) {
+    if (!activeProject) return;
+    const scratchSessionId = activeProject.is_scratch ? (activeSession?.id ?? null) : null;
+    try {
+      let res: { path: string; kind?: 'text' | 'image' | 'video' | 'audio' | 'pdf' | 'binary'; content: string };
+      try {
+        res = await api.readProjectFile(activeProject.id, path, scratchSessionId);
+      } catch {
+        const resolved = await api.resolveProjectFile(activeProject.id, path, scratchSessionId);
+        res = await api.readProjectFile(activeProject.id, resolved.path, scratchSessionId);
+      }
+      const tabId = `file:${res.path}`;
+      // Asegurar que los archivos de texto sean editables incluso si el backend no devuelve kind
+      // o devuelve un valor inesperado. Solo marcar como no-texto si es explícitamente binario/multimedia.
+      const fKind = res.kind && ['image', 'video', 'audio', 'pdf', 'binary'].includes(res.kind)
+        ? res.kind
+        : 'text';
+      const rawUrl =
+        fKind === 'image' || fKind === 'video' || fKind === 'audio' || fKind === 'pdf'
+          ? api.buildRawFileUrl(activeProject.id, res.path, scratchSessionId)
+          : undefined;
+
+      setSelectedFilePath(res.path);
+      setOpenTabs((prev) => {
+        const idx = prev.findIndex((t) => t.id === tabId);
+        if (idx >= 0) {
+          const copy = [...prev];
+          const existing = copy[idx];
+          if (existing.kind === 'file') {
+            const isDirty = existing.content !== existing.savedContent;
+            const newScrollNonce = (existing.scrollNonce ?? 0) + 1;
+            copy[idx] = {
+              ...existing,
+              fileKind: fKind,
+              rawUrl,
+              line,
+              scrollNonce: newScrollNonce,
+              ...(isDirty ? {} : { content: res.content, savedContent: res.content }),
+            };
+          }
+          return copy;
+        }
+        return [
+          ...prev,
+          {
+            id: tabId,
+            kind: 'file',
+            path: res.path,
+            fileKind: fKind,
+            content: res.content,
+            savedContent: res.content,
+            rawUrl,
+            line,
+            scrollNonce: 1,
+          },
+        ];
+      });
+      setActiveTabId(tabId);
+      // Reveal en el explorador: expandir carpetas ancestro y hacer focus al archivo.
+      void handleRevealPath(res.path);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : `No se pudo abrir el archivo: ${path}`);
+    }
+  }
+  handleSelectFileRef.current = handleSelectFile;
+
+  function handleSelectArtifact(art: Artifact) {
+    const tabId = `artifact:${art.id}`;
+    setOpenTabs((prev) => {
+      if (prev.some((t) => t.id === tabId)) return prev;
+      return [...prev, { id: tabId, kind: 'artifact', artifact: art }];
+    });
+    setActiveTabId(tabId);
+  }
+
+  function handleCloseTab(tabId: string) {
+    setOpenTabs((prev) => {
+      const idx = prev.findIndex((t) => t.id === tabId);
+      const next = prev.filter((t) => t.id !== tabId);
+      if (activeTabId === tabId) {
+        const fallback = next[Math.min(idx, next.length - 1)] ?? null;
+        setActiveTabId(fallback?.id ?? null);
+        setSelectedFilePath(fallback?.kind === 'file' ? fallback.path : null);
+      }
+      return next;
+    });
+  }
+
+  function handleCloseOtherTabs(tabId: string) {
+    setOpenTabs((prev) => {
+      const tabToKeep = prev.find((t) => t.id === tabId);
+      const next = tabToKeep ? [tabToKeep] : [];
+      setActiveTabId(tabId);
+      setSelectedFilePath(tabToKeep?.kind === 'file' ? tabToKeep.path : null);
+      return next;
+    });
+  }
+
+  function handleCloseTabsToRight(tabId: string) {
+    setOpenTabs((prev) => {
+      const idx = prev.findIndex((t) => t.id === tabId);
+      if (idx === -1) return prev;
+      const next = prev.slice(0, idx + 1);
+      setActiveTabId(tabId);
+      const tab = next[next.length - 1];
+      setSelectedFilePath(tab?.kind === 'file' ? tab.path : null);
+      return next;
+    });
+  }
+
+  function handleCloseAllTabs() {
+    setOpenTabs([]);
+    setActiveTabId(null);
+    setSelectedFilePath(null);
+  }
+
+  function handleCloseSavedTabs() {
+    setOpenTabs((prev) => {
+      const next = prev.filter((t) => {
+        if (t.kind !== 'file' || t.fileKind !== 'text') return true;
+        return t.content !== t.savedContent;
+      });
+      if (activeTabId && !next.find((t) => t.id === activeTabId)) {
+        const fallback = next[next.length - 1] ?? null;
+        setActiveTabId(fallback?.id ?? null);
+        setSelectedFilePath(fallback?.kind === 'file' ? fallback.path : null);
+      }
+      return next;
+    });
+  }
+
+  const handleChangeTabContent = useCallback((tabId: string, content: string) => {
+    setOpenTabs((prev) =>
+      prev.map((t) => (t.id === tabId && t.kind === 'file' ? { ...t, content } : t)),
+    );
+  }, []);
+
+  const handleUpdateTabCursor = useCallback(
+    (tabId: string, cursorOffset: number, selectionLen = 0) => {
+      setOpenTabs((prev) => {
+        const target = prev.find((t) => t.id === tabId);
+        if (
+          !target ||
+          target.kind !== 'file' ||
+          (target.cursorOffset === cursorOffset && (target.selectionLen ?? 0) === selectionLen)
+        ) {
+          return prev;
+        }
+        return prev.map((t) =>
+          t.id === tabId && t.kind === 'file' ? { ...t, cursorOffset, selectionLen } : t,
+        );
+      });
+    },
+    [],
+  );
+
+  const handleUpdateTabScroll = useCallback((tabId: string, scrollTop: number) => {
+    setOpenTabs((prev) =>
+      prev.map((t) => (t.id === tabId && t.kind === 'file' ? { ...t, scrollTop } : t)),
+    );
+  }, []);
+
+  async function handleSaveFileTab(tabId: string) {
+    if (!activeProject) return;
+    const tab = openTabs.find((t) => t.id === tabId);
+    if (!tab || tab.kind !== 'file' || tab.fileKind !== 'text') return;
+    const scratchSessionId = activeProject.is_scratch ? (activeSession?.id ?? null) : null;
+    try {
+      await api.writeProjectFile(activeProject.id, tab.path, tab.content, scratchSessionId);
+      setOpenTabs((prev) =>
+        prev.map((t) =>
+          t.id === tabId && t.kind === 'file' ? { ...t, savedContent: t.content } : t,
+        ),
+      );
+      appendOutput(`Archivo guardado: ${tab.path}`);
+      void refreshGit(activeProject.id);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : `No se pudo guardar ${tab.path}`);
+    }
+  }
+
+  function handleOpenModifiedFileDiff(relPath: string, diffTextOverride?: string) {
+    const matching = diffs
+      .filter(
+        (d) =>
+          d.rel_path === relPath &&
+          d.status !== 'rejected' &&
+          d.status !== 'reverted',
+      )
+      .slice()
+      .reverse();
+
+    const combinedText =
+      diffTextOverride ??
+      (matching.length > 0 ? matching.map((d) => d.diff_text).join('\n\n') : '');
+
+    if (!combinedText) {
+      void handleOpenGitDiff(relPath);
+      return;
+    }
+
+    const hasUnreviewed = matching.some(
+      (d) => d.review_status === 'unreviewed' || d.status === 'pending',
+    );
+    const tabId = `diff:${relPath}`;
+    const nextTab: EditorTab = {
+      id: tabId,
+      kind: 'diff',
+      path: relPath,
+      status: hasUnreviewed ? 'Por revisar' : 'Aceptado',
+      diffText: combinedText,
+    };
+
+    setOpenTabs((prev) => {
+      const idx = prev.findIndex((t) => t.id === tabId);
+      if (idx >= 0) {
+        const copy = [...prev];
+        copy[idx] = nextTab;
+        return copy;
+      }
+      return [...prev, nextTab];
+    });
+    setActiveTabId(tabId);
+  }
+
+  async function handleOpenGitDiff(path: string) {
+    if (!activeProject) return;
+    try {
+      const res = await api.getGitDiff(activeProject.id, path);
+      const tabId = `diff:${res.path}`;
+      setOpenTabs((prev) => {
+        const idx = prev.findIndex((t) => t.id === tabId);
+        const nextTab: EditorTab = {
+          id: tabId,
+          kind: 'diff',
+          path: res.path,
+          status: res.status,
+          diffText: res.diff_text,
+        };
+        if (idx >= 0) {
+          const copy = [...prev];
+          copy[idx] = nextTab;
+          return copy;
+        }
+        return [...prev, nextTab];
+      });
+      setActiveTabId(tabId);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : `No se pudo cargar diff de ${path}`);
+    }
+  }
+
+  async function handleCreateFsItem(path: string, isDir: boolean) {
+    if (!activeProject) return;
+    const scratchSid = activeProject.is_scratch ? (activeSession?.id ?? null) : null;
+    try {
+      const res = await api.createFsItem(activeProject.id, path, isDir, scratchSid);
+      await refreshTree(activeProject.id, scratchSid);
+      if (!activeProject.is_scratch) void refreshGit(activeProject.id);
+      if (!isDir) {
+        await handleSelectFile(res.path);
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : `No se pudo crear ${path}`);
+    }
+  }
+
+  async function handleRenameFsItem(oldPath: string, newPath: string) {
+    if (!activeProject) return;
+    const scratchSid = activeProject.is_scratch ? (activeSession?.id ?? null) : null;
+    try {
+      const res = await api.renameFsItem(activeProject.id, oldPath, newPath, scratchSid);
+      setOpenTabs((prev) =>
+        prev.map((t) =>
+          t.kind === 'file' && t.path === oldPath
+            ? { ...t, id: `file:${res.path}`, path: res.path }
+            : t,
+        ),
+      );
+      await refreshTree(activeProject.id, scratchSid);
+      if (!activeProject.is_scratch) void refreshGit(activeProject.id);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : `No se pudo renombrar ${oldPath}`);
+    }
+  }
+
+  async function handleCopyFsItem(srcPath: string, dstPath: string) {
+    if (!activeProject) return;
+    const scratchSid = activeProject.is_scratch ? (activeSession?.id ?? null) : null;
+    try {
+      await api.copyFsItem(activeProject.id, srcPath, dstPath, scratchSid);
+      await refreshTree(activeProject.id, scratchSid);
+      if (!activeProject.is_scratch) void refreshGit(activeProject.id);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : `No se pudo copiar ${srcPath}`);
+    }
+  }
+
+  async function handleDeleteFsItem(path: string) {
+    if (!activeProject) return;
+    const scratchSid = activeProject.is_scratch ? (activeSession?.id ?? null) : null;
+    try {
+      await api.deleteFsItem(activeProject.id, path, scratchSid);
+      setOpenTabs((prev) =>
+        prev.filter((t) => !(t.kind === 'file' && (t.path === path || t.path.startsWith(`${path}/`)))),
+      );
+      await refreshTree(activeProject.id, scratchSid);
+      if (!activeProject.is_scratch) void refreshGit(activeProject.id);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : `No se pudo eliminar ${path}`);
+    }
   }
 
   async function handleUploadFiles(files: File[]) {
@@ -444,7 +1555,7 @@ export function App() {
       const uploaded: Attachment[] = [];
       for (const f of files) {
         const att = await api.uploadMedia(activeProject.id, f, {
-          keepOriginal: keepOriginalImage,
+          keepOriginal: uiSettings.keep_original_image,
         });
         uploaded.push(att);
       }
@@ -456,6 +1567,43 @@ export function App() {
     }
   }
 
+  async function handlePreviewAttachment(
+    attachmentId: string,
+    filename?: string,
+    kind?: 'image' | 'video' | 'pdf',
+  ) {
+    try {
+      let resolvedName = filename;
+      let resolvedKind = kind;
+      if (!resolvedName || !resolvedKind) {
+        const info = await api.getAttachmentInfo(attachmentId);
+        resolvedName = info.original_filename;
+        resolvedKind = info.kind;
+      }
+      const tabId = `attachment:${attachmentId}`;
+      const fKind = resolvedKind === 'pdf' ? 'pdf' : resolvedKind === 'video' ? 'video' : 'image';
+      const rawUrl = api.buildAttachmentRawUrl(attachmentId);
+      setOpenTabs((prev) => {
+        if (prev.some((t) => t.id === tabId)) return prev;
+        return [
+          ...prev,
+          {
+            id: tabId,
+            kind: 'file',
+            path: resolvedName || `Adjunto_${attachmentId.slice(0, 6)}`,
+            fileKind: fKind,
+            content: '',
+            savedContent: '',
+            rawUrl,
+          },
+        ];
+      });
+      setActiveTabId(tabId);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'No se pudo previsualizar el adjunto');
+    }
+  }
+
   function handleSendMessage(content: string) {
     if (!activeSession || !wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
       setErrorMsg('WebSocket no conectado. Verifica que el backend FastAPI este corriendo.');
@@ -463,6 +1611,7 @@ export function App() {
     }
     unlockAudio();
     setErrorMsg(null);
+    setSessionInterruptNote(null);
     setIsRunning(true);
     setRunPhase('prefill');
     setRunStartedAt(Date.now());
@@ -474,15 +1623,33 @@ export function App() {
     const attachmentIds = pendingAttachments.map((a) => a.id);
     setPendingAttachments([]);
 
+    const openFilePaths = openTabs
+      .filter((t): t is EditorTab & { kind: 'file' } => t.kind === 'file')
+      .map((t) => t.path)
+      .slice(0, 12);
+    const activeEditorPath =
+      activeTab?.kind === 'file' || activeTab?.kind === 'diff' ? activeTab.path : null;
+    const editorContext =
+      activeEditorPath || openFilePaths.length > 0
+        ? {
+            active_file: activeEditorPath,
+            cursor_line: activeTab?.kind === 'file' && editorCursor ? editorCursor.line : null,
+            cursor_col: activeTab?.kind === 'file' && editorCursor ? editorCursor.col : null,
+            open_files: openFilePaths,
+          }
+        : null;
+
     wsRef.current.send(
       JSON.stringify({
         action: 'start_turn',
         content,
         mode,
         reasoning_effort: reasoningEffort,
-        diff_policy: diffPolicy,
-        auto_approve_readonly_cmds: autoApproveReadonly,
+        diff_policy: uiSettings.diff_policy,
+        auto_approve_readonly_cmds: uiSettings.auto_approve_readonly_cmds,
+        command_policy: uiSettings.command_policy,
         attachments: attachmentIds,
+        ...(editorContext ? { editor_context: editorContext } : {}),
       }),
     );
   }
@@ -503,7 +1670,7 @@ export function App() {
         const updated = res.diff;
         setDiffs((prev) => prev.map((d) => (d.id === diffId ? updated : d)));
         if (updated.status === 'approved' && activeProject) {
-          void api.getProjectTree(activeProject.id).then((t) => setTree(t.entries));
+          void refreshTree(activeProject.id);
         }
       }
     } catch (err) {
@@ -515,39 +1682,374 @@ export function App() {
     try {
       const res = await api.revertDiff(diffId);
       setDiffs((prev) => prev.map((d) => (d.id === diffId ? res.diff : d)));
+      reloadCleanFileTabs([res.diff.rel_path]);
       if (activeProject) {
-        const t = await api.getProjectTree(activeProject.id);
-        setTree(t.entries);
+        await refreshTree(activeProject.id);
+        await refreshGit(activeProject.id);
       }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'No se pudo revertir el diff');
     }
   }
 
-  async function handleDecideCommand(approvalId: string, decision: DecisionType) {
+  async function handleReviewFiles(decision: ReviewDecision, relPath?: string) {
+    if (!activeSession) return;
     try {
-      const res = await api.decideCommand(approvalId, decision);
+      const res = await api.reviewSessionDiffs(activeSession.id, decision, relPath);
+      if (res.diffs.length > 0) {
+        const byId = new Map(res.diffs.map((d) => [d.id, d]));
+        setDiffs((prev) => prev.map((d) => byId.get(d.id) ?? d));
+        const affectedPaths = new Set(res.diffs.map((d) => d.rel_path));
+        const nextStatus = decision === 'accept' ? 'Aceptado' : 'Revertido';
+        setOpenTabs((prev) =>
+          prev.map((t) =>
+            t.kind === 'diff' && affectedPaths.has(t.path) ? { ...t, status: nextStatus } : t,
+          ),
+        );
+      }
+      if (decision === 'reject' && activeProject) {
+        await Promise.all([refreshTree(activeProject.id), refreshGit(activeProject.id)]);
+        const revertedPaths = Array.from(new Set(res.diffs.map((d) => d.rel_path)));
+        reloadCleanFileTabs(revertedPaths);
+        appendOutput(
+          revertedPaths.length === 1
+            ? `Cambios revertidos: ${revertedPaths[0]}`
+            : `Cambios revertidos en ${revertedPaths.length} archivos`,
+        );
+      } else if (decision === 'accept') {
+        appendOutput(
+          relPath ? `Cambios aceptados: ${relPath}` : 'Todos los cambios de archivos aceptados',
+        );
+      }
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : 'No se pudo completar la revision de cambios',
+      );
+    }
+  }
+
+  async function handleRevertLastTurn() {
+    if (!activeSession) return;
+    try {
+      const res = await api.revertLastTurnDiffs(activeSession.id);
+      if (res.diffs.length > 0) {
+        const byId = new Map(res.diffs.map((d) => [d.id, d]));
+        setDiffs((prev) => prev.map((d) => byId.get(d.id) ?? d));
+        const revertedPaths = Array.from(new Set(res.diffs.map((d) => d.rel_path)));
+        setOpenTabs((prev) =>
+          prev.map((t) =>
+            t.kind === 'diff' && revertedPaths.includes(t.path)
+              ? { ...t, status: 'Revertido' }
+              : t,
+          ),
+        );
+        if (activeProject) {
+          await Promise.all([refreshTree(activeProject.id), refreshGit(activeProject.id)]);
+        }
+        reloadCleanFileTabs(revertedPaths);
+        appendOutput(`Turno deshecho: ${res.reverted_count} cambio(s) revertido(s)`);
+      } else {
+        appendOutput('No hay cambios aplicables en el ultimo turno para deshacer.');
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'No se pudo deshacer el ultimo turno');
+    }
+  }
+
+  async function handleRestoreCheckpoint(messageId: string, restoreChat: boolean) {
+    if (!activeSession) return;
+    try {
+      const res = await api.restoreCheckpoint(activeSession.id, messageId, restoreChat);
+      if (res.reverted_paths.length > 0) {
+        const revertedSet = new Set(res.reverted_paths);
+        setOpenTabs((prev) =>
+          prev.map((t) =>
+            t.kind === 'diff' && revertedSet.has(t.path) ? { ...t, status: 'Revertido' } : t,
+          ),
+        );
+        if (activeProject) {
+          await Promise.all([
+            refreshTree(activeProject.id, activeProject.is_scratch ? activeSession.id : null),
+            refreshGit(activeProject.id),
+          ]);
+        }
+        reloadCleanFileTabs(res.reverted_paths);
+      }
+      if (res.restore_chat) {
+        setSessionInterruptNote(null);
+        await loadSessionDetail(activeSession.id);
+        if (res.restored_prompt) {
+          setChatInsertReq({ text: res.restored_prompt, nonce: Date.now(), replace: true });
+        }
+        appendOutput(
+          `Checkpoint restaurado (chat + ${res.reverted_count} cambio(s) de archivo revertido(s))`,
+        );
+      } else {
+        if (res.diffs.length > 0) {
+          const byId = new Map(res.diffs.map((d) => [d.id, d]));
+          setDiffs((prev) => prev.map((d) => byId.get(d.id) ?? d));
+        }
+        appendOutput(
+          `Archivos revertidos al checkpoint (${res.reverted_count} cambio(s) en ${res.reverted_paths.length} archivo(s))`,
+        );
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'No se pudo restaurar el checkpoint');
+    }
+  }
+
+  async function handleActivateModel(modelPath: string, opts?: { enableVision?: boolean }) {
+    setActivatingModelPath(modelPath);
+    try {
+      const res = await api.activateModel(modelPath, opts);
+      appendOutput(
+        `Modelo activo cambiado a: ${res.active_model_name} (ctx=${res.ctx_size}, ncmoe=${res.n_cpu_moe}, vision=${res.supports_vision ? 'on' : 'off'})`,
+      );
+      await Promise.all([refreshModels(), refreshTelemetry()]);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'No se pudo cambiar el modelo');
+    } finally {
+      setActivatingModelPath(null);
+    }
+  }
+
+  async function handleDecideCommand(
+    approvalId: string,
+    decision: DecisionType,
+    alwaysAllowPrefix?: string,
+  ) {
+    try {
+      const res = await api.decideCommand(approvalId, decision, alwaysAllowPrefix);
+      if (res.updated_settings) {
+        setUiSettings(res.updated_settings);
+      }
       if (res.approval) {
         const updated = res.approval;
         setCommands((prev) => prev.map((c) => (c.id === approvalId ? updated : c)));
+      } else if (res.resolved_live) {
+        setCommands((prev) =>
+          prev.map((c) =>
+            c.id === approvalId
+              ? { ...c, status: decision === 'approve' ? 'approved' : 'rejected' }
+              : c,
+          ),
+        );
+        if (decision === 'approve') setRunPhase('tool_exec');
       }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'No se pudo ejecutar o rechazar el comando');
     }
   }
 
-  let currentContextTokens = 0;
-  for (let i = messages.length - 1; i >= 0; i -= 1) {
-    const pt = messages[i]?.usage?.prompt_tokens;
-    if (typeof pt === 'number' && pt > 0) {
-      currentContextTokens = pt;
-      break;
-    }
-  }
+  const activeTab = useMemo(
+    () => openTabs.find((t) => t.id === activeTabId) ?? openTabs[openTabs.length - 1] ?? null,
+    [openTabs, activeTabId],
+  );
 
-  const pendingCount =
-    diffs.filter((d) => d.status === 'pending').length +
-    commands.filter((c) => c.status === 'pending').length;
+  const editorCursor = useMemo(() => {
+    if (!activeTab || activeTab.kind !== 'file' || activeTab.fileKind !== 'text') {
+      return null;
+    }
+    const text = activeTab.content;
+    const offset = Math.max(0, Math.min(activeTab.cursorOffset ?? 0, text.length));
+    let line = 1;
+    let lastNl = -1;
+    for (let i = 0; i < offset; i += 1) {
+      if (text.charCodeAt(i) === 10) {
+        line += 1;
+        lastNl = i;
+      }
+    }
+    return {
+      line,
+      col: offset - lastNl,
+      selected: activeTab.selectionLen ?? 0,
+    };
+  }, [activeTab]);
+
+  const currentContextTokens = useMemo(() => {
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const pt = messages[i]?.usage?.prompt_tokens;
+      if (typeof pt === 'number' && pt > 0) {
+        return pt;
+      }
+    }
+    return 0;
+  }, [messages]);
+
+  const pendingCommands = useMemo(
+    () => commands.filter((c) => c.status === 'pending'),
+    [commands],
+  );
+  const pendingDiffs = useMemo(
+    () => diffs.filter((d) => d.status === 'pending'),
+    [diffs],
+  );
+  const pendingCount = pendingDiffs.length + pendingCommands.length;
+
+  const interruptedNotice = useMemo(
+    () =>
+      sessionInterruptNote && sessionInterruptNote.sessionId === activeSession?.id
+        ? { kind: sessionInterruptNote.kind, message: sessionInterruptNote.message }
+        : null,
+    [sessionInterruptNote, activeSession?.id],
+  );
+
+  // Callbacks estables para que React.memo en paneles hijos funcione sin invalidarse en cada render
+  const stableSelectProject = useEventCallback((id: string) => void handleSelectProject(id));
+  const stableOpenProjectModal = useCallback(() => setProjectModalOpen(true), []);
+  const stableToggleSidebar = useEventCallback(() => {
+    const next = !sidebarOpen;
+    setSidebarOpen(next);
+    void persistUiSettings({ sidebar_open: next });
+  });
+  const stableToggleTerminal = useEventCallback(() => {
+    const next = !terminalOpen;
+    setTerminalOpen(next);
+    void persistUiSettings({ terminal_open: next });
+  });
+  const stableToggleChat = useEventCallback(() => {
+    const next = !chatOpen;
+    setChatOpen(next);
+    void persistUiSettings({ chat_open: next });
+  });
+  const stableOpenApprovals = useCallback(() => {
+    setTerminalOpen(true);
+    setBottomTab('approvals');
+  }, []);
+  const stableOpenSettings = useCallback(() => setSettingsModalOpen(true), []);
+
+  const stableSelectFile = useEventCallback((path: string, line?: number) => {
+    void handleSelectFile(path, line);
+  });
+  const stableToggleDir = useEventCallback((dirPath: string) => {
+    void handleToggleDir(dirPath);
+  });
+  const stableCollapseAllDirs = useCallback(() => setExpandedDirs({}), []);
+  const stableRefreshTree = useEventCallback(() => {
+    if (activeProject) void refreshTree(activeProject.id);
+  });
+  const stableRefreshGit = useEventCallback(() => {
+    if (activeProject) void refreshGit(activeProject.id);
+  });
+  const stableOpenGitDiff = useEventCallback((path: string) => {
+    void handleOpenGitDiff(path);
+  });
+  const stableCreateFsItem = useEventCallback(handleCreateFsItem);
+  const stableRenameFsItem = useEventCallback(handleRenameFsItem);
+  const stableCopyFsItem = useEventCallback(handleCopyFsItem);
+  const stableDeleteFsItem = useEventCallback(handleDeleteFsItem);
+  const stableOpenInTerminal = useCallback((cwdRel: string) => {
+    setTerminalCwd(cwdRel || '.');
+    setOpenTerminalNonce((n) => n + 1);
+    setTerminalOpen(true);
+    setBottomTab('terminal');
+  }, []);
+  const stableAddToChat = useCallback((relPath: string) => {
+    setChatOpen(true);
+    setChatInsertReq({ text: `@${relPath}`, nonce: Date.now() });
+  }, []);
+  const stableFilesReplaced = useEventCallback((modifiedPaths: string[]) => {
+    if (activeProject) {
+      void refreshTree(activeProject.id);
+      void refreshGit(activeProject.id);
+    }
+    reloadCleanFileTabs(modifiedPaths);
+  });
+  const stableSelectSession = useEventCallback((sid: string) => {
+    void loadSessionDetail(sid);
+  });
+  const stableCreateSession = useEventCallback(() => {
+    void handleCreateSession();
+  });
+  const stableDeleteSession = useEventCallback((sid: string) => {
+    void handleDeleteSession(sid);
+  });
+  const stableRenameSession = useEventCallback((sid: string, title: string) =>
+    handleRenameSession(sid, title),
+  );
+  const stableExportSession = useEventCallback((sid: string) => handleExportSession(sid));
+  const stableSelectArtifact = useEventCallback(handleSelectArtifact);
+
+  const stableSelectTab = useEventCallback((tid: string) => {
+    setActiveTabId(tid);
+    const found = openTabs.find((t) => t.id === tid);
+    setSelectedFilePath(found?.kind === 'file' ? found.path : null);
+  });
+  const stableCloseTab = useEventCallback(handleCloseTab);
+  const stableCloseOtherTabs = useEventCallback(handleCloseOtherTabs);
+  const stableCloseTabsToRight = useEventCallback(handleCloseTabsToRight);
+  const stableCloseAllTabs = useEventCallback(handleCloseAllTabs);
+  const stableCloseSavedTabs = useEventCallback(handleCloseSavedTabs);
+  const stableSaveFileTab = useEventCallback(handleSaveFileTab);
+  const stableFindInProject = useCallback(() => setSidebarFocusSearchNonce(Date.now()), []);
+  const stableQuickOpen = useCallback(() => setQuickOpenVisible(true), []);
+
+  const stableCloseTerminal = useEventCallback(() => {
+    setTerminalOpen(false);
+    void persistUiSettings({ terminal_open: false });
+  });
+  const stableClearOutput = useCallback(() => setOutputLines([]), []);
+  const stableDecideDiff = useEventCallback(handleDecideDiff);
+  const stableRevertDiff = useEventCallback(handleRevertDiff);
+  const stableDecideCommand = useEventCallback(handleDecideCommand);
+  const stableAnswerQuestion = useEventCallback(
+    async (
+      questionId: string,
+      payload: { cancelled?: boolean; answers: QuestionAnswerPayload[] },
+    ) => {
+      try {
+        await api.answerUserQuestion(questionId, payload);
+        setPendingQuestion(null);
+        setRunPhase(payload.cancelled ? 'prefill' : 'thinking');
+      } catch (err) {
+        setErrorMsg(
+          err instanceof Error ? err.message : 'No se pudo enviar la respuesta de la consulta',
+        );
+      }
+    },
+  );
+
+  const stableChangeMode = useEventCallback((nextMode: AgentMode) => {
+    setMode(nextMode);
+    void persistUiSettings({ mode: nextMode });
+  });
+  const stableReviewFiles = useEventCallback(handleReviewFiles);
+  const stableRevertLastTurn = useEventCallback(handleRevertLastTurn);
+  const stableRestoreCheckpoint = useEventCallback(handleRestoreCheckpoint);
+  const stableDiffFileClick = useEventCallback((diff: DiffProposal) => {
+    if (diff.status === 'pending') {
+      setTerminalOpen(true);
+      setBottomTab('approvals');
+    } else {
+      handleOpenModifiedFileDiff(diff.rel_path);
+    }
+  });
+  const stableOpenPendingDiff = useEventCallback((relPath: string, combinedDiffText?: string) => {
+    handleOpenModifiedFileDiff(relPath, combinedDiffText);
+  });
+  const stableChangeReasoningEffort = useEventCallback((effort: ReasoningEffort) => {
+    setReasoningEffort(effort);
+    void persistUiSettings({ reasoning_effort: effort });
+  });
+  const stableActivateModel = useEventCallback(handleActivateModel);
+  const stableOpenModelManager = useEventCallback(() => {
+    void refreshModels();
+    setModelManagerLoaded(true);
+    setModelManagerOpen(true);
+  });
+  const stableUploadFiles = useEventCallback(handleUploadFiles);
+  const stablePreviewAttachment = useEventCallback(handlePreviewAttachment);
+  const stableRemoveAttachment = useCallback(
+    (id: string) => setPendingAttachments((prev) => prev.filter((a) => a.id !== id)),
+    [],
+  );
+  const stableSendMessage = useEventCallback(handleSendMessage);
+  const stableStopRun = useEventCallback(() => {
+    void handleStopRun();
+  });
+  const stableReportError = useCallback((msg: string) => setErrorMsg(msg), []);
+  const stableDismissError = useCallback(() => setErrorMsg(null), []);
 
   useEffect(() => {
     if (pendingCount > 0) {
@@ -555,106 +2057,247 @@ export function App() {
     } else if (isRunning) {
       document.title = 'Ejecutando... · GraviQwen 4';
     } else {
-      document.title = 'GraviQwen 4: Agente local';
+      document.title = 'GraviQwen 4 IDE';
     }
   }, [pendingCount, isRunning]);
 
-  function handleToggleSound() {
-    setSoundEnabled((prev) => {
-      const next = !prev;
-      if (next) {
-        unlockAudio();
-        playApprovalChime();
-      }
-      return next;
-    });
-  }
+  const scratchSessionId = activeProject?.is_scratch ? (activeSession?.id ?? null) : null;
+  const hasScratchFiles = Boolean(scratchSessionId && (treeByDir['.']?.length ?? 0) > 0);
+  const explorerHasFolder = Boolean(activeProject && (!activeProject.is_scratch || hasScratchFiles));
+  const scratchFolderName = scratchWorkspaceRoot
+    ? (scratchWorkspaceRoot.replace(/\\/g, '/').split('/').filter(Boolean).pop() ?? null)
+    : scratchSessionId
+      ? `session_${scratchSessionId}`
+      : null;
+  const explorerProjectName = activeProject?.is_scratch
+    ? (scratchFolderName ?? activeSession?.title ?? activeProject.name)
+    : (activeProject?.name ?? null);
+  const explorerProjectRootPath = activeProject?.is_scratch
+    ? (scratchWorkspaceRoot ??
+      (scratchFolderName && activeProject.root_path
+        ? `${activeProject.root_path}\\${scratchFolderName}`
+        : activeProject.root_path))
+    : (activeProject?.root_path ?? null);
 
   return (
     <div className="app-shell">
       <TopBar
         projects={projects}
         activeProject={activeProject}
-        onSelectProject={(id) => void handleSelectProject(id)}
-        onOpenProjectModal={() => setProjectModalOpen(true)}
-        mode={mode}
-        onChangeMode={setMode}
-        diffPolicy={diffPolicy}
-        onChangeDiffPolicy={setDiffPolicy}
-        panelOpen={panelOpen}
-        onTogglePanel={() => setPanelOpen((v) => !v)}
+        onSelectProject={stableSelectProject}
+        onOpenProjectModal={stableOpenProjectModal}
+        sidebarOpen={sidebarOpen}
+        onToggleSidebar={stableToggleSidebar}
+        terminalOpen={terminalOpen}
+        onToggleTerminal={stableToggleTerminal}
+        chatOpen={chatOpen}
+        onToggleChat={stableToggleChat}
         pendingCount={pendingCount}
-        soundEnabled={soundEnabled}
-        onToggleSound={handleToggleSound}
+        onOpenApprovals={stableOpenApprovals}
+        onOpenSettings={stableOpenSettings}
         telemetry={telemetry}
       />
 
-      <div className={`workspace-grid ${panelOpen ? '' : 'panel-collapsed'}`}>
-        <Sidebar
-          tree={tree}
-          selectedFilePath={selectedFilePath}
-          onSelectFile={(path) => void handleSelectFile(path)}
-          onRefreshTree={() => {
-            if (activeProject) {
-              void api.getProjectTree(activeProject.id).then((t) => setTree(t.entries));
-            }
-          }}
-          sessions={sessions}
-          activeSessionId={activeSession?.id ?? null}
-          onSelectSession={(sid) => void loadSessionDetail(sid)}
-          onCreateSession={() => void handleCreateSession()}
-          artifacts={artifacts}
-          onSelectArtifact={(art) => {
-            setViewer({ kind: 'artifact', artifact: art });
-            setPanelOpen(true);
-            setRightTab('viewer');
-          }}
-          hasProject={Boolean(activeProject)}
-        />
+      <div
+        className={`workspace-grid ${sidebarOpen ? '' : 'sidebar-collapsed'} ${
+          chatOpen ? '' : 'chat-collapsed'
+        }`}
+        style={
+          {
+            '--sidebar-w': `${sidebarWidth}px`,
+            '--chat-w': `${chatWidth}px`,
+          } as React.CSSProperties
+        }
+      >
+        {sidebarOpen && (
+          <>
+            <Sidebar
+              projectId={activeProject?.id ?? null}
+              projectName={explorerProjectName}
+              projectRootPath={explorerProjectRootPath}
+              treeByDir={treeByDir}
+              expandedDirs={expandedDirs}
+              loadingDirs={loadingDirs}
+              selectedFilePath={selectedFilePath}
+              onSelectFile={stableSelectFile}
+              onToggleDir={stableToggleDir}
+              onCollapseAllDirs={stableCollapseAllDirs}
+              onRefreshTree={stableRefreshTree}
+              gitBranch={gitBranch}
+              gitChanges={gitChanges}
+              onRefreshGit={stableRefreshGit}
+              onOpenGitDiff={stableOpenGitDiff}
+              onCreateFsItem={stableCreateFsItem}
+              onRenameFsItem={stableRenameFsItem}
+              onCopyFsItem={stableCopyFsItem}
+              onDeleteFsItem={stableDeleteFsItem}
+              onOpenInTerminal={stableOpenInTerminal}
+              onAddToChat={stableAddToChat}
+              onFilesReplaced={stableFilesReplaced}
+              sessions={sessions}
+              activeSessionId={activeSession?.id ?? null}
+              onSelectSession={stableSelectSession}
+              onCreateSession={stableCreateSession}
+              onDeleteSession={stableDeleteSession}
+              onRenameSession={stableRenameSession}
+              onExportSession={stableExportSession}
+              artifacts={artifacts}
+              onSelectArtifact={stableSelectArtifact}
+              hasProject={Boolean(activeProject)}
+              hasFolderOpen={explorerHasFolder}
+              sessionId={scratchSessionId}
+              isTemporaryFolder={Boolean(activeProject?.is_scratch && hasScratchFiles)}
+              onOpenProjectModal={stableOpenProjectModal}
+              focusSearchNonce={sidebarFocusSearchNonce}
+            />
 
-        <ChatPane
-          hasProject={Boolean(activeProject)}
-          hasSession={Boolean(activeSession)}
-          mode={mode}
-          messages={messages}
-          compactedSummary={activeSession?.compacted_summary ?? null}
-          isRunning={isRunning}
-          runPhase={runPhase}
-          runStartedAt={runStartedAt}
-          streamThinking={streamThinking}
-          streamContent={streamContent}
-          draftingTools={draftingTools}
-          liveTools={liveTools}
-          reasoningEffort={reasoningEffort}
-          onChangeReasoningEffort={setReasoningEffort}
-          autoApproveReadonly={autoApproveReadonly}
-          onChangeAutoApproveReadonly={setAutoApproveReadonly}
-          pendingAttachments={pendingAttachments}
-          uploadingMedia={uploadingMedia}
-          keepOriginalImage={keepOriginalImage}
-          onChangeKeepOriginalImage={setKeepOriginalImage}
-          onUploadFiles={handleUploadFiles}
-          onRemoveAttachment={(id) =>
-            setPendingAttachments((prev) => prev.filter((a) => a.id !== id))
+            <ResizeHandle
+              direction="right"
+              onResize={(deltaX) => {
+                setSidebarWidth((prev) => {
+                  const next = Math.max(180, Math.min(480, prev + deltaX));
+                  schedulePersistLayout({ sidebar_width: next });
+                  return next;
+                });
+              }}
+            />
+          </>
+        )}
+
+        <div
+          className="center-workbench"
+          style={
+            {
+              '--terminal-h': `${terminalHeight}px`,
+            } as React.CSSProperties
           }
-          onSendMessage={handleSendMessage}
-          onStopRun={() => void handleStopRun()}
-          onOpenProjectModal={() => setProjectModalOpen(true)}
-          errorMsg={errorMsg}
-          onDismissError={() => setErrorMsg(null)}
-        />
+        >
+          <EditorPane
+            tabs={openTabs}
+            activeTabId={activeTabId}
+            onSelectTab={stableSelectTab}
+            onCloseTab={stableCloseTab}
+            onCloseOtherTabs={stableCloseOtherTabs}
+            onCloseTabsToRight={stableCloseTabsToRight}
+            onCloseAllTabs={stableCloseAllTabs}
+            onCloseSavedTabs={stableCloseSavedTabs}
+            onChangeFileContent={handleChangeTabContent}
+            onSaveFileTab={stableSaveFileTab}
+            onOpenFile={stableSelectFile}
+            onFindInProject={stableFindInProject}
+            onUpdateTabCursor={handleUpdateTabCursor}
+            onUpdateTabScroll={handleUpdateTabScroll}
+            onQuickOpen={stableQuickOpen}
+            projects={projects}
+            hasFolderOpen={Boolean(activeProject && !activeProject.is_scratch)}
+            onOpenProjectModal={stableOpenProjectModal}
+            onSelectProject={stableSelectProject}
+          />
 
-        {panelOpen && (
-          <ContextPanel
-            activeTab={rightTab}
-            onChangeTab={setRightTab}
+          {terminalOpen && (
+            <ResizeHandle
+              direction="up"
+              onResize={(deltaY) => {
+                setTerminalHeight((prev) => {
+                  const next = Math.max(110, Math.min(460, prev - deltaY));
+                  schedulePersistLayout({ terminal_height: next });
+                  return next;
+                });
+              }}
+            />
+          )}
+          <TerminalPanel
+            activeTab={bottomTab}
+            onChangeTab={setBottomTab}
+            onClosePanel={stableCloseTerminal}
+            projectId={activeProject?.id ?? null}
+            sessionId={activeProject?.is_scratch ? (activeSession?.id ?? null) : null}
+            terminalCwd={terminalCwd}
+            openTerminalNonce={openTerminalNonce}
+            terminalOpen={terminalOpen}
+            terminalEntries={terminalEntries}
+            outputLines={outputLines}
+            onClearOutput={stableClearOutput}
             diffs={diffs}
             commands={commands}
-            viewer={viewer}
-            onDecideDiff={handleDecideDiff}
-            onRevertDiff={handleRevertDiff}
-            onDecideCommand={handleDecideCommand}
+            onDecideDiff={stableDecideDiff}
+            onRevertDiff={stableRevertDiff}
+            onDecideCommand={stableDecideCommand}
           />
+        </div>
+
+        {chatOpen && (
+          <>
+            <ResizeHandle
+              direction="left"
+              onResize={(deltaX) => {
+                setChatWidth((prev) => {
+                  const next = Math.max(300, Math.min(720, prev - deltaX));
+                  schedulePersistLayout({ chat_width: next });
+                  return next;
+                });
+              }}
+            />
+
+            <ChatPane
+              projectId={activeProject?.id ?? null}
+              projectRootPath={activeProject?.root_path ?? null}
+              isScratchWorkspace={Boolean(activeProject?.is_scratch)}
+              hasProject={Boolean(activeProject)}
+              hasSession={Boolean(activeSession)}
+              sessionId={activeSession?.id ?? null}
+              sessionTitle={activeSession?.title ?? null}
+              onCreateSession={stableCreateSession}
+              mode={mode}
+              onChangeMode={stableChangeMode}
+              messages={messages}
+              diffs={diffs}
+              pendingCommands={pendingCommands}
+              pendingDiffs={pendingDiffs}
+              pendingQuestion={pendingQuestion}
+              onDecideCommand={stableDecideCommand}
+              onDecideDiff={stableDecideDiff}
+              onAnswerQuestion={stableAnswerQuestion}
+              onReviewFiles={stableReviewFiles}
+              onRevertLastTurn={stableRevertLastTurn}
+              onRestoreCheckpoint={stableRestoreCheckpoint}
+              onDiffFileClick={stableDiffFileClick}
+              onOpenPendingDiff={stableOpenPendingDiff}
+              compactedSummary={activeSession?.compacted_summary ?? null}
+              isRunning={isRunning}
+              runPhase={runPhase}
+              runStartedAt={runStartedAt}
+              streamThinking={streamThinking}
+              streamContent={streamContent}
+              draftingTools={draftingTools}
+              liveTools={liveTools}
+              reasoningEffort={reasoningEffort}
+              onChangeReasoningEffort={stableChangeReasoningEffort}
+              localModels={localModels}
+              activatingModelPath={activatingModelPath}
+              onActivateModel={stableActivateModel}
+              onOpenModelManager={stableOpenModelManager}
+              subagentStatus={subagentStatus}
+              liveTaskSteps={liveTaskSteps}
+              wsConnected={wsConnected}
+              interruptedNotice={interruptedNotice}
+              dictationLanguage={uiSettings.dictation_language}
+              autoRefineVoice={uiSettings.auto_refine_voice}
+              pendingAttachments={pendingAttachments}
+              uploadingMedia={uploadingMedia}
+              onUploadFiles={stableUploadFiles}
+              onRemoveAttachment={stableRemoveAttachment}
+              onPreviewAttachment={stablePreviewAttachment}
+              onSendMessage={stableSendMessage}
+              onStopRun={stableStopRun}
+              onOpenProjectModal={stableOpenProjectModal}
+              onOpenFile={stableSelectFile}
+              insertTextRequest={chatInsertReq}
+              onReportError={stableReportError}
+              errorMsg={errorMsg}
+              onDismissError={stableDismissError}
+            />
+          </>
         )}
       </div>
 
@@ -663,14 +2306,56 @@ export function App() {
         session={activeSession}
         currentContextTokens={currentContextTokens}
         wsConnected={wsConnected}
+        editorCursor={editorCursor}
       />
 
-      <OpenProjectModal
-        open={projectModalOpen}
-        projects={projects}
-        onClose={() => setProjectModalOpen(false)}
-        onOpenPath={handleOpenPath}
-      />
+      <Suspense fallback={null}>
+        {projectModalOpen && (
+          <OpenProjectModal
+            open={projectModalOpen}
+            projects={projects}
+            onClose={() => setProjectModalOpen(false)}
+            onOpenPath={handleOpenPath}
+          />
+        )}
+
+        {settingsModalOpen && (
+          <SettingsModal
+            open={settingsModalOpen}
+            settings={uiSettings}
+            settingsPath={settingsPath}
+            onUpdateSettings={persistUiSettings}
+            onClose={() => setSettingsModalOpen(false)}
+          />
+        )}
+
+        {modelManagerLoaded && (
+          <ModelManagerModal
+            isOpen={modelManagerOpen}
+            modelsDir={modelsDir}
+            localModels={localModels}
+            catalog={modelCatalog}
+            activatingPath={activatingModelPath}
+            onClose={() => setModelManagerOpen(false)}
+            onActivateModel={stableActivateModel}
+            onRefreshModels={refreshModels}
+            onReportError={stableReportError}
+          />
+        )}
+
+        {quickOpenVisible && (
+          <QuickOpenModal
+            visible={quickOpenVisible}
+            projectId={activeProject?.id ?? null}
+            sessionId={scratchSessionId}
+            onClose={() => setQuickOpenVisible(false)}
+            onOpenFile={(path: string) => {
+              setQuickOpenVisible(false);
+              stableSelectFile(path);
+            }}
+          />
+        )}
+      </Suspense>
     </div>
   );
 }
