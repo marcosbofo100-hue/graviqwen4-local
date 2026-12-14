@@ -1117,6 +1117,8 @@ export const ChatPane = memo(function ChatPane({
     setProjectFiles([]);
     loadedFilesProjectRef.current = null;
     setComposerTrigger(null);
+    setCheckpointMenuMsgId(null);
+    setCopiedMsgId(null);
   }, [projectId, sessionId]);
 
   useEffect(() => {

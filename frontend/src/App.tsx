@@ -3,6 +3,12 @@ import { api, buildSessionWsUrl } from './api';
 import { playApprovalChime, playDoneChime, playErrorTone, unlockAudio } from './sound';
 import { loadPersistedTabs, savePersistedTabs } from './utils/tabPersistence';
 import { loadPersistedDirs, savePersistedDirs } from './utils/dirPersistence';
+import {
+  readInitialTabLocation,
+  readPreferredSessionForProject,
+  writeTabProject,
+  writeTabSession,
+} from './utils/tabSessionState';
 import { ChatPane } from './components/ChatPane';
 import { EditorPane } from './components/EditorPane';
 import { ResizeHandle } from './components/ResizeHandle';
@@ -141,14 +147,15 @@ export function App() {
   const [selectedFilePath, setSelectedFilePath] = useState<string | null>(null);
 
   // Panel inferior central (Terminal, Aprobaciones y Diffs, Salida), sidebar y chat derecho
-  const [sidebarOpen, setSidebarOpen] = useState(true);
+  // En pantallas angostas (movil) los paneles laterales arrancan cerrados y se abren como overlay
+  const [sidebarOpen, setSidebarOpen] = useState(() => !window.matchMedia('(max-width: 900px)').matches);
   const [terminalOpen, setTerminalOpen] = useState(true);
   const [bottomTab, setBottomTab] = useState<BottomPanelTab>('terminal');
   const [terminalEntries, setTerminalEntries] = useState<TerminalEntry[]>([]);
   const [terminalCwd, setTerminalCwd] = useState<string>('.');
   const [openTerminalNonce, setOpenTerminalNonce] = useState(0);
   const [outputLines, setOutputLines] = useState<string[]>([]);
-  const [chatOpen, setChatOpen] = useState(true);
+  const [chatOpen, setChatOpen] = useState(() => !window.matchMedia('(max-width: 900px)').matches);
   const [gitBranch, setGitBranch] = useState<string | null>(null);
   const [gitChanges, setGitChanges] = useState<GitChangeItem[]>([]);
   const [chatInsertReq, setChatInsertReq] = useState<{ text: string; nonce: number; replace?: boolean } | null>(null);
@@ -170,6 +177,10 @@ export function App() {
   const activeTabIdRef = useRef(activeTabId);
   const activeProjectRef = useRef(activeProject);
   const activeSessionRef = useRef(activeSession);
+  const pendingQuestionRef = useRef(pendingQuestion);
+  const workspaceSeqRef = useRef(0);
+  const sessionSeqRef = useRef(0);
+  const tabChannelRef = useRef<BroadcastChannel | null>(null);
   const restoringWorkspaceRef = useRef(false);
   const handleSelectFileRef = useRef<(path: string, line?: number) => Promise<void>>(async () => {});
   const settingsTimerRef = useRef<number | null>(null);
@@ -195,6 +206,42 @@ export function App() {
   useEffect(() => {
     activeSessionRef.current = activeSession;
   }, [activeSession]);
+
+  useEffect(() => {
+    pendingQuestionRef.current = pendingQuestion;
+  }, [pendingQuestion]);
+
+  const notifyProjectSessionsChanged = useCallback((projectId: string) => {
+    try {
+      tabChannelRef.current?.postMessage({ type: 'sessions_changed', projectId });
+    } catch {
+      // Ignorar si BroadcastChannel no esta disponible
+    }
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof BroadcastChannel === 'undefined') return;
+    const ch = new BroadcastChannel('graviqwen4.sessions');
+    tabChannelRef.current = ch;
+    ch.onmessage = (ev) => {
+      const payload = ev.data as { type?: string; projectId?: string } | null;
+      const curProj = activeProjectRef.current;
+      if (payload?.type === 'sessions_changed' && curProj && payload.projectId === curProj.id) {
+        void api
+          .listSessions(curProj.id)
+          .then((list) => {
+            if (activeProjectRef.current?.id === curProj.id) {
+              setSessions(list);
+            }
+          })
+          .catch(() => {});
+      }
+    };
+    return () => {
+      tabChannelRef.current = null;
+      ch.close();
+    };
+  }, []);
 
   const reloadCleanFileTabs = useCallback((paths: string[]) => {
     const cleanSet = new Set(paths);
@@ -293,56 +340,98 @@ export function App() {
   }, []);
 
   const prevLoadedSessionRef = useRef<string | null>(null);
-  const loadSessionDetail = useCallback(async (sessionId: string) => {
-    const isScratchActive = Boolean(activeProjectRef.current?.is_scratch);
-    if (
-      isScratchActive &&
-      prevLoadedSessionRef.current &&
-      prevLoadedSessionRef.current !== sessionId
-    ) {
-      setOpenTabs([]);
-      setActiveTabId(null);
-      setSelectedFilePath(null);
-      setTreeByDir({});
-      setExpandedDirs({});
-      setLoadingDirs({});
-      setScratchWorkspaceRoot(null);
-    }
-    const detail = await api.getSessionDetail(sessionId);
-    prevLoadedSessionRef.current = detail.session.id;
-    try {
-      window.localStorage.setItem(
-        `graviqwen4.activeSession:${detail.session.project_id}`,
-        detail.session.id,
-      );
-    } catch {
-      // Ignorar si localStorage no esta disponible
-    }
-    setActiveSession(detail.session);
-    setMode(detail.session.mode);
-    setReasoningEffort(detail.session.reasoning_effort);
-    setMessages(detail.messages);
-    setDiffs(detail.diffs);
-    setCommands(detail.command_approvals);
-    setArtifacts(detail.artifacts);
-    setLiveTaskSteps(detail.session.steps ?? []);
-    setPendingQuestion(null);
-    setIsRunning(detail.is_running);
-
-    if (activeProjectRef.current?.is_scratch && activeProjectRef.current.id === detail.session.project_id) {
-      try {
-        const treeRes = await api.getProjectTree(detail.session.project_id, '.', detail.session.id);
-        if (prevLoadedSessionRef.current === detail.session.id) {
-          setTreeByDir({ '.': treeRes.entries });
-          setScratchWorkspaceRoot(treeRes.workspace_root ?? null);
-        }
-      } catch {
-        // Ignorar si el arbol temporal aun no esta listo
+  const loadSessionDetail = useCallback(
+    async (
+      sessionId: string,
+      opts?: { expectedProjectId?: string; expectedWorkspaceSeq?: number },
+    ) => {
+      const reqSeq = ++sessionSeqRef.current;
+      const expectedProjId = opts?.expectedProjectId ?? activeProjectRef.current?.id ?? null;
+      const expectedWsSeq = opts?.expectedWorkspaceSeq ?? workspaceSeqRef.current;
+      const isSwitchingSession = prevLoadedSessionRef.current !== sessionId;
+      const isScratchActive = Boolean(activeProjectRef.current?.is_scratch);
+      if (isScratchActive && prevLoadedSessionRef.current && isSwitchingSession) {
+        setOpenTabs([]);
+        setActiveTabId(null);
+        setSelectedFilePath(null);
+        setTreeByDir({});
+        setExpandedDirs({});
+        setLoadingDirs({});
+        setScratchWorkspaceRoot(null);
       }
-    }
 
-    return detail;
-  }, []);
+      const detail = await api.getSessionDetail(sessionId);
+      if (sessionSeqRef.current !== reqSeq || workspaceSeqRef.current !== expectedWsSeq) {
+        return null;
+      }
+      const currentProj = activeProjectRef.current;
+      if (
+        !currentProj ||
+        currentProj.id !== detail.session.project_id ||
+        (expectedProjId && expectedProjId !== detail.session.project_id)
+      ) {
+        return null;
+      }
+
+      prevLoadedSessionRef.current = detail.session.id;
+      activeSessionRef.current = detail.session;
+      writeTabSession(detail.session.project_id, detail.session.id, Boolean(currentProj.is_scratch));
+
+      if (isSwitchingSession || !detail.is_running) {
+        setStreamThinking('');
+        setStreamContent('');
+        setDraftingTools([]);
+        setLiveTools([]);
+        setSubagentStatus(null);
+      }
+      if (isSwitchingSession) {
+        setRunStartedAt(detail.is_running ? Date.now() : null);
+        setRunPhase(detail.is_running ? 'thinking' : 'prefill');
+        setSessionInterruptNote(null);
+      }
+
+      setActiveSession(detail.session);
+      setMode(detail.session.mode);
+      setReasoningEffort(detail.session.reasoning_effort);
+      setMessages(detail.messages);
+      setDiffs(detail.diffs);
+      setCommands(detail.command_approvals);
+      setArtifacts(detail.artifacts);
+      setLiveTaskSteps(detail.session.steps ?? []);
+      setPendingQuestion(detail.pending_question ?? null);
+      setIsRunning(detail.is_running);
+      setSessions((prev) =>
+        prev.map((s) =>
+          s.id === detail.session.id
+            ? {
+                ...detail.session,
+                is_running: detail.is_running,
+                has_pending_question: Boolean(detail.pending_question),
+              }
+            : s,
+        ),
+      );
+
+      if (activeProjectRef.current?.is_scratch && activeProjectRef.current.id === detail.session.project_id) {
+        try {
+          const treeRes = await api.getProjectTree(detail.session.project_id, '.', detail.session.id);
+          if (
+            sessionSeqRef.current === reqSeq &&
+            workspaceSeqRef.current === expectedWsSeq &&
+            prevLoadedSessionRef.current === detail.session.id
+          ) {
+            setTreeByDir({ '.': treeRes.entries });
+            setScratchWorkspaceRoot(treeRes.workspace_root ?? null);
+          }
+        } catch {
+          // Ignorar si el arbol temporal aun no esta listo
+        }
+      }
+
+      return detail;
+    },
+    [],
+  );
 
   const expandedDirsRef = useRef(expandedDirs);
   useEffect(() => {
@@ -404,7 +493,7 @@ export function App() {
   }, []);
 
   const loadProjectWorkspace = useCallback(
-    async (project: Project) => {
+    async (project: Project, preferredSessionId?: string | null) => {
       const prevProj = activeProjectRef.current;
       if (prevProj && prevProj.id !== project.id && !prevProj.is_scratch) {
         const prevPaths = openTabsRef.current
@@ -414,17 +503,35 @@ export function App() {
         savePersistedDirs(prevProj.id, expandedDirsRef.current);
       }
 
+      const wsSeq = ++workspaceSeqRef.current;
+      sessionSeqRef.current += 1;
       restoringWorkspaceRef.current = true;
-      try {
-        window.localStorage.setItem(
-          'graviqwen4.lastProjectId',
-          project.is_scratch ? '__scratch__' : project.id,
-        );
-      } catch {
-        // Ignorar si localStorage no esta disponible
-      }
+      writeTabProject(project.id, Boolean(project.is_scratch));
 
+      // Limpiar sesion previa sincronicamente antes de activar el nuevo proyecto
+      // para evitar renders intermedios con project nuevo + session vieja de otro proyecto.
+      prevLoadedSessionRef.current = null;
+      activeProjectRef.current = project;
+      activeSessionRef.current = null;
       setActiveProject(project);
+      setActiveSession(null);
+      setSessions([]);
+      setMessages([]);
+      setDiffs([]);
+      setCommands([]);
+      setArtifacts([]);
+      setLiveTaskSteps([]);
+      setPendingQuestion(null);
+      setIsRunning(false);
+      setRunStartedAt(null);
+      setRunPhase('prefill');
+      setStreamThinking('');
+      setStreamContent('');
+      setDraftingTools([]);
+      setLiveTools([]);
+      setSubagentStatus(null);
+      setSessionInterruptNote(null);
+
       setOpenTabs([]);
       setActiveTabId(null);
       setSelectedFilePath(null);
@@ -441,26 +548,33 @@ export function App() {
           setGitBranch(null);
           setGitChanges([]);
           const sessList = await api.listSessions(project.id);
+          if (workspaceSeqRef.current !== wsSeq) return;
           if (sessList.length > 0) {
             setSessions(sessList);
-            let targetSessionId = sessList[0].id;
-            try {
-              const savedSid = window.localStorage.getItem(`graviqwen4.activeSession:${project.id}`);
-              if (savedSid && sessList.some((s) => s.id === savedSid)) {
-                targetSessionId = savedSid;
-              }
-            } catch {
-              // Ignorar si localStorage no esta disponible
-            }
-            await loadSessionDetail(targetSessionId);
+            const candidateSid =
+              preferredSessionId && sessList.some((s) => s.id === preferredSessionId)
+                ? preferredSessionId
+                : readPreferredSessionForProject(project.id, true);
+            const targetSessionId =
+              candidateSid && sessList.some((s) => s.id === candidateSid)
+                ? candidateSid
+                : sessList[0].id;
+            await loadSessionDetail(targetSessionId, {
+              expectedProjectId: project.id,
+              expectedWorkspaceSeq: wsSeq,
+            });
           } else {
             const created = await api.createSession(project.id, {
               title: 'Chat libre',
               mode: uiSettingsRef.current.mode,
               reasoning_effort: uiSettingsRef.current.reasoning_effort,
             });
+            if (workspaceSeqRef.current !== wsSeq) return;
             setSessions([created]);
-            await loadSessionDetail(created.id);
+            await loadSessionDetail(created.id, {
+              expectedProjectId: project.id,
+              expectedWorkspaceSeq: wsSeq,
+            });
           }
           return;
         }
@@ -469,6 +583,7 @@ export function App() {
           api.getProjectTree(project.id, '.'),
           api.listSessions(project.id),
         ]);
+        if (workspaceSeqRef.current !== wsSeq) return;
         setTreeByDir({ '.': treeRes.entries });
         void refreshGit(project.id);
 
@@ -486,6 +601,7 @@ export function App() {
               return [dir, res.entries] as const;
             }),
           );
+          if (workspaceSeqRef.current !== wsSeq) return;
           setTreeByDir((prev) => {
             const next = { ...prev };
             for (const result of dirResults) {
@@ -504,6 +620,7 @@ export function App() {
           const fileResults = await Promise.allSettled(
             persisted.filePaths.map((filePath) => api.readProjectFile(project.id, filePath)),
           );
+          if (workspaceSeqRef.current !== wsSeq) return;
           const restoredTabs: EditorTab[] = [];
           let lastActiveTabId: string | null = null;
           for (const result of fileResults) {
@@ -544,30 +661,38 @@ export function App() {
           }
         }
 
-        // Restaurar ultima sesion activa recordada para este proyecto (o la mas reciente)
+        // Restaurar ultima sesion activa recordada para esta pestana/proyecto (o la mas reciente)
         if (sessList.length > 0) {
           setSessions(sessList);
-          let targetSessionId = sessList[0].id;
-          try {
-            const savedSid = window.localStorage.getItem(`graviqwen4.activeSession:${project.id}`);
-            if (savedSid && sessList.some((s) => s.id === savedSid)) {
-              targetSessionId = savedSid;
-            }
-          } catch {
-            // Ignorar si localStorage no esta disponible
-          }
-          await loadSessionDetail(targetSessionId);
+          const candidateSid =
+            preferredSessionId && sessList.some((s) => s.id === preferredSessionId)
+              ? preferredSessionId
+              : readPreferredSessionForProject(project.id, false);
+          const targetSessionId =
+            candidateSid && sessList.some((s) => s.id === candidateSid)
+              ? candidateSid
+              : sessList[0].id;
+          await loadSessionDetail(targetSessionId, {
+            expectedProjectId: project.id,
+            expectedWorkspaceSeq: wsSeq,
+          });
         } else {
           const created = await api.createSession(project.id, {
             title: 'Sesion inicial',
             mode: uiSettingsRef.current.mode,
             reasoning_effort: uiSettingsRef.current.reasoning_effort,
           });
+          if (workspaceSeqRef.current !== wsSeq) return;
           setSessions([created]);
-          await loadSessionDetail(created.id);
+          await loadSessionDetail(created.id, {
+            expectedProjectId: project.id,
+            expectedWorkspaceSeq: wsSeq,
+          });
         }
       } finally {
-        restoringWorkspaceRef.current = false;
+        if (workspaceSeqRef.current === wsSeq) {
+          restoringWorkspaceRef.current = false;
+        }
       }
     },
     [loadSessionDetail, refreshGit],
@@ -607,9 +732,10 @@ export function App() {
             setSidebarWidth(Math.max(180, Math.min(480, cfgRes.settings.sidebar_width || 250)));
             setChatWidth(Math.max(300, Math.min(720, cfgRes.settings.chat_width || 440)));
             setTerminalHeight(Math.max(110, Math.min(460, cfgRes.settings.terminal_height || 210)));
-            setSidebarOpen(cfgRes.settings.sidebar_open ?? true);
+            const isNarrowScreen = window.matchMedia('(max-width: 900px)').matches;
+            setSidebarOpen(isNarrowScreen ? false : (cfgRes.settings.sidebar_open ?? true));
             setTerminalOpen(cfgRes.settings.terminal_open);
-            setChatOpen(cfgRes.settings.chat_open ?? true);
+            setChatOpen(isNarrowScreen ? false : (cfgRes.settings.chat_open ?? true));
             setMode(cfgRes.settings.mode);
             setReasoningEffort(cfgRes.settings.reasoning_effort);
           }
@@ -620,20 +746,16 @@ export function App() {
         const list = await api.listProjects();
         if (!mounted) return;
         setProjects(list);
-        let savedProjId: string | null = null;
-        try {
-          savedProjId = window.localStorage.getItem('graviqwen4.lastProjectId');
-        } catch {
-          // Ignorar si localStorage no esta disponible
-        }
+        const tabTarget = readInitialTabLocation();
+        const savedProjId = tabTarget.projectId;
 
         if (savedProjId === '__scratch__' || list.length === 0) {
           const scratch = await api.getScratchProject();
           if (!mounted) return;
-          await loadProjectWorkspace(scratch);
+          await loadProjectWorkspace(scratch, tabTarget.sessionId);
         } else {
           const foundSaved = savedProjId ? list.find((p) => p.id === savedProjId) : undefined;
-          await loadProjectWorkspace(foundSaved ?? list[0]);
+          await loadProjectWorkspace(foundSaved ?? list[0], foundSaved ? tabTarget.sessionId : null);
         }
       } catch (err) {
         if (mounted) {
@@ -654,6 +776,7 @@ export function App() {
       return;
     }
     const sid = activeSession.id;
+    const projId = activeSession.project_id;
     let closedByEffect = false;
     let reconnectTimer: number | null = null;
     let disconnectGraceTimer: number | null = null;
@@ -665,7 +788,7 @@ export function App() {
       wsRef.current = ws;
 
       ws.onopen = () => {
-        if (closedByEffect) return;
+        if (closedByEffect || activeSessionRef.current?.id !== sid) return;
         if (disconnectGraceTimer !== null) {
           window.clearTimeout(disconnectGraceTimer);
           disconnectGraceTimer = null;
@@ -673,8 +796,8 @@ export function App() {
         setWsConnected(true);
         const wasInterrupted = lostConnectionDuringRun;
         lostConnectionDuringRun = false;
-        void loadSessionDetail(sid).then((detail) => {
-          if (closedByEffect) return;
+        void loadSessionDetail(sid, { expectedProjectId: projId }).then((detail) => {
+          if (closedByEffect || !detail || activeSessionRef.current?.id !== sid) return;
           if (detail.is_running) {
             setSessionInterruptNote((prev) => (prev?.sessionId === sid ? null : prev));
             return;
@@ -694,12 +817,12 @@ export function App() {
       };
       ws.onclose = () => {
         if (closedByEffect) return;
-        if (isRunningRef.current) {
+        if (isRunningRef.current && activeSessionRef.current?.id === sid) {
           lostConnectionDuringRun = true;
           if (disconnectGraceTimer !== null) window.clearTimeout(disconnectGraceTimer);
           disconnectGraceTimer = window.setTimeout(() => {
             disconnectGraceTimer = null;
-            if (closedByEffect) return;
+            if (closedByEffect || activeSessionRef.current?.id !== sid) return;
             setIsRunning(false);
             setRunStartedAt(null);
             setStreamThinking('');
@@ -722,7 +845,12 @@ export function App() {
         if (!closedByEffect) setWsConnected(false);
       };
       ws.onmessage = (rawEvent) => {
+        if (closedByEffect || activeSessionRef.current?.id !== sid) return;
         const ev = JSON.parse(rawEvent.data as string) as WsEvent;
+        if (ev.session_id && ev.session_id !== sid) return;
+        const curProj = activeProjectRef.current;
+        const sameProject = Boolean(curProj && curProj.id === projId);
+
         switch (ev.type) {
           case 'user_message_saved':
             if (ev.message) {
@@ -731,12 +859,14 @@ export function App() {
             }
             break;
           case 'iteration_started':
+            setIsRunning(true);
             setRunPhase('prefill');
             setStreamThinking('');
             setStreamContent('');
             setDraftingTools([]);
             setLiveTools([]);
             if (ev.iteration) appendOutput(`Iteracion #${ev.iteration} iniciada`);
+            if (ev.iteration === 1) notifyProjectSessionsChanged(projId);
             break;
           case 'llm_phase':
             if (ev.phase) setRunPhase(ev.phase);
@@ -796,19 +926,20 @@ export function App() {
               );
             }
             if (
-              activeProject &&
+              sameProject &&
+              curProj &&
               ev.name &&
               ['write_file', 'edit_file', 'delete_file', 'run_command', 'delegate_subagent'].includes(
                 ev.name,
               )
             ) {
-              void refreshTree(activeProject.id, sid);
+              void refreshTree(curProj.id, sid);
             }
             break;
           case 'assistant_message':
             if (ev.message) {
               const msg = ev.message;
-              setMessages((prev) => [...prev, msg]);
+              setMessages((prev) => (prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]));
               setStreamThinking('');
               setStreamContent('');
               setDraftingTools([]);
@@ -818,7 +949,7 @@ export function App() {
           case 'diff_proposed':
             if (ev.diff) {
               const d = ev.diff;
-              setDiffs((prev) => [d, ...prev]);
+              setDiffs((prev) => (prev.some((x) => x.id === d.id) ? prev : [d, ...prev]));
               setRunPhase('waiting_approval');
               setChatOpen(true);
               appendOutput(`Diff pendiente: ${d.rel_path}`);
@@ -833,9 +964,9 @@ export function App() {
                 return exists ? prev.map((x) => (x.id === d.id ? d : x)) : [d, ...prev];
               });
               appendOutput(`Diff aplicado: ${d.rel_path}`);
-              reloadCleanFileTabs([d.rel_path]);
-              if (activeProject) {
-                void refreshTree(activeProject.id, sid);
+              if (sameProject && curProj) {
+                reloadCleanFileTabs([d.rel_path]);
+                void refreshTree(curProj.id, sid);
               }
             }
             break;
@@ -852,10 +983,10 @@ export function App() {
             if (ev.diff) {
               const rev = ev.diff;
               setDiffs((prev) => prev.map((x) => (x.id === rev.id ? rev : x)));
-              reloadCleanFileTabs([rev.rel_path]);
-              if (activeProject) {
-                void refreshTree(activeProject.id, sid);
-                void refreshGit(activeProject.id);
+              if (sameProject && curProj) {
+                reloadCleanFileTabs([rev.rel_path]);
+                void refreshTree(curProj.id, sid);
+                void refreshGit(curProj.id);
               }
             }
             break;
@@ -863,25 +994,21 @@ export function App() {
             if (Array.isArray(ev.diffs) && ev.diffs.length > 0) {
               const byId = new Map(ev.diffs.map((d) => [d.id, d]));
               setDiffs((prev) => prev.map((x) => byId.get(x.id) ?? x));
-              if (ev.decision === 'reject') {
+              if (ev.decision === 'reject' && sameProject && curProj) {
                 reloadCleanFileTabs(ev.diffs.map((d) => d.rel_path));
-                if (activeProject) {
-                  void refreshTree(activeProject.id, sid);
-                  void refreshGit(activeProject.id);
-                }
+                void refreshTree(curProj.id, sid);
+                void refreshGit(curProj.id);
               }
             }
             break;
           case 'checkpoint_restored':
-            if (Array.isArray(ev.reverted_paths) && ev.reverted_paths.length > 0) {
+            if (Array.isArray(ev.reverted_paths) && ev.reverted_paths.length > 0 && sameProject && curProj) {
               reloadCleanFileTabs(ev.reverted_paths);
-              if (activeProject) {
-                void refreshTree(activeProject.id, sid);
-                void refreshGit(activeProject.id);
-              }
+              void refreshTree(curProj.id, sid);
+              void refreshGit(curProj.id);
             }
             if (ev.restore_chat) {
-              void loadSessionDetail(sid);
+              void loadSessionDetail(sid, { expectedProjectId: projId });
             } else if (Array.isArray(ev.diffs) && ev.diffs.length > 0) {
               const byId = new Map(ev.diffs.map((d) => [d.id, d]));
               setDiffs((prev) => prev.map((x) => byId.get(x.id) ?? x));
@@ -890,7 +1017,7 @@ export function App() {
           case 'command_approval_required':
             if (ev.approval) {
               const cmd = ev.approval;
-              setCommands((prev) => [cmd, ...prev]);
+              setCommands((prev) => (prev.some((x) => x.id === cmd.id) ? prev : [cmd, ...prev]));
               setRunPhase('waiting_approval');
               setChatOpen(true);
               appendOutput(`Comando pendiente de aprobacion: ${cmd.command}`);
@@ -943,8 +1070,8 @@ export function App() {
                   source: 'agent',
                 },
               ]);
-              if (activeProject) {
-                void refreshTree(activeProject.id, sid);
+              if (sameProject && curProj) {
+                void refreshTree(curProj.id, sid);
               }
             }
             break;
@@ -958,11 +1085,11 @@ export function App() {
           case 'artifact_saved':
             if (ev.artifact) {
               const art = ev.artifact;
-              setArtifacts((prev) => [art, ...prev]);
+              setArtifacts((prev) => (prev.some((x) => x.id === art.id) ? prev : [art, ...prev]));
               appendOutput(`Artefacto guardado: ${art.filename}`);
               // Si el artefacto se guardo tambien en el proyecto, abrirlo como archivo y refrescar arbol
-              if (ev.project_path && activeProject) {
-                void refreshTree(activeProject.id, sid);
+              if (ev.project_path && sameProject && curProj) {
+                void refreshTree(curProj.id, sid);
                 void handleSelectFileRef.current(ev.project_path);
               }
             }
@@ -993,13 +1120,15 @@ export function App() {
               setPendingQuestion(ev.question);
               setRunPhase('waiting_approval');
               setChatOpen(true);
+              notifyProjectSessionsChanged(projId);
               if (soundEnabledRef.current) playApprovalChime();
             }
             break;
           case 'user_question_resolved':
-            if (!ev.question_id || pendingQuestion?.id === ev.question_id) {
+            if (!ev.question_id || pendingQuestionRef.current?.id === ev.question_id) {
               setPendingQuestion(null);
               setRunPhase('thinking');
+              notifyProjectSessionsChanged(projId);
             }
             break;
           case 'run_finished':
@@ -1032,10 +1161,11 @@ export function App() {
             setDraftingTools([]);
             setLiveTools([]);
             setSubagentStatus(null);
-            if (activeProject) {
-              void refreshTree(activeProject.id, sid);
+            notifyProjectSessionsChanged(projId);
+            if (sameProject && curProj) {
+              void refreshTree(curProj.id, sid);
             }
-            void loadSessionDetail(sid);
+            void loadSessionDetail(sid, { expectedProjectId: projId });
             void refreshTelemetry();
             break;
           case 'run_cancelled':
@@ -1049,10 +1179,11 @@ export function App() {
             setDraftingTools([]);
             setLiveTools([]);
             setSubagentStatus(null);
-            if (activeProject) {
-              void refreshTree(activeProject.id, sid);
+            notifyProjectSessionsChanged(projId);
+            if (sameProject && curProj) {
+              void refreshTree(curProj.id, sid);
             }
-            void loadSessionDetail(sid);
+            void loadSessionDetail(sid, { expectedProjectId: projId });
             void refreshTelemetry();
             break;
           case 'error': {
@@ -1073,7 +1204,8 @@ export function App() {
             } else {
               setSessionInterruptNote({ sessionId: sid, kind: 'error', message: errDetail });
             }
-            void loadSessionDetail(sid);
+            notifyProjectSessionsChanged(projId);
+            void loadSessionDetail(sid, { expectedProjectId: projId });
             break;
           }
           default:
@@ -1093,7 +1225,17 @@ export function App() {
         wsRef.current = null;
       }
     };
-  }, [activeSession?.id, activeProject, loadSessionDetail, refreshTelemetry, refreshTree, appendOutput]);
+  }, [
+    activeSession?.id,
+    activeSession?.project_id,
+    loadSessionDetail,
+    notifyProjectSessionsChanged,
+    refreshTelemetry,
+    refreshTree,
+    refreshGit,
+    reloadCleanFileTabs,
+    appendOutput,
+  ]);
 
   async function handleOpenPath(rootPath: string) {
     const opened = await api.openProject(rootPath);
@@ -1122,7 +1264,8 @@ export function App() {
       reasoning_effort: reasoningEffort,
     });
     setSessions((prev) => [created, ...prev]);
-    await loadSessionDetail(created.id);
+    notifyProjectSessionsChanged(activeProject.id);
+    await loadSessionDetail(created.id, { expectedProjectId: activeProject.id });
   }
 
   async function handleDeleteSession(sessionId: string) {
@@ -1136,9 +1279,10 @@ export function App() {
       await api.deleteSession(sessionId);
       const remaining = sessions.filter((s) => s.id !== sessionId);
       setSessions(remaining);
+      if (activeProject) notifyProjectSessionsChanged(activeProject.id);
       if (activeSession?.id === sessionId) {
         if (remaining.length > 0) {
-          await loadSessionDetail(remaining[0].id);
+          await loadSessionDetail(remaining[0].id, { expectedProjectId: activeProject?.id });
         } else {
           setActiveSession(null);
           setMessages([]);
@@ -1160,6 +1304,7 @@ export function App() {
       const updated = await api.renameSession(sessionId, clean);
       setSessions((prev) => prev.map((s) => (s.id === sessionId ? updated : s)));
       setActiveSession((prev) => (prev?.id === sessionId ? updated : prev));
+      notifyProjectSessionsChanged(updated.project_id);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'No se pudo renombrar la sesion');
     }
@@ -1998,14 +2143,23 @@ export function App() {
       questionId: string,
       payload: { cancelled?: boolean; answers: QuestionAnswerPayload[] },
     ) => {
+      const targetSid = activeSessionRef.current?.id;
+      const targetProjId = activeSessionRef.current?.project_id;
       try {
         await api.answerUserQuestion(questionId, payload);
         setPendingQuestion(null);
         setRunPhase(payload.cancelled ? 'prefill' : 'thinking');
+        if (targetProjId) notifyProjectSessionsChanged(targetProjId);
       } catch (err) {
-        setErrorMsg(
-          err instanceof Error ? err.message : 'No se pudo enviar la respuesta de la consulta',
-        );
+        const msg = err instanceof Error ? err.message : 'No se pudo enviar la respuesta de la consulta';
+        if (msg.includes('404') || msg.toLowerCase().includes('expirada') || msg.toLowerCase().includes('encontrada')) {
+          setPendingQuestion(null);
+          if (targetSid && targetProjId) {
+            void loadSessionDetail(targetSid, { expectedProjectId: targetProjId });
+          }
+          return;
+        }
+        setErrorMsg(msg);
       }
     },
   );

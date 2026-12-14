@@ -97,6 +97,8 @@ export interface Session {
   total_completion_tokens: number;
   compacted_summary: string | null;
   steps?: TaskStepItem[];
+  is_running?: boolean;
+  has_pending_question?: boolean;
   created_at: string;
   updated_at: string;
 }
@@ -201,6 +203,7 @@ export interface SessionDetail {
   command_approvals: CommandApproval[];
   artifacts: Artifact[];
   is_running: boolean;
+  pending_question?: PendingUserQuestion | null;
 }
 
 export interface Telemetry {
@@ -360,6 +363,7 @@ export interface LiveToolEvent {
 
 export interface WsEvent {
   type: string;
+  session_id?: string;
   delta?: string;
   phase?: RunPhase;
   index?: number;

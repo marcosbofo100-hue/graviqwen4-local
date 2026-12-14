@@ -1392,7 +1392,10 @@ export const Sidebar = memo(function Sidebar({
                         >
                           <span className="session-title">{s.title}</span>
                           <span className="session-meta">
-                            <span>{s.mode.toUpperCase()} · {s.reasoning_effort}</span>
+                            <span>
+                              {s.mode.toUpperCase()} · {s.reasoning_effort}
+                              {s.has_pending_question ? ' · Pregunta' : s.is_running ? ' · En curso' : ''}
+                            </span>
                             <span>{s.total_prompt_tokens.toLocaleString()} tok</span>
                           </span>
                         </button>

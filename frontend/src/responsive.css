@@ -1,0 +1,114 @@
+/* ============================================================
+   responsive.css — Adaptacion movil / tablet
+   Se importa despues de styles.css para ganar la cascada.
+   Estrategia (<= 900px):
+   - workspace-grid pasa a UNA sola columna (el editor ocupa todo).
+   - Sidebar y Chat se convierten en paneles superpuestos (overlay)
+     que se abren/cierran con los botones de la barra superior.
+   - Manijas de redimensionado ocultas (sin raton no tienen sentido).
+   ============================================================ */
+
+/* Alturas dinamicas: 100dvh respeta las barras del navegador movil */
+.app-shell {
+  height: 100dvh;
+}
+
+@media (max-width: 900px) {
+  /* --- Grid: una sola columna, el workbench central ocupa todo --- */
+  .workspace-grid,
+  .workspace-grid.sidebar-collapsed,
+  .workspace-grid.chat-collapsed,
+  .workspace-grid.sidebar-collapsed.chat-collapsed {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  /* Manijas de redimension: inutiles en tactil */
+  .resize-handle-vertical,
+  .resize-handle-horizontal {
+    display: none;
+  }
+
+  /* --- Sidebar como panel deslizante sobre el contenido --- */
+  .sidebar-shell {
+    position: fixed;
+    top: 38px;
+    bottom: 26px;
+    left: 0;
+    width: min(85vw, 340px);
+    z-index: 60;
+    box-shadow: 4px 0 24px rgba(0, 0, 0, 0.45);
+    border-right: 1px solid var(--border);
+  }
+
+  /* --- Chat como panel a pantalla completa --- */
+  .chat-pane {
+    position: fixed;
+    top: 38px;
+    bottom: 26px;
+    right: 0;
+    width: 100vw;
+    z-index: 60;
+    box-shadow: -4px 0 24px rgba(0, 0, 0, 0.45);
+    border-left: 1px solid var(--border);
+  }
+
+  /* --- Barra superior: compacta y con scroll horizontal --- */
+  .top-bar {
+    gap: 6px;
+    padding: 0 6px;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
+  }
+  .top-bar::-webkit-scrollbar {
+    display: none;
+  }
+  .top-bar-group {
+    flex-shrink: 0;
+  }
+
+  /* Ocultar textos de botones no esenciales en la barra superior */
+  .brand-badge span {
+    display: none;
+  }
+  .btn-secondary span {
+    display: none;
+  }
+  .btn-secondary {
+    padding: 0 8px;
+  }
+
+  /* --- Barra de telemetria: scroll horizontal en vez de cortar --- */
+  .telemetry-bar {
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .telemetry-bar::-webkit-scrollbar {
+    display: none;
+  }
+  .telemetry-items {
+    overflow: visible;
+  }
+
+  /* --- Modales: margen lateral para que no toquen los bordes --- */
+  .modal-backdrop {
+    padding: 12px;
+  }
+}
+
+/* --- Movil pequeno: ajustes finos --- */
+@media (max-width: 600px) {
+  .sidebar-shell {
+    width: 100vw;
+  }
+
+  .select-compact {
+    max-width: 130px;
+  }
+
+  /* Pills de estado mas compactas */
+  .pill {
+    padding: 0 6px;
+    font-size: 10px;
+  }
+}

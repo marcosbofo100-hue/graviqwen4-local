@@ -18,8 +18,8 @@ try {
             throw "Error ejecutando npm install en frontend (exit code $LASTEXITCODE)."
         }
     }
-    Write-Host "Iniciando frontend Vite en http://127.0.0.1:${Port}..."
-    & npm run dev -- --port $Port --host 127.0.0.1
+    Write-Host "Iniciando frontend Vite en todas las interfaces (puerto ${Port})..."
+    & npm run dev -- --port $Port --host 0.0.0.0
 }
 finally {
     Pop-Location

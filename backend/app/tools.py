@@ -1541,19 +1541,28 @@ class ToolExecutor:
         import uuid
 
         question_id = f"q-{uuid.uuid4().hex[:12]}"
+        question_payload = {
+            "id": question_id,
+            "session_id": self.session_id,
+            "questions": normalized,
+        }
         await self.emit_event(
             {
                 "type": "user_question_required",
-                "question": {
-                    "id": question_id,
-                    "session_id": self.session_id,
-                    "questions": normalized,
-                },
+                "question": question_payload,
             }
         )
-        response = await self.approvals.wait_for_question(question_id, session_id=self.session_id)
+        response = await self.approvals.wait_for_question(
+            question_id,
+            session_id=self.session_id,
+            question_payload=question_payload,
+        )
         await self.emit_event(
-            {"type": "user_question_resolved", "question_id": question_id}
+            {
+                "type": "user_question_resolved",
+                "question_id": question_id,
+                "session_id": self.session_id,
+            }
         )
 
         if not response or bool(response.get("cancelled")):

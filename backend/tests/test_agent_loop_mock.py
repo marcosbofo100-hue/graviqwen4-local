@@ -2544,6 +2544,130 @@ def test_upload_pdf_in_scratch_session_hydrates_text_and_pages(tmp_path: Path) -
         assert any(b.get("type") == "image_url" for b in user_blocks)
 
 
+def test_multi_session_question_does_not_block_other_project_and_hydrates_detail(
+    tmp_path: Path,
+) -> None:
+    """Una sesion esperando ask_user_question libera el lock LLM, hidrata pending_question y etiqueta WS con session_id."""
+    import json
+
+    class RoutedFakeLlama:
+        def __init__(self) -> None:
+            self.step_a = 0
+
+        async def stream_chat(
+            self,
+            *,
+            messages,
+            tools=None,
+            reasoning_effort="low",
+            temperature=0.4,
+            max_tokens=2048,
+        ):
+            last_txt = str(messages[-1].get("content") or "")
+            if "Sesion B" in last_txt:
+                yield {"type": "done", "result": StreamResult(content="Sesion B respondio sin bloqueo.")}
+                return
+
+            if self.step_a == 0:
+                self.step_a += 1
+                yield {
+                    "type": "done",
+                    "result": StreamResult(
+                        tool_calls=[
+                            {
+                                "id": "tc_ask_1",
+                                "type": "function",
+                                "function": {
+                                    "name": "ask_user_question",
+                                    "arguments": json.dumps(
+                                        {
+                                            "questions": [
+                                                {
+                                                    "question": "Que color prefieres?",
+                                                    "options": ["Azul", "Verde"],
+                                                }
+                                            ]
+                                        }
+                                    ),
+                                },
+                            }
+                        ]
+                    ),
+                }
+                return
+
+            assert any("Azul" in str(m.get("content") or "") for m in messages)
+            yield {"type": "done", "result": StreamResult(content="Continuando con Azul.")}
+
+    proj_a_dir = tmp_path / "proj_a"
+    proj_b_dir = tmp_path / "proj_b"
+    proj_a_dir.mkdir()
+    proj_b_dir.mkdir()
+
+    fake = RoutedFakeLlama()
+    _ws, app = make_test_app(tmp_path, fake)  # type: ignore[arg-type]
+
+    with TestClient(app) as client:
+        pa = client.post("/api/projects", json={"root_path": str(proj_a_dir)}).json()
+        pb = client.post("/api/projects", json={"root_path": str(proj_b_dir)}).json()
+        sa = client.post(f"/api/projects/{pa['id']}/sessions", json={"mode": "execute"}).json()
+        sb = client.post(f"/api/projects/{pb['id']}/sessions", json={"mode": "execute"}).json()
+
+        with client.websocket_connect(f"/ws/sessions/{sa['id']}") as ws_a:
+            ws_a.send_json({"action": "start_turn", "content": "Pregunta algo primero", "mode": "execute"})
+
+            # Esperar a que llegue user_question_required con session_id explicito
+            q_id = None
+            for _ in range(25):
+                ev = ws_a.receive_json()
+                assert ev.get("session_id") == sa["id"]
+                if ev.get("type") == "user_question_required":
+                    q_id = ev["question"]["id"]
+                    break
+            assert q_id is not None
+
+            # 1) GET /api/sessions/{sa} debe hidratar pending_question e is_running para reconexiones/pestanas
+            detail_a = client.get(f"/api/sessions/{sa['id']}").json()
+            assert detail_a["is_running"] is True
+            assert detail_a["pending_question"] is not None
+            assert detail_a["pending_question"]["id"] == q_id
+            assert detail_a["pending_question"]["session_id"] == sa["id"]
+
+            # 2) Listado de sesiones muestra badges en curso + pregunta pendiente
+            listed_a = client.get(f"/api/projects/{pa['id']}/sessions").json()
+            assert listed_a[0]["is_running"] is True
+            assert listed_a[0]["has_pending_question"] is True
+
+            # 3) Mientras Sesion A espera respuesta humana, Sesion B (otro proyecto) NO queda bloqueada
+            res_b = client.post(
+                f"/api/sessions/{sb['id']}/messages",
+                json={"content": "Ejecuta Sesion B", "mode": "execute"},
+            )
+            assert res_b.status_code == 200
+            assert res_b.json()["message"]["content"] == "Sesion B respondio sin bloqueo."
+
+            # 4) Responder pregunta en Sesion A desbloquea A y limpia pending_question
+            ans = client.post(
+                f"/api/questions/{q_id}/answer",
+                json={"cancelled": False, "answers": [{"question": "Que color prefieres?", "selected": ["Azul"], "custom_text": ""}]},
+            )
+            assert ans.status_code == 200
+
+            finished = False
+            for _ in range(25):
+                ev = ws_a.receive_json()
+                assert ev.get("session_id") == sa["id"]
+                if ev.get("type") == "run_finished":
+                    finished = True
+                    break
+            assert finished is True
+
+            detail_after = client.get(f"/api/sessions/{sa['id']}").json()
+            assert detail_after["is_running"] is False
+            assert detail_after["pending_question"] is None
+
+
+
 
 
 

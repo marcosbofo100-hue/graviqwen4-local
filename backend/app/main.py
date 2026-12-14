@@ -93,6 +93,8 @@ class WebSocketHub:
                 self._connections.pop(session_id, None)
 
     async def broadcast(self, session_id: str, payload: dict[str, Any]) -> None:
+        if "session_id" not in payload:
+            payload = {**payload, "session_id": session_id}
         conns = list(self._connections.get(session_id, ()))
         for ws in conns:
             try:
@@ -763,7 +765,12 @@ def create_app(
     def list_sessions(project_id: str) -> list[dict[str, Any]]:
         if not storage.get_project(project_id):
             raise HTTPException(status_code=404, detail="Proyecto no encontrado")
-        return storage.list_sessions(project_id)
+        sessions_list = storage.list_sessions(project_id)
+        for sess in sessions_list:
+            sid = str(sess.get("id") or "")
+            sess["is_running"] = orchestrator.is_running(sid)
+            sess["has_pending_question"] = approvals.has_pending_question(sid)
+        return sessions_list
 
     @app.get("/api/projects/{project_id}/sessions/search")
     def search_sessions(project_id: str, q: str, limit: int = 40) -> dict[str, Any]:
@@ -820,6 +827,7 @@ def create_app(
             "command_approvals": storage.list_command_approvals(session_id),
             "artifacts": storage.list_artifacts(session_id),
             "is_running": orchestrator.is_running(session_id),
+            "pending_question": approvals.get_pending_question(session_id),
         }
 
     @app.post("/api/sessions/{session_id}/messages")
