@@ -70,7 +70,7 @@ import type {
 const DEFAULT_UI_SETTINGS: UiSettings = {
   theme: 'antigravity',
   mode: 'execute',
-  reasoning_effort: 'high',
+  reasoning_effort: 'auto',
   diff_policy: 'auto',
   auto_approve_readonly_cmds: true,
   command_policy: 'smart',
@@ -109,7 +109,7 @@ export function App() {
   const [artifacts, setArtifacts] = useState<Artifact[]>([]);
 
   const [mode, setMode] = useState<AgentMode>('execute');
-  const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffort>('low');
+  const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffort>('auto');
 
   const [isRunning, setIsRunning] = useState(false);
   const isRunningRef = useRef(isRunning);

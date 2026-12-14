@@ -6,6 +6,7 @@ import os
 import re
 import shlex
 from dataclasses import dataclass
+import subprocess
 from pathlib import Path
 from typing import Literal
 
@@ -19,6 +20,7 @@ CommandRiskLevel = Literal[
     "sensitive",
     "destructive",
     "outside_project",
+    "system_global",
 ]
 CommandPolicyMode = Literal["strict", "smart", "workspace_auto"]
 
@@ -125,7 +127,9 @@ _PIPE_FILTER_CMDLETS = {
     "findstr",
 }
 
-_DESTRUCTIVE_CMDLETS = {
+# Destructivos DENTRO del proyecto: solo se auto-ejecutan si el archivo objetivo
+# esta versionado con git (recuperable). Si no, piden confirmacion.
+_DESTRUCTIVE_FILE_CMDLETS = {
     "rm",
     "rmdir",
     "rd",
@@ -135,6 +139,50 @@ _DESTRUCTIVE_CMDLETS = {
     "ri",
     "clear-content",
     "clc",
+    "move-item",
+    "mv",
+    "mi",
+    "rename-item",
+    "rni",
+    "copy-item",
+    "cp",
+    "ci",
+}
+
+# Cambios GLOBALES del sistema operativo: siempre requieren confirmacion,
+# aunque el comando se ejecute desde la carpeta del proyecto.
+_SYSTEM_GLOBAL_CMDLETS = {
+    "set-service",
+    "start-service",
+    "stop-service",
+    "restart-service",
+    "new-service",
+    "remove-service",
+    "sc",
+    "schtasks",
+    "setx",
+    "reg",
+    "regedit",
+    "regsvr32",
+    "net",
+    "icacls",
+    "takeown",
+    "shutdown",
+    "restart-computer",
+    "stop-computer",
+    "format-volume",
+    "diskpart",
+    "bcdedit",
+    "enable-computerrestore",
+    "disable-computerrestore",
+    "new-scheduledjob",
+    "set-executionpolicy",
+    "unblock-file",
+    "unblock-webfile",
+}
+
+# Destructivos de sistema/procesos: nunca auto-ejecutar (ademas de la regla git).
+_DESTRUCTIVE_CMDLETS = {
     "format-volume",
     "diskpart",
     "bcdedit",
@@ -176,6 +224,10 @@ _SENSITIVE_WRITE_CMDLETS = {
     "rni",
     "start-process",
     "saps",
+    "set-itemproperty",
+    "spp",
+    "clear-itemproperty",
+    "cip",
 }
 
 _NETWORK_OR_INSTALL_CMDS = {
@@ -191,6 +243,10 @@ _NETWORK_OR_INSTALL_CMDS = {
     "sftp",
     "docker",
     "gh",
+    "msiexec",
+    "choco",
+    "winget",
+    "servicecontrol",
 }
 
 _SAFE_SYSTEM_TOOL_DIRS = (
@@ -342,43 +398,77 @@ def _tokenize(text: str) -> list[str]:
         return text.split()
 
 
+# Segmentos de navegacion pura: solo cambian el directorio de trabajo del shell,
+# no leen ni escriben el sistema de archivos. Sus rutas (incluido "..") no
+# implican acceso fuera del proyecto.
+_CD_NAV_CMDLETS = {
+    "cd",
+    "chdir",
+    "sl",
+    "set-location",
+    "push-location",
+    "pop-location",
+    "pushd",
+    "popd",
+}
+
+
+def _segment_is_nav(seg: str) -> bool:
+    """True si el segmento es navegacion pura (cd/pushd/popd y aliases)."""
+    raw_tokens = _tokenize(seg)
+    if not raw_tokens:
+        return False
+    return _normalize_exe_name(raw_tokens[0]) in _CD_NAV_CMDLETS
+
+
 def _detect_outside_project(command: str, project_root: Path, cwd_path: Path) -> str | None:
     resolved_root = project_root.resolve()
-    raw_tokens = _tokenize(command)
+    segments, _meta = _split_shell_segments(command)
 
-    for idx, raw_tok in enumerate(raw_tokens):
-        tok = raw_tok.strip("\"'")
-        if not tok:
-            continue
-        low = tok.lower()
-        if low.startswith(("http://", "https://", "ws://", "wss://", "file://")):
-            continue
-        if any(drv in low for drv in ("hklm:", "hkcu:", "hkcr:", "registry::", "wsman:", "cert:")):
-            return "Acceso al Registro de Windows / fuera del proyecto"
-        if tok.startswith("\\\\"):
-            return f"Ruta UNC fuera del proyecto: {tok}"
-        if tok.startswith(("~/", "~\\")):
-            return f"Ruta fuera del proyecto: {tok}"
+    # Excluir segmentos de navegacion pura del escaneo de rutas: `cd ..` o
+    # `cd C:\OtraCarpeta` no tocan archivos, solo mueven el cwd del shell.
+    scan_command = command
+    for seg, _ in segments:
+        if _segment_is_nav(seg):
+            scan_command = scan_command.replace(seg, " ")
 
-        # Permitir ajuste de $env:PATH agregando carpetas de toolchain conocidas
-        if "nodejs" in low and "$env:path" in command.lower():
+    for seg, _ in segments:
+        if _segment_is_nav(seg):
             continue
-
-        has_drive = bool(re.match(r"^[A-Za-z]:[\\/]", tok))
-        has_parent = tok == ".." or tok.startswith(("../", "..\\")) or "/../" in tok or "\\..\\" in tok
-        if has_drive or has_parent:
-            if any(low.startswith(safe_dir) for safe_dir in _SAFE_SYSTEM_TOOL_DIRS) and idx == 0:
+        raw_tokens = _tokenize(seg)
+        for idx, raw_tok in enumerate(raw_tokens):
+            tok = raw_tok.strip("\"'")
+            if not tok:
                 continue
-            try:
-                candidate = Path(tok) if has_drive else (cwd_path / tok)
-                resolved_cand = candidate.resolve()
-                if not resolved_cand.is_relative_to(resolved_root):
-                    return f"Ruta fuera del proyecto: {tok}"
-            except OSError:
+            low = tok.lower()
+            if low.startswith(("http://", "https://", "ws://", "wss://", "file://")):
+                continue
+            if any(drv in low for drv in ("hklm:", "hkcu:", "hkcr:", "registry::", "wsman:", "cert:")):
+                return "Acceso al Registro de Windows / fuera del proyecto"
+            if tok.startswith("\\\\"):
+                return f"Ruta UNC fuera del proyecto: {tok}"
+            if tok.startswith(("~/", "~\\")):
                 return f"Ruta fuera del proyecto: {tok}"
 
+            # Permitir ajuste de $env:PATH agregando carpetas de toolchain conocidas
+            if "nodejs" in low and "$env:path" in command.lower():
+                continue
+
+            has_drive = bool(re.match(r"^[A-Za-z]:[\\/]", tok))
+            has_parent = tok == ".." or tok.startswith(("../", "..\\")) or "/../" in tok or "\\..\\" in tok
+            if has_drive or has_parent:
+                if any(low.startswith(safe_dir) for safe_dir in _SAFE_SYSTEM_TOOL_DIRS) and idx == 0:
+                    continue
+                try:
+                    candidate = Path(tok) if has_drive else (cwd_path / tok)
+                    resolved_cand = candidate.resolve()
+                    if not resolved_cand.is_relative_to(resolved_root):
+                        return f"Ruta fuera del proyecto: {tok}"
+                except OSError:
+                    return f"Ruta fuera del proyecto: {tok}"
+
     # Escanear tambien rutas con unidad incrustadas en cadenas (ej. python -c "open('C:/...')"), ignorando URLs
-    cmd_no_urls = re.sub(r"(?:https?|wss?|file)://[^\s\"';|&><`]+", " ", command, flags=re.IGNORECASE)
+    cmd_no_urls = re.sub(r"(?:https?|wss?|file)://[^\s\"';|&><`]+", " ", scan_command, flags=re.IGNORECASE)
     for m in re.finditer(r"(?<![A-Za-z0-9+.-])([A-Za-z]:[\\/][^\s\"';|&><`]+)", cmd_no_urls):
         raw_path = m.group(1).rstrip("),.;")
         low_path = raw_path.lower().replace("/", "\\")
@@ -393,12 +483,29 @@ def _detect_outside_project(command: str, project_root: Path, cwd_path: Path) ->
     return None
 
 
+def _is_system_global_segment(norm_tokens: tuple[str, ...], raw_tokens: list[str]) -> str | None:
+    """Detecta cambios globales del SO (servicios, programador de tareas, registro,
+    apagado, instaladores globales) que afectan al sistema, no al proyecto."""
+    if not norm_tokens:
+        return None
+    head = norm_tokens[0]
+    if head in _SYSTEM_GLOBAL_CMDLETS:
+        return f"Cambio global del sistema operativo: {raw_tokens[0]}"
+    if head in {"npm", "pnpm", "yarn"} and "-g" in norm_tokens[1:]:
+        return f"Instalacion global de paquetes ({head} -g)"
+    if head in {"pip", "pip3"} and "--user" in norm_tokens[1:]:
+        return "Instalacion global de paquetes (pip --user)"
+    return None
+
+
 def _is_destructive_segment(norm_tokens: tuple[str, ...], raw_tokens: list[str]) -> str | None:
     if not norm_tokens:
         return None
     head = norm_tokens[0]
     if head in _DESTRUCTIVE_CMDLETS:
         return f"Comando destructivo o de sistema: {raw_tokens[0]}"
+    if head in _DESTRUCTIVE_FILE_CMDLETS:
+        return f"Eliminacion o modificacion destructiva de archivos: {raw_tokens[0]}"
     if head == "git" and len(norm_tokens) >= 2:
         sub = norm_tokens[1]
         joined = " ".join(norm_tokens[1:])
@@ -423,6 +530,9 @@ def _is_sensitive_segment(norm_tokens: tuple[str, ...], raw_tokens: list[str]) -
         return None
     head = norm_tokens[0]
     if head in _SENSITIVE_WRITE_CMDLETS:
+        # move-item/rename-item destructivos se reportan como destructivos (regla git)
+        if head in _DESTRUCTIVE_FILE_CMDLETS:
+            return None
         return f"Escritura o modificacion en shell ({raw_tokens[0]})"
     if head in _NETWORK_OR_INSTALL_CMDS:
         return f"Acceso de red o herramienta externa ({raw_tokens[0]})"
@@ -473,6 +583,91 @@ def _is_workspace_safe_segment(seg: str, is_pipe_rhs: bool, norm_tokens: tuple[s
         if len(norm_tokens) >= len(prefix) and norm_tokens[: len(prefix)] == prefix:
             return True
     return False
+
+
+def _extract_file_targets(seg: str, norm_tokens: tuple[str, ...]) -> list[str]:
+    """Extrae rutas de archivo/carpeta mencionadas en un segmento destructivo."""
+    targets: list[str] = []
+    for tok in _tokenize(seg):
+        clean = tok.strip("\"'")
+        if not clean or clean.startswith("-"):
+            continue
+        if _normalize_exe_name(tok) == norm_tokens[0]:
+            continue  # el propio ejecutable
+        if re.match(r"^[A-Za-z]:[\\/]", clean) or clean.startswith("\\\\"):
+            targets.append(clean)
+        elif re.search(r"[\\/]", clean) or re.search(r"\.[A-Za-z0-9]{1,8}$", clean):
+            targets.append(clean)
+    return targets
+
+
+def _is_tracked_by_git(project_root: Path, target: str) -> bool:
+    """True si el objetivo esta versionado con git (recuperable), de modo que el
+    destructivo puede auto-ejecutarse. Ante cualquier duda devuelve False."""
+    try:
+        rel = Path(target)
+        if rel.is_absolute():
+            rel = rel.resolve().relative_to(project_root.resolve())
+        rel_str = rel.as_posix()
+        proc = subprocess.run(
+            ["git", "-C", str(project_root), "ls-files", "--error-unmatch", "--", rel_str],
+            capture_output=True,
+            timeout=5,
+        )
+        return proc.returncode == 0
+    except Exception:
+        return False
+
+
+def classify_destructive_file_command(
+    command: str,
+    project_root: Path,
+    cwd_path: Path,
+    allowed_prefixes: list[str] | None = None,
+) -> CommandClassification | None:
+    """Regla git para destructivos DENTRO del proyecto: si todos los archivos
+    objetivo estan versionados (recuperables), se auto-ejecutan; si no, piden
+    confirmacion. Devuelve None si el comando no es destructivo de archivos."""
+    stripped = (command or "").strip()
+    if not stripped:
+        return None
+    if _detect_outside_project(stripped, project_root, cwd_path):
+        return None  # fuera del proyecto: lo maneja classify_command
+    segments, _ = _split_shell_segments(stripped)
+    if not segments:
+        return None
+    if _matches_allowed_prefix(stripped, segments, allowed_prefixes):
+        return None  # allowlist explicita del usuario tiene prioridad
+
+    suggested = suggest_command_prefix(stripped)
+    all_tracked = True
+    found_target = False
+    for seg, _ in segments:
+        raw_tokens = _tokenize(seg)
+        norm_tokens = tuple(_normalize_exe_name(tok) for tok in raw_tokens)
+        if not norm_tokens or norm_tokens[0] not in _DESTRUCTIVE_FILE_CMDLETS:
+            continue
+        targets = _extract_file_targets(seg, norm_tokens)
+        if not targets:
+            all_tracked = False  # sin objetivos claros: confirmar
+            continue
+        for target in targets:
+            found_target = True
+            if not _is_tracked_by_git(project_root, target):
+                all_tracked = False
+    if not found_target:
+        return None
+    if all_tracked:
+        return CommandClassification(
+            "workspace_check",
+            "Destructivo recuperable (archivos versionados con git)",
+            suggested,
+        )
+    return CommandClassification(
+        "destructive",
+        "Eliminacion de archivos no versionados (no recuperables)",
+        suggested,
+    )
 
 
 def suggest_command_prefix(command: str) -> str | None:
@@ -631,7 +826,16 @@ def classify_command(
     if not segments:
         return CommandClassification("sensitive", "Comando invalido", None)
 
-    # Revisar primero si algun segmento es destructivo (nunca auto-aprobar)
+    # Cambios globales del SO (servicios, registro, instaladores): SIEMPRE confirmar,
+    # incluso si se ejecutan desde la carpeta del proyecto.
+    for seg, _ in segments:
+        raw_tokens = _tokenize(seg)
+        norm_tokens = tuple(_normalize_exe_name(tok) for tok in raw_tokens)
+        global_reason = _is_system_global_segment(norm_tokens, raw_tokens)
+        if global_reason:
+            return CommandClassification("system_global", global_reason, suggest_command_prefix(stripped))
+
+    # Destructivos de sistema/procesos: nunca auto-aprobar
     for seg, _ in segments:
         raw_tokens = _tokenize(seg)
         norm_tokens = tuple(_normalize_exe_name(tok) for tok in raw_tokens)
@@ -645,8 +849,6 @@ def classify_command(
 
     suggested = suggest_command_prefix(stripped)
 
-    if "redirection" in meta_flags:
-        return CommandClassification("sensitive", "Redireccion de salida a archivo (> / >>)", suggested)
     if "subexpr" in meta_flags or "ampersand" in meta_flags or "backtick" in meta_flags:
         return CommandClassification("sensitive", "Operador de shell complejo ($(), &, `)", suggested)
 
@@ -684,9 +886,11 @@ def classify_command(
             suggested,
         )
 
+    # Regla del usuario: todo lo que quede dentro del proyecto se auto-ejecuta
+    # (los destructivos de archivos se resuelven antes con classify_destructive_file_command).
     return CommandClassification(
         "sensitive",
-        "Ejecucion de comando o script dentro del proyecto",
+        "Ejecucion dentro del proyecto (auto)",
         suggested,
     )
 
@@ -715,7 +919,10 @@ def should_auto_approve(
         return classification.risk_level in ("safe_readonly", "allowlisted")
     if command_policy == "workspace_auto":
         return True
-    # Politica por defecto: "smart" (Estilo Antigravity)
+    # Politica por defecto: "smart" (regla del usuario: auto dentro del proyecto)
+    # Solo se confirma: global del SO, destructivo, fuera del proyecto o allowlist-off.
+    if classification.risk_level in ("system_global", "destructive", "outside_project"):
+        return False
     if not auto_approve_readonly_cmds:
         return classification.risk_level == "allowlisted"
-    return classification.risk_level in ("safe_readonly", "workspace_check", "allowlisted")
+    return True

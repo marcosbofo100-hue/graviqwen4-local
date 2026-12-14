@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -21,8 +22,267 @@ from .tools import (
     SUBAGENT_EDIT_TOOLS_SCHEMA,
     TOOLS_SCHEMA,
     ToolExecutor,
+    extract_file_outline_sync,
 )
-from .workspace import read_project_rules
+from .workspace import WorkspaceSecurityError, list_all_files, read_project_rules, resolve_safe_path
+
+
+_DISCOVERY_TOOLS = {"list_dir", "find_files", "grep_search", "read_file", "file_outline", "inspect_image"}
+_BROAD_DISCOVERY_TOOLS = {"list_dir", "find_files", "grep_search"}
+_PRODUCTIVE_ACTION_TOOLS = {"write_file", "edit_file", "delete_file", "run_subagent", "ask_question", "save_artifact"}
+_SHELL_PIPE_DISPLAY_VERBS = {
+    "select-object",
+    "select",
+    "format-list",
+    "fl",
+    "format-table",
+    "ft",
+    "measure-object",
+    "measure",
+    "out-string",
+    "sort-object",
+    "sort",
+}
+
+
+def _detect_redundant_shell_read_cmd(command: str) -> str | None:
+    """Detecta comandos PowerShell triviales que sustituyen a grep_search/read_file dentro del repo."""
+    raw = command.strip()
+    if not raw:
+        return None
+    if any(tok in raw for tok in (";", "&&", "||", "$(", ">", "<")):
+        return None
+    if re.search(r"(?:[a-zA-Z]:\\|\\\\|\$env:)", raw):
+        return None
+
+    segments = [seg.strip() for seg in raw.split("|")]
+    if not segments or not segments[0]:
+        return None
+    if len(segments) > 1:
+        for tail in segments[1:]:
+            tail_verb = (tail.split(None, 1)[0] if tail else "").lower()
+            if tail_verb not in _SHELL_PIPE_DISPLAY_VERBS:
+                return None
+
+    first_tokens = segments[0].split()
+    verb = first_tokens[0].lower()
+    lower_first = segments[0].lower()
+    if verb in ("select-string", "sls", "rg", "findstr"):
+        return (
+            f"Evita usar `{first_tokens[0]}` via `run_command` para buscar en el proyecto. "
+            "Usa `grep_search` (mucho mas rapido, sin shell ni saturar contexto)."
+        )
+    if verb in ("get-content", "gc", "cat", "type"):
+        if re.search(r"(?:^|\s)-(?:tail|wait|totalcount|encoding)\b", lower_first):
+            return None
+        return (
+            f"Evita usar `{first_tokens[0]}` via `run_command` para leer archivos. "
+            "Usa `read_file` o `file_outline` directamente."
+        )
+    return None
+
+
+_VALID_LLAMA_EFFORTS = frozenset({"off", "low", "high", "xhigh"})
+_AUTO_HIGH_KEYWORDS = (
+    "arquitect", "refactor", "debug", "depur", "diagnost", "trace",
+    "traceback", "exception", "error", "bug", "falla", "crash", "memory",
+    "cache", "optimi", "rendim", "benchmark", "compar", "analiz", "audit",
+    "migra", "segurid", "concurr", "async", "race", "deadlock", "disen",
+    "implement", "planifica", "planear", "orquest", "subagent", "paso a paso",
+    "por que", "porque", "root cause", "causa raiz", "pytest", "tests",
+    "integracion", "completo", "completa", "desplieg", "deploy",
+)
+_AUTO_SIMPLE_CONTINUATIONS = frozenset({
+    "si", "ok", "okay", "vale", "adelante", "continua", "listo", "perfecto",
+    "gracias", "dale", "hazlo", "procede", "yes", "continue", "confirmado",
+})
+
+
+def _sanitize_llama_effort(effort: str | None, *, fallback: str = "high") -> str:
+    """Garantiza un nivel soportado por el chat_template Jinja de Qwen4."""
+    val = str(effort or "").strip().lower()
+    if val in _VALID_LLAMA_EFFORTS:
+        return val
+    if val == "medium":
+        return "low"
+    return fallback if fallback in _VALID_LLAMA_EFFORTS else "high"
+
+
+def _extract_prior_resolved_effort(history: list[dict[str, Any]] | None) -> tuple[str | None, bool]:
+    """Lee el ultimo esfuerzo resuelto en el historial no compactado y si la ejecucion previa quedo inconclusa."""
+    if not history:
+        return None, False
+    # Ignora el ultimo mensaje 'user' del turno en curso si ya fue persistido en DB antes de run_turn.
+    scan = list(history)
+    if scan and scan[-1].get("role") == "user":
+        scan.pop()
+    incomplete = bool(scan and scan[-1].get("role") == "tool")
+    for msg in reversed(scan):
+        if msg.get("role") != "assistant":
+            continue
+        usage = msg.get("usage")
+        resolved: str | None = None
+        if isinstance(usage, dict):
+            raw = str(usage.get("reasoning_effort") or "").strip().lower()
+            if raw in ("low", "high", "xhigh"):
+                resolved = raw
+        if msg.get("tool_calls") and not str(msg.get("content") or "").strip():
+            incomplete = True
+        return resolved, incomplete
+    return None, False
+
+
+def _resolve_auto_reasoning_effort(
+    *,
+    requested_effort: str,
+    mode: str,
+    user_content: str,
+    attachments_count: int = 0,
+    history: list[dict[str, Any]] | None = None,
+) -> str:
+    """Resuelve 'auto' a 'low' o 'high' por turno manteniendo afinidad KV-cache entre turnos."""
+    if requested_effort != "auto":
+        return _sanitize_llama_effort(requested_effort, fallback="high")
+
+    prior_effort, prior_incomplete = _extract_prior_resolved_effort(history)
+    # KV-cache stickiness: el template Jinja de Qwen4 ubica Reasoning effort al inicio del sistema;
+    # cambiar high->low invalidaria todo el prefijo KV en cache.
+    if prior_effort in ("high", "xhigh"):
+        return "high"
+
+    if mode in ("plan", "orchestrator") or attachments_count > 0:
+        return "high"
+
+    raw = (user_content or "").strip()
+    norm = raw.lower().translate(str.maketrans("áéíóúüñ", "aeiouun"))
+    clean_words = re.findall(r"[a-z0-9_]+", norm)
+
+    if prior_effort == "low" and len(clean_words) <= 3 and clean_words and set(clean_words).issubset(_AUTO_SIMPLE_CONTINUATIONS):
+        return "high" if prior_incomplete else "low"
+
+    if (
+        len(raw.split()) >= 22
+        or "```" in raw
+        or raw.count("\n") >= 3
+        or "traceback" in norm
+        or "error:" in norm
+        or "exception" in norm
+        or any(kw in norm for kw in _AUTO_HIGH_KEYWORDS)
+    ):
+        return "high"
+    return "low"
+
+
+def _build_project_context_pack(
+    project_root: Path,
+    *,
+    user_text: str,
+    is_scratch: bool,
+    is_initial_turn: bool,
+    editor_context: EditorContextIn | None = None,
+    prior_outlined_paths: set[str] | None = None,
+) -> str:
+    """Construye un paquete compacto (mapa inicial + outlines de @menciones/archivo activo) sin coste LLM."""
+    if not project_root.exists() or not project_root.is_dir():
+        return ""
+
+    sections: list[str] = []
+    files_cache: list[str] | None = None
+
+    def _get_files() -> list[str]:
+        nonlocal files_cache
+        if files_cache is None:
+            files_cache = list_all_files(project_root, max_files=300)
+        return files_cache
+
+    if is_initial_turn:
+        all_files = _get_files()
+        if all_files and (not is_scratch or len(all_files) > 0):
+            grouped: dict[str, list[str]] = {}
+            for rel in all_files:
+                parts = rel.split("/")
+                if len(parts) == 1:
+                    bucket = "raiz"
+                elif len(parts) == 2:
+                    bucket = parts[0]
+                else:
+                    bucket = f"{parts[0]}/{parts[1]}"
+                grouped.setdefault(bucket, []).append(rel if bucket == "raiz" else "/".join(parts[len(bucket.split("/")) :]) if bucket != "raiz" else rel)
+
+            total_tag = f"{len(all_files)}+" if len(all_files) >= 300 else str(len(all_files))
+            group_chunks: list[str] = []
+            budget = 1400
+            for bucket, items in grouped.items():
+                sample = items[:6]
+                extra = len(items) - len(sample)
+                suffix = f", +{extra}" if extra > 0 else ""
+                chunk = f"{bucket}=[{', '.join(sample)}{suffix}]"
+                if budget - len(chunk) - 2 < 0 and group_chunks:
+                    group_chunks.append("...")
+                    break
+                group_chunks.append(chunk)
+                budget -= len(chunk) + 2
+            sections.append(f"[Mapa inicial del proyecto ({total_tag} archivos): " + "; ".join(group_chunks) + "]")
+
+    already = prior_outlined_paths or set()
+    candidates: list[str] = []
+    seen_candidates: set[str] = set()
+
+    def _try_add_candidate(raw_path: str) -> None:
+        clean = raw_path.strip().strip("`'\"").rstrip(".,;:!?)")
+        if not clean or clean in seen_candidates:
+            return
+        try:
+            resolved = resolve_safe_path(project_root, clean)
+            if resolved.exists() and resolved.is_file():
+                rel = resolved.relative_to(project_root).as_posix()
+                if rel not in seen_candidates:
+                    seen_candidates.add(rel)
+                    candidates.append(rel)
+                return
+        except WorkspaceSecurityError:
+            return
+        # Si menciono solo nombre base (@App.tsx), buscar coincidencia unica en el arbol
+        if "/" not in clean and "\\" not in clean:
+            matches = [f for f in _get_files() if f.rsplit("/", 1)[-1].lower() == clean.lower()]
+            if len(matches) == 1 and matches[0] not in seen_candidates:
+                seen_candidates.add(matches[0])
+                candidates.append(matches[0])
+
+    for m in re.findall(r"(?:^|\s)@([^\s,;:'\"<>()\[\]]+)", user_text or ""):
+        _try_add_candidate(m)
+        if len(candidates) >= 3:
+            break
+
+    if len(candidates) < 3 and editor_context and editor_context.active_file:
+        active_clean = editor_context.active_file.strip().replace("\\", "/")
+        if active_clean and active_clean not in already:
+            _try_add_candidate(active_clean)
+
+    remaining_budget = 1800
+    for rel_path in candidates[:3]:
+        if remaining_budget < 220:
+            break
+        info = extract_file_outline_sync(
+            project_root,
+            rel_path,
+            max_items=35,
+            max_output_chars=min(900, remaining_budget),
+        )
+        if not info.get("ok"):
+            continue
+        if int(info.get("symbol_count") or 0) == 0 and int(info.get("total_lines") or 0) <= 40:
+            continue
+        block = (
+            f"[Outline automatico: {info['path']} ({info['total_lines']} lineas, "
+            f"{info['symbol_count']} simbolos)]\n{info['outline']}"
+        )
+        sections.append(block)
+        remaining_budget -= len(block)
+
+    if not sections:
+        return ""
+    return "\n\n" + "\n\n".join(sections)
 
 
 def _estimate_message_tokens(msg: dict[str, Any]) -> int:
@@ -408,6 +668,10 @@ class AgentOrchestrator:
         mode: str,
         is_scratch: bool,
         editor_context: EditorContextIn | None = None,
+        project_root: Path | None = None,
+        user_text: str = "",
+        is_initial_turn: bool = False,
+        prior_outlined_paths: set[str] | None = None,
     ) -> str:
         """Construye la nota contextual determinista asociada a un turno de usuario."""
         mode_note = ""
@@ -417,7 +681,17 @@ class AgentOrchestrator:
             mode_note = "\n\n[MODO ORQUESTADOR: tienes `run_subagent(role, task, mode)`. Delega exploraciones o ediciones concretas a subagentes con contexto limpio antes de sintetizar o verificar la solucion final.]"
         if is_scratch:
             mode_note += "\n\n[MODO SIN CARPETA DE PROYECTO: el usuario esta en una conversacion libre sin carpeta local abierta. No asumas codigo de ningun repositorio salvo archivos adjuntos o artefactos guardados con save_artifact.]"
-        return mode_note + _format_editor_context_note(editor_context)
+        pack_note = ""
+        if project_root is not None:
+            pack_note = _build_project_context_pack(
+                project_root,
+                user_text=user_text,
+                is_scratch=is_scratch,
+                is_initial_turn=is_initial_turn,
+                editor_context=editor_context,
+                prior_outlined_paths=prior_outlined_paths,
+            )
+        return mode_note + _format_editor_context_note(editor_context) + pack_note
 
     def _build_llm_messages(
         self,
@@ -853,6 +1127,11 @@ class AgentOrchestrator:
             max_steps = 12
 
         sub_tools = SUBAGENT_EDIT_TOOLS_SCHEMA if sub_mode == "edit" else PLAN_TOOLS_SCHEMA
+        sub_reasoning_effort = (
+            ("high" if sub_mode == "edit" else "low")
+            if reasoning_effort == "auto"
+            else _sanitize_llama_effort(reasoning_effort, fallback="high")
+        )
         sub_executor = ToolExecutor(
             project_id=project_id,
             project_root=project_root,
@@ -906,9 +1185,9 @@ class AgentOrchestrator:
                         async for ev in self.llama.stream_chat(
                             messages=payload,
                             tools=sub_tools,
-                            reasoning_effort=reasoning_effort,
+                            reasoning_effort=sub_reasoning_effort,
                             # Benchmark A/B: temp=0.4 logra 18/18 vs 14/18 a 0.6 en exactitud de tool calls edit_file
-                            temperature=0.4 if reasoning_effort != "off" else 0.1,
+                            temperature=0.4 if sub_reasoning_effort != "off" else 0.1,
                             max_tokens=(
                                 self.settings.max_output_tokens
                                 if sub_mode == "edit"
@@ -1051,10 +1330,27 @@ class AgentOrchestrator:
                 mode=req.mode,
                 reasoning_effort=req.reasoning_effort,
             )
-            user_context_note = self._build_turn_context_note(
+            prior_msgs = self.storage.list_recent_llm_messages(
+                session_id,
+                int(session.get("compacted_before_rowid") or 0),
+            )
+            prior_user_msgs = [m for m in prior_msgs if m.get("role") == "user"]
+            is_initial_turn = len(prior_user_msgs) == 0
+            prior_outlined_paths: set[str] = set()
+            for pm in prior_user_msgs:
+                cn = pm.get("context_note") or ""
+                for found_p in re.findall(r"\[Outline automatico:\s+([^\s(]+)\s+\(", cn):
+                    prior_outlined_paths.add(found_p)
+
+            user_context_note = await asyncio.to_thread(
+                self._build_turn_context_note,
                 mode=req.mode,
                 is_scratch=bool(project.get("is_scratch")),
                 editor_context=req.editor_context,
+                project_root=project_root if self.settings.ctx_size >= 4096 else None,
+                user_text=req.content,
+                is_initial_turn=is_initial_turn,
+                prior_outlined_paths=prior_outlined_paths,
             )
             user_msg = self.storage.add_message(
                 session_id,
@@ -1124,6 +1420,9 @@ class AgentOrchestrator:
             recent_tool_counts: dict[tuple[str, str], int] = {}
             repeat_count = 0
             steps_stale_iters = 0
+            consecutive_read_iters = 0
+            consecutive_read_calls = 0
+            consecutive_cmd_failures = 0
             length_continuations = 0
             pending_length_continuation = False
             pure_readonly_tools = {"list_dir", "find_files", "grep_search", "read_file", "file_outline", "inspect_image", "update_steps"}
@@ -1145,6 +1444,8 @@ class AgentOrchestrator:
                     norm_args["end_line"] = end
                 return (name, json.dumps(norm_args, sort_keys=True, ensure_ascii=False))
             attachment_cache: dict[str, dict[str, Any] | None] = {}
+            turn_base_effort: str | None = None
+            escalated_turn_effort = False
 
             for iteration in range(1, self.settings.max_iterations + 1):
                 if cancel_ev.is_set():
@@ -1235,7 +1536,31 @@ class AgentOrchestrator:
                         available_out = max(512, self.settings.ctx_size - est_tokens - 128)
                         req_max_tokens = min(req_max_tokens, available_out)
 
-                await emit_event({"type": "iteration_started", "iteration": iteration})
+                if turn_base_effort is None:
+                    turn_base_effort = _resolve_auto_reasoning_effort(
+                        requested_effort=req.reasoning_effort,
+                        mode=req.mode,
+                        user_content=req.content,
+                        attachments_count=len(req.attachments),
+                        history=history,
+                    )
+                iter_reasoning_effort = (
+                    "high"
+                    if (req.reasoning_effort == "auto" and escalated_turn_effort)
+                    else turn_base_effort
+                )
+                if consecutive_cmd_failures >= 3 and iter_reasoning_effort in ("low", "medium"):
+                    iter_reasoning_effort = "high"
+                    if req.reasoning_effort == "auto":
+                        escalated_turn_effort = True
+
+                await emit_event(
+                    {
+                        "type": "iteration_started",
+                        "iteration": iteration,
+                        "reasoning_effort": iter_reasoning_effort,
+                    }
+                )
 
                 stream_res: StreamResult | None = None
                 active_payload = llm_messages
@@ -1266,6 +1591,42 @@ class AgentOrchestrator:
                         "Continua exactamente desde la ultima palabra sin repetir lo ya escrito.]"
                     )
                     pending_length_continuation = False
+
+                iter_tools = active_tools
+                if req.mode in ("execute", "orchestrator"):
+                    if consecutive_read_iters >= 14:
+                        filtered = [
+                            t
+                            for t in active_tools
+                            if t.get("function", {}).get("name") not in _BROAD_DISCOVERY_TOOLS
+                        ]
+                        if filtered:
+                            iter_tools = filtered
+                        extra_ephemeral_notes.append(
+                            f"[FRENO DE EXPLORACION ACTIVO: llevas {consecutive_read_iters} iteraciones ({consecutive_read_calls} llamadas) "
+                            "seguidas solo leyendo sin editar, delegar ni preguntar. Las busquedas amplias quedan pausadas en este paso: "
+                            "usa `read_file` puntual si falta 1 archivo, delega con `run_subagent(mode='readonly')`, consulta con `ask_question`, "
+                            "aplica tus ediciones o entrega ya tu diagnostico final.]"
+                        )
+                    elif consecutive_read_iters >= 8 or consecutive_read_calls >= 18:
+                        extra_ephemeral_notes.append(
+                            f"[CONTROL ANTI-DERIVA: llevas {consecutive_read_iters} iteraciones ({consecutive_read_calls} llamadas) "
+                            "consecutivas de solo lectura sin avanzar. Consolida hallazgos: delega busqueda extensa a `run_subagent`, "
+                            "resuelve dudas con `ask_question`, o pasa a editar/concluir.]"
+                        )
+                elif consecutive_read_iters >= 14 or consecutive_read_calls >= 24:
+                    extra_ephemeral_notes.append(
+                        f"[CONTROL ANTI-DERIVA (PLAN): llevas {consecutive_read_iters} iteraciones leyendo. "
+                        "Sintetiza ya el plan con `save_artifact`, pregunta con `ask_question` si falta definir algo, o entrega tu respuesta.]"
+                    )
+
+                if consecutive_cmd_failures >= 3:
+                    extra_ephemeral_notes.append(
+                        f"[ALERTA DE ENSAYO-Y-ERROR: los ultimos {consecutive_cmd_failures} comandos `run_command` fallaron consecutivamente. "
+                        "Deten las pruebas a ciegas, analiza la causa raiz exacta a partir del stderr/codigo de salida "
+                        "o pregunta con `ask_question` si falta configuracion.]"
+                    )
+
                 if extra_ephemeral_notes:
                     active_payload = [
                         *llm_messages,
@@ -1289,10 +1650,10 @@ class AgentOrchestrator:
                         async with self._inference_turn(cancel_ev):
                             async for ev in self.llama.stream_chat(
                                 messages=active_payload,
-                                tools=active_tools,
-                                reasoning_effort=req.reasoning_effort,
+                                tools=iter_tools,
+                                reasoning_effort=iter_reasoning_effort,
                                 # Benchmark A/B: temp=0.4 logra 18/18 vs 14/18 a 0.6 en exactitud de tool calls edit_file
-                                temperature=0.4 if req.reasoning_effort != "off" else 0.1,
+                                temperature=0.4 if iter_reasoning_effort != "off" else 0.1,
                                 max_tokens=req_max_tokens,
                             ):
                                 if cancel_ev.is_set():
@@ -1363,6 +1724,7 @@ class AgentOrchestrator:
                 usage = dict(stream_res.usage or {})
                 if stream_res.timings:
                     usage["timings"] = stream_res.timings
+                usage["reasoning_effort"] = iter_reasoning_effort
                 prompt_toks = int(usage.get("prompt_tokens") or 0)
                 comp_toks = int(usage.get("completion_tokens") or 0)
                 last_prompt_tokens = prompt_toks
@@ -1496,6 +1858,27 @@ class AgentOrchestrator:
                                     ),
                                 }
                             )
+                        elif fn_name == "run_command":
+                            redundant_msg = _detect_redundant_shell_read_cmd(
+                                str(parsed_args.get("command") or "")
+                            )
+                            if redundant_msg:
+                                prepared_calls.append(
+                                    {
+                                        "tc": tc,
+                                        "name": fn_name,
+                                        "args": parsed_args,
+                                        "redundant_shell_read": True,
+                                        "preset_output": json.dumps(
+                                            {"ok": False, "error": redundant_msg},
+                                            ensure_ascii=False,
+                                        ),
+                                    }
+                                )
+                            else:
+                                prepared_calls.append(
+                                    {"tc": tc, "name": fn_name, "args": parsed_args, "preset_output": None}
+                                )
                         else:
                             prepared_calls.append(
                                 {"tc": tc, "name": fn_name, "args": parsed_args, "preset_output": None}
@@ -1546,6 +1929,35 @@ class AgentOrchestrator:
                     steps_stale_iters = 0
                 else:
                     steps_stale_iters += 1
+
+                # Contadores semanticos anti-deriva y ensayo-y-error para la siguiente iteracion
+                discovery_calls_now = 0
+                had_productive_action = False
+                for item in prepared_calls:
+                    fn_name = item["name"]
+                    if fn_name in _DISCOVERY_TOOLS or item.get("redundant_shell_read"):
+                        discovery_calls_now += 1
+                    elif fn_name in _PRODUCTIVE_ACTION_TOOLS:
+                        had_productive_action = True
+                        if fn_name in ("write_file", "edit_file", "ask_question"):
+                            consecutive_cmd_failures = 0
+                    elif fn_name == "run_command":
+                        had_productive_action = True
+                        try:
+                            cmd_out = json.loads(str(item.get("preset_output") or "{}"))
+                        except Exception:
+                            cmd_out = {}
+                        if cmd_out.get("ok") is True:
+                            consecutive_cmd_failures = 0
+                        elif isinstance(cmd_out, dict) and "ok" in cmd_out:
+                            consecutive_cmd_failures += 1
+
+                if had_productive_action:
+                    consecutive_read_iters = 0
+                    consecutive_read_calls = 0
+                elif discovery_calls_now > 0:
+                    consecutive_read_iters += 1
+                    consecutive_read_calls += discovery_calls_now
                 if repeat_count >= abort_threshold:
                     return await self._finalize_interrupted_turn(
                         session_id=session_id,

@@ -135,7 +135,7 @@ export function SettingsModal({
               <div>
                 <div className="settings-row-label">Politica de aprobacion de comandos</div>
                 <div className="settings-row-desc">
-                  Estilo Antigravity auto-aprueba tests, builds e inspeccion dentro del proyecto; solo pregunta para acciones sensibles, destructivas o rutas externas.
+                  Todo lo de dentro del proyecto se auto-ejecuta; solo pregunta para destructivos no versionados con git, cambios globales del sistema (servicios, registro) o rutas externas.
                 </div>
               </div>
               <select

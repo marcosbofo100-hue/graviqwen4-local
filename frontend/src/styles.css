@@ -2254,6 +2254,55 @@ button:disabled {
   color: #ddd6fe;
 }
 
+/* Utilidad global: spinner en rotacion (Loader2 de lucide) */
+.spin {
+  animation: spin-rotate 0.9s linear infinite;
+}
+@keyframes spin-rotate {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* Barra de estado mientras se dicta / transcribe / pule con IA */
+.dictation-processing-bar {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin: 0 0 6px;
+  padding: 5px 10px;
+  border-radius: 8px;
+  font-size: 11.5px;
+  font-weight: 500;
+  user-select: none;
+}
+.dictation-processing-bar.recording {
+  background: rgba(244, 63, 94, 0.1);
+  border: 1px solid rgba(244, 63, 94, 0.35);
+  color: #fecdd3;
+}
+.dictation-processing-bar.refining {
+  background: rgba(139, 92, 246, 0.12);
+  border: 1px solid rgba(139, 92, 246, 0.4);
+  color: #ddd6fe;
+}
+.dictation-processing-sub {
+  color: var(--text-muted);
+  font-weight: 400;
+}
+.dictation-rec-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #f43f5e;
+  flex-shrink: 0;
+  animation: pulse 1.2s ease-in-out infinite;
+}
+.composer-input.dictation-busy {
+  cursor: progress;
+  opacity: 0.85;
+}
+
 /* Right Contextual Panel */
 .context-panel {
   display: flex;
@@ -4147,6 +4196,26 @@ button:disabled {
   color: #fca5a5;
 }
 
+.approval-risk-badge.risk-system-global {
+  border-color: rgba(168, 85, 247, 0.45);
+  background: rgba(168, 85, 247, 0.14);
+  color: #d8b4fe;
+}
+
+.floating-approval-summary {
+  font-size: 12px;
+  color: var(--text-secondary);
+  line-height: 1.4;
+  padding: 0 2px;
+}
+
+.approval-summary-line {
+  font-size: 12px;
+  color: var(--text-secondary);
+  line-height: 1.4;
+  padding: 2px 2px 6px;
+}
+
 .btn-allow-prefix {
   display: inline-flex;
   align-items: center;
@@ -4208,6 +4277,57 @@ button:disabled {
   max-height: 290px;
   overflow-y: auto;
   padding-right: 2px;
+}
+
+/* Wizard paso a paso (propuesta B): barra segmentada + opciones verticales */
+.ask-question-segbar {
+  display: flex;
+  gap: 4px;
+}
+
+.ask-question-seg {
+  flex: 1;
+  height: 3px;
+  border-radius: 2px;
+  background: var(--border);
+  transition: background 0.2s;
+}
+
+.ask-question-seg.done {
+  background: var(--emerald);
+}
+
+.ask-question-seg.active {
+  background: var(--accent);
+}
+
+.ask-question-options-vertical {
+  flex-direction: column;
+  flex-wrap: nowrap;
+}
+
+.ask-question-options-vertical .ask-option-btn {
+  width: 100%;
+  justify-content: flex-start;
+}
+
+.ask-question-skip {
+  background: none;
+  border: none;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  cursor: pointer;
+  text-decoration: underline;
+  padding: 4px 6px;
+}
+
+.ask-question-skip:hover:not(:disabled) {
+  color: var(--text-secondary);
+}
+
+.ask-question-skip:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 
 .ask-question-block {

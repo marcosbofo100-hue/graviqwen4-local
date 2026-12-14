@@ -877,6 +877,7 @@ export const ChatPane = memo(function ChatPane({
   const [dictationState, setDictationState] = useState<'idle' | 'recording' | 'refining'>('idle');
   const [dictationSec, setDictationSec] = useState(0);
   const [dictationNote, setDictationNote] = useState<string | null>(null);
+  const [interimBusy, setInterimBusy] = useState(false);
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
   const [checkpointMenuMsgId, setCheckpointMenuMsgId] = useState<string | null>(null);
   const [restoringCheckpoint, setRestoringCheckpoint] = useState(false);
@@ -969,6 +970,7 @@ export const ChatPane = memo(function ChatPane({
         const ctrl = new AbortController();
         interimAbortRef.current = ctrl;
         interimInFlightRef.current = true;
+        setInterimBusy(true);
         void api
           .transcribeAudio(wav, {
             projectId,
@@ -987,6 +989,7 @@ export const ChatPane = memo(function ChatPane({
           })
           .finally(() => {
             interimInFlightRef.current = false;
+            setInterimBusy(false);
           });
       }
     }, 350);
@@ -1000,6 +1003,7 @@ export const ChatPane = memo(function ChatPane({
     if (dictationState === 'recording') {
       dictationActiveRef.current = false;
       interimAbortRef.current?.abort();
+      setInterimBusy(false);
       const rec = recorderRef.current;
       recorderRef.current = null;
       if (!rec) {
@@ -1226,6 +1230,16 @@ export const ChatPane = memo(function ChatPane({
     setComposerTrigger(null);
     setDraft('');
     onSendMessage(trimmed);
+    // Llevar el scroll al pie al enviar: el usuario debe ver su mensaje
+    // aunque la barra estuviera en medio del historial. Doble pasada
+    // (inmediata + rAF) porque el mensaje entra tras el re-render.
+    const el = scrollContainerRef.current;
+    if (el) {
+      el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+      window.requestAnimationFrame(() => {
+        el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+      });
+    }
   }
 
   function handleKeyDown(e: React.KeyboardEvent<HTMLTextAreaElement>) {
@@ -2041,22 +2055,56 @@ export const ChatPane = memo(function ChatPane({
             </div>
           )}
 
+          {dictationState !== 'idle' && (
+            <div
+              className={`dictation-processing-bar ${dictationState}`}
+              role="status"
+              aria-live="polite"
+            >
+              {dictationState === 'recording' ? (
+                <>
+                  <span className="dictation-rec-dot" aria-hidden="true" />
+                  <span>Escuchando ({dictationSec}s)</span>
+                  {interimBusy && (
+                    <>
+                      <Loader2 size={11} className="spin" style={{ color: 'var(--violet)' }} />
+                      <span className="dictation-processing-sub">Transcribiendo audio...</span>
+                    </>
+                  )}
+                </>
+              ) : (
+                <>
+                  <Loader2 size={12} className="spin" style={{ color: 'var(--violet)' }} />
+                  <span>
+                    {autoRefineVoice
+                      ? 'Transcribiendo y puliendo con Qwen4...'
+                      : 'Transcribiendo audio...'}
+                  </span>
+                </>
+              )}
+            </div>
+          )}
+
           <textarea
             ref={textareaRef}
-            className="composer-input"
+            className={`composer-input ${dictationState !== 'idle' ? 'dictation-busy' : ''}`}
             value={draft}
             onChange={handleDraftChange}
             onKeyDown={handleKeyDown}
             onClick={(e) => syncTriggerAtCaret(draft, e.currentTarget.selectionStart)}
             onPaste={handlePaste}
             placeholder={
-              !hasProject
-                ? 'Conectando con el espacio de trabajo...'
-                : isScratchWorkspace
-                  ? 'Pregunta lo que quieras (/ comandos, Enter enviar, Ctrl+V captura)...'
-                  : 'Pregunta lo que quieras (@ archivo, / comandos, Enter enviar, Ctrl+V captura)...'
+              dictationState === 'recording'
+                ? 'Escuchando... habla con claridad'
+                : dictationState === 'refining'
+                  ? 'Procesando dictado...'
+                  : !hasProject
+                    ? 'Conectando con el espacio de trabajo...'
+                    : isScratchWorkspace
+                      ? 'Pregunta lo que quieras (/ comandos, Enter enviar, Ctrl+V captura)...'
+                      : 'Pregunta lo que quieras (@ archivo, / comandos, Enter enviar, Ctrl+V captura)...'
             }
-            disabled={!hasSession || isRunning}
+            disabled={!hasSession || isRunning || dictationState !== 'idle'}
           />
 
           <div className="composer-footer">
@@ -2101,8 +2149,9 @@ export const ChatPane = memo(function ChatPane({
                 className="composer-pill-select"
                 value={reasoningEffort}
                 onChange={(e) => onChangeReasoningEffort(e.target.value as ReasoningEffort)}
-                title="Nivel de pensamiento"
+                title="Nivel de pensamiento (Auto elige Low/High por turno cuidando KV-cache)"
               >
+                <option value="auto">Auto</option>
                 <option value="off">Off</option>
                 <option value="low">Low</option>
                 <option value="high">High</option>

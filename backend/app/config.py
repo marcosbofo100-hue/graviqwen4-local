@@ -18,7 +18,7 @@ UI_SETTINGS_PATH = REPO_ROOT / "config" / "ui_settings.json"
 DEFAULT_UI_SETTINGS: dict[str, Any] = {
     "theme": "antigravity",
     "mode": "execute",
-    "reasoning_effort": "high",
+    "reasoning_effort": "auto",
     "diff_policy": "auto",
     "auto_approve_readonly_cmds": True,
     "command_policy": "smart",

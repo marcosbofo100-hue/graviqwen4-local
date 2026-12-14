@@ -153,7 +153,17 @@ def test_websocket_full_agent_loop_with_diff_and_command_approvals(tmp_path: Pat
 
     seen_types: list[str] = []
     with client.websocket_connect(f"/ws/sessions/{sess['id']}") as websocket:
-        websocket.send_json({"action": "start_turn", "content": "Cambia VAL a 2 y compruebalo", "diff_policy": "ask"})
+        websocket.send_json(
+            {
+                "action": "start_turn",
+                "content": "Cambia VAL a 2 y compruebalo",
+                "diff_policy": "ask",
+                # "strict" garantiza que el comando del mock (Write-Output 'ok'; exit 0,
+                # clasificado como "sensitive") exija aprobacion explicita y no se
+                # auto-ejecute bajo la politica "smart" por defecto.
+                "command_policy": "strict",
+            }
+        )
         while True:
             ev = websocket.receive_json()
             seen_types.append(ev["type"])
@@ -2578,7 +2588,7 @@ def test_multi_session_question_does_not_block_other_project_and_hydrates_detail
                                 "id": "tc_ask_1",
                                 "type": "function",
                                 "function": {
-                                    "name": "ask_user_question",
+                                    "name": "ask_question",
                                     "arguments": json.dumps(
                                         {
                                             "questions": [
@@ -2621,6 +2631,7 @@ def test_multi_session_question_does_not_block_other_project_and_hydrates_detail
             for _ in range(25):
                 ev = ws_a.receive_json()
                 assert ev.get("session_id") == sa["id"]
+                assert ev.get("type") != "error", f"Error WS inesperado: {ev}"
                 if ev.get("type") == "user_question_required":
                     q_id = ev["question"]["id"]
                     break
@@ -2657,6 +2668,7 @@ def test_multi_session_question_does_not_block_other_project_and_hydrates_detail
             for _ in range(25):
                 ev = ws_a.receive_json()
                 assert ev.get("session_id") == sa["id"]
+                assert ev.get("type") != "error", f"Error WS inesperado: {ev}"
                 if ev.get("type") == "run_finished":
                     finished = True
                     break
@@ -2670,4 +2682,495 @@ def test_multi_session_question_does_not_block_other_project_and_hydrates_detail
 
 
 
+
+
+
+def test_detect_redundant_shell_read_cmd_filters_appropriately() -> None:
+    """Bloquea Select-String/Get-Content/rg simples pero permite pipelines reales y colas de logs."""
+    from app.agent_loop import _detect_redundant_shell_read_cmd
+
+    assert _detect_redundant_shell_read_cmd("Select-String -Path app.py -Pattern foo") is not None
+    assert _detect_redundant_shell_read_cmd("Select-String -Path a.py -Pattern x | Select-Object -First 10") is not None
+    assert _detect_redundant_shell_read_cmd("Get-Content src/main.py") is not None
+    assert _detect_redundant_shell_read_cmd("rg -n foo backend/") is not None
+
+    # Permitidos
+    assert _detect_redundant_shell_read_cmd("Get-Content logs/app.log -Tail 30") is None
+    assert _detect_redundant_shell_read_cmd("Get-Content config.json | ConvertFrom-Json") is None
+    assert _detect_redundant_shell_read_cmd("pytest -q | Select-String FAILED") is None
+    assert _detect_redundant_shell_read_cmd(r"Get-Content C:\Windows\win.ini") is None
+
+
+def test_exploratory_drift_guard_and_broad_search_brake(tmp_path: Path) -> None:
+    """Tras 8 lecturas inyecta aviso anti-deriva; tras 14 pausa list_dir/find_files/grep_search hasta editar."""
+    script: list[list[dict[str, Any]]] = []
+    for idx in range(14):
+        script.append(
+            [
+                {
+                    "type": "done",
+                    "result": StreamResult(
+                        tool_calls=[
+                            {
+                                "id": f"tc_r_{idx}",
+                                "type": "function",
+                                "function": {
+                                    "name": "read_file",
+                                    "arguments": json.dumps({"path": f"f_{idx}.txt"}),
+                                },
+                            }
+                        ]
+                    ),
+                }
+            ]
+        )
+    script.append(
+        [
+            {
+                "type": "done",
+                "result": StreamResult(
+                    tool_calls=[
+                        {
+                            "id": "tc_w_1",
+                            "type": "function",
+                            "function": {
+                                "name": "write_file",
+                                "arguments": '{"path": "out.txt", "content": "hecho\\n"}',
+                            },
+                        }
+                    ]
+                ),
+            }
+        ]
+    )
+    script.append([{"type": "done", "result": StreamResult(content="Listo sin deriva.")}])
+
+    from app.config import Settings
+    from app.main import create_app
+
+    fake = FakeLlamaClient(script)
+    ws = tmp_path / "workspace"
+    ws.mkdir(parents=True, exist_ok=True)
+    cfg = Settings(
+        repo_root=tmp_path,
+        llama_base_url="http://127.0.0.1:8080",
+        db_path=tmp_path / "agent.sqlite",
+        uploads_dir=tmp_path / "uploads",
+        ctx_size=32768,
+        compaction_threshold=0.75,
+        max_iterations=25,
+        default_image_max_px=1280,
+        default_video_max_frames=8,
+        command_timeout_s=20,
+        profile={"n_cpu_moe": 28, "mtp_enabled": False},
+        ui_settings_path=tmp_path / "ui_settings.json",
+    )
+    app = create_app(settings=cfg, llama_client=fake)  # type: ignore[arg-type]
+    for idx in range(14):
+        (ws / f"f_{idx}.txt").write_text(f"contenido {idx}\n", encoding="utf-8")
+
+    with TestClient(app) as client:
+        proj = client.post("/api/projects", json={"root_path": str(ws)}).json()
+        sess = client.post(f"/api/projects/{proj['id']}/sessions", json={"mode": "execute"}).json()
+        res = client.post(
+            f"/api/sessions/{sess['id']}/messages",
+            json={"content": "Revisa todos y genera out.txt", "mode": "execute", "diff_policy": "auto"},
+        )
+        assert res.status_code == 200
+        assert res.json()["message"]["content"] == "Listo sin deriva."
+
+    assert len(fake.calls) == 16
+    assert "[CONTROL ANTI-DERIVA:" in str(fake.calls[8]["messages"][-1]["content"])
+
+    call_15 = fake.calls[14]
+    assert "[FRENO DE EXPLORACION ACTIVO:" in str(call_15["messages"][-1]["content"])
+    tool_names_15 = {t["function"]["name"] for t in (call_15["tools"] or [])}
+    assert "grep_search" not in tool_names_15
+    assert "find_files" not in tool_names_15
+    assert "list_dir" not in tool_names_15
+    assert "write_file" in tool_names_15
+    assert "ask_question" in tool_names_15
+
+    tool_names_16 = {t["function"]["name"] for t in (fake.calls[15]["tools"] or [])}
+    assert {"grep_search", "find_files", "list_dir"}.issubset(tool_names_16)
+
+
+def test_command_failure_streak_escalates_reasoning_to_high_and_blocks_redundant_select_string(
+    tmp_path: Path,
+) -> None:
+    """Tres fallos seguidos de run_command escalan reasoning_effort a 'high'; comando exitoso lo restaura."""
+    script = [
+        [
+            {
+                "type": "done",
+                "result": StreamResult(
+                    tool_calls=[
+                        {
+                            "id": "tc_sls",
+                            "type": "function",
+                            "function": {
+                                "name": "run_command",
+                                "arguments": '{"command": "Select-String -Path a.txt -Pattern x"}',
+                            },
+                        }
+                    ]
+                ),
+            }
+        ],
+        [
+            {
+                "type": "done",
+                "result": StreamResult(
+                    tool_calls=[
+                        {
+                            "id": "tc_c1",
+                            "type": "function",
+                            "function": {"name": "run_command", "arguments": '{"command": "python -c \\"import sys; sys.exit(1)\\""}'},
+                        }
+                    ]
+                ),
+            }
+        ],
+        [
+            {
+                "type": "done",
+                "result": StreamResult(
+                    tool_calls=[
+                        {
+                            "id": "tc_c2",
+                            "type": "function",
+                            "function": {"name": "run_command", "arguments": '{"command": "python -c \\"import sys; sys.exit(2)\\""}'},
+                        }
+                    ]
+                ),
+            }
+        ],
+        [
+            {
+                "type": "done",
+                "result": StreamResult(
+                    tool_calls=[
+                        {
+                            "id": "tc_c3",
+                            "type": "function",
+                            "function": {"name": "run_command", "arguments": '{"command": "python -c \\"import sys; sys.exit(3)\\""}'},
+                        }
+                    ]
+                ),
+            }
+        ],
+        [
+            {
+                "type": "done",
+                "result": StreamResult(
+                    tool_calls=[
+                        {
+                            "id": "tc_ok",
+                            "type": "function",
+                            "function": {"name": "run_command", "arguments": '{"command": "python -c \\"print(123)\\""}'},
+                        }
+                    ]
+                ),
+            }
+        ],
+        [{"type": "done", "result": StreamResult(content="Resuelto tras diagnosticar.")}],
+    ]
+
+    from app.config import Settings
+    from app.main import create_app
+
+    fake = FakeLlamaClient(script)
+    ws = tmp_path / "workspace"
+    ws.mkdir(parents=True, exist_ok=True)
+    cfg = Settings(
+        repo_root=tmp_path,
+        llama_base_url="http://127.0.0.1:8080",
+        db_path=tmp_path / "agent.sqlite",
+        uploads_dir=tmp_path / "uploads",
+        ctx_size=32768,
+        compaction_threshold=0.75,
+        max_iterations=25,
+        default_image_max_px=1280,
+        default_video_max_frames=8,
+        command_timeout_s=20,
+        profile={"n_cpu_moe": 28, "mtp_enabled": False},
+        ui_settings_path=tmp_path / "ui_settings.json",
+    )
+    app = create_app(settings=cfg, llama_client=fake)  # type: ignore[arg-type]
+    (ws / "a.txt").write_text("hola\n", encoding="utf-8")
+
+    with TestClient(app) as client:
+        proj = client.post("/api/projects", json={"root_path": str(ws)}).json()
+        sess = client.post(f"/api/projects/{proj['id']}/sessions", json={"mode": "execute"}).json()
+        res = client.post(
+            f"/api/sessions/{sess['id']}/messages",
+            json={
+                "content": "Prueba y diagnostica",
+                "mode": "execute",
+                "reasoning_effort": "low",
+                "command_policy": "workspace_auto",
+            },
+        )
+        assert res.status_code == 200
+        assert res.json()["message"]["content"] == "Resuelto tras diagnosticar."
+        detail = client.get(f"/api/sessions/{sess['id']}").json()
+
+    tool_msgs = [m for m in detail["messages"] if m["role"] == "tool"]
+    sls_out = json.loads(tool_msgs[0]["content"])
+    assert sls_out["ok"] is False
+    assert "grep_search" in sls_out["error"]
+
+    assert [c["reasoning_effort"] for c in fake.calls] == ["low", "low", "low", "low", "high", "low"]
+    assert "[ALERTA DE ENSAYO-Y-ERROR:" in str(fake.calls[4]["messages"][-1]["content"])
+
+
+def test_context_pack_injects_map_and_outlines_only_once_preserving_kv_cache(tmp_path: Path) -> None:
+    """Turno 1 inyecta mapa compacto + outline de @archivo/editor; Turno 2 no los duplica y conserva KV."""
+    fake = FakeLlamaClient(
+        [
+            [{"type": "done", "result": StreamResult(content="Turno 1 analizado.")}],
+            [{"type": "done", "result": StreamResult(content="Turno 2 continuado.")}],
+        ]
+    )
+    ws, app = make_test_app(tmp_path, fake)
+    (ws / "README.md").write_text("# Proyecto Demo\n\n## Uso\nDetalle.\n", encoding="utf-8")
+    (ws / "src").mkdir(parents=True, exist_ok=True)
+    (ws / "src" / "sample.py").write_text(
+        "class Worker:\n    def run(self):\n        return 1\n\ndef procesar_datos(items):\n    return len(items)\n",
+        encoding="utf-8",
+    )
+    (ws / "ui").mkdir(parents=True, exist_ok=True)
+    (ws / "ui" / "view.tsx").write_text(
+        "export function PanelView() {\n  return null;\n}\n",
+        encoding="utf-8",
+    )
+
+    with TestClient(app) as client:
+        proj = client.post("/api/projects", json={"root_path": str(ws)}).json()
+        sess = client.post(f"/api/projects/{proj['id']}/sessions", json={"mode": "execute"}).json()
+
+        r1 = client.post(
+            f"/api/sessions/{sess['id']}/messages",
+            json={
+                "content": "Revisa @sample.py y lo que tengo abierto",
+                "mode": "execute",
+                "editor_context": {"active_file": "ui/view.tsx", "cursor_line": 2},
+            },
+        )
+        assert r1.status_code == 200
+
+        r2 = client.post(
+            f"/api/sessions/{sess['id']}/messages",
+            json={
+                "content": "Ahora dime que hace ese componente",
+                "mode": "execute",
+                "editor_context": {"active_file": "ui/view.tsx", "cursor_line": 2},
+            },
+        )
+        assert r2.status_code == 200
+
+    assert len(fake.calls) == 2
+    t1_user = str(fake.calls[0]["messages"][-1]["content"])
+    assert "[Mapa inicial del proyecto (3 archivos):" in t1_user
+    assert "[Outline automatico: src/sample.py" in t1_user
+    assert "def procesar_datos()" in t1_user
+    assert "[Outline automatico: ui/view.tsx" in t1_user
+    assert "PanelView" in t1_user
+
+    # En Turno 2: Turno 1 sigue congelado exactamente igual, y Turno 2 no repite ni mapa ni view.tsx
+    t2_msgs = fake.calls[1]["messages"]
+    assert str(t2_msgs[1]["content"]) == t1_user
+    t2_user = str(t2_msgs[-1]["content"])
+    assert "[Mapa inicial del proyecto" not in t2_user
+    assert "[Outline automatico: ui/view.tsx" not in t2_user
+
+
+def test_resolve_auto_reasoning_effort_rules() -> None:
+    """Verifica clasificacion low/high por complejidad, afinidad KV y sanitizacion."""
+    from app.agent_loop import _resolve_auto_reasoning_effort, _sanitize_llama_effort
+
+    assert _sanitize_llama_effort("auto") == "high"
+    assert _sanitize_llama_effort("medium") == "low"
+    assert _sanitize_llama_effort("off") == "off"
+    assert _sanitize_llama_effort("high") == "high"
+
+    # Prompt simple en execute -> low
+    assert (
+        _resolve_auto_reasoning_effort(
+            requested_effort="auto",
+            mode="execute",
+            user_content="Lee README.md y dime el puerto",
+        )
+        == "low"
+    )
+    # Prompt de debugging / arquitectura / largo / adjuntos / plan -> high
+    assert (
+        _resolve_auto_reasoning_effort(
+            requested_effort="auto",
+            mode="execute",
+            user_content="Depura el Traceback error: memory leak en agent_loop.py",
+        )
+        == "high"
+    )
+    assert (
+        _resolve_auto_reasoning_effort(
+            requested_effort="auto",
+            mode="plan",
+            user_content="Organiza tareas",
+        )
+        == "high"
+    )
+    assert (
+        _resolve_auto_reasoning_effort(
+            requested_effort="auto",
+            mode="execute",
+            user_content="Revisa esto",
+            attachments_count=1,
+        )
+        == "high"
+    )
+    # KV-cache stickiness: una vez en high en ventana no compactada, un "ok" no degrada a low
+    history_high = [
+        {"role": "user", "content": "Analiza el bug"},
+        {"role": "assistant", "content": "Diagnostico listo.", "usage": {"reasoning_effort": "high"}},
+        {"role": "user", "content": "ok"},
+    ]
+    assert (
+        _resolve_auto_reasoning_effort(
+            requested_effort="auto",
+            mode="execute",
+            user_content="ok",
+            history=history_high,
+        )
+        == "high"
+    )
+    # En low, una confirmacion simple se mantiene en low si el turno previo termino limpio
+    history_low = [
+        {"role": "user", "content": "Cambia el titulo"},
+        {"role": "assistant", "content": "Actualizado.", "usage": {"reasoning_effort": "low"}},
+        {"role": "user", "content": "gracias"},
+    ]
+    assert (
+        _resolve_auto_reasoning_effort(
+            requested_effort="auto",
+            mode="execute",
+            user_content="gracias",
+            history=history_low,
+        )
+        == "low"
+    )
+
+
+def test_auto_reasoning_never_leaks_and_sticks_kv_cache(tmp_path: Path) -> None:
+    """Modo 'auto' resuelve 'low'/'high' sin enviar 'auto' al LLM, persiste en usage y mantiene KV-sticky."""
+    fake = FakeLlamaClient(
+        [
+            [{"type": "done", "result": StreamResult(content="Puerto 5173.", usage={"prompt_tokens": 20, "completion_tokens": 5})}],
+            [{"type": "done", "result": StreamResult(content="Causa raiz corregida.", usage={"prompt_tokens": 60, "completion_tokens": 8})}],
+            [{"type": "done", "result": StreamResult(content="Continuado en high.", usage={"prompt_tokens": 75, "completion_tokens": 6})}],
+        ]
+    )
+    ws, app = make_test_app(tmp_path, fake)
+
+    with TestClient(app) as client:
+        proj = client.post("/api/projects", json={"root_path": str(ws)}).json()
+        # SessionCreate por defecto usa 'auto'
+        sess = client.post(f"/api/projects/{proj['id']}/sessions", json={"mode": "execute"}).json()
+        assert sess["reasoning_effort"] == "auto"
+
+        # Turno 1 simple -> low
+        r1 = client.post(
+            f"/api/sessions/{sess['id']}/messages",
+            json={"content": "Dime el puerto del frontend", "mode": "execute", "reasoning_effort": "auto"},
+        )
+        assert r1.status_code == 200
+        assert r1.json()["message"]["usage"]["reasoning_effort"] == "low"
+
+        # Turno 2 de debugging -> escala a high
+        r2 = client.post(
+            f"/api/sessions/{sess['id']}/messages",
+            json={"content": "Depura este traceback y explica la causa raiz", "mode": "execute", "reasoning_effort": "auto"},
+        )
+        assert r2.status_code == 200
+        assert r2.json()["message"]["usage"]["reasoning_effort"] == "high"
+
+        # Turno 3 corto ("ok") -> mantiene 'high' (sticky) para preservar prefijo KV
+        r3 = client.post(
+            f"/api/sessions/{sess['id']}/messages",
+            json={"content": "ok", "mode": "execute", "reasoning_effort": "auto"},
+        )
+        assert r3.status_code == 200
+        assert r3.json()["message"]["usage"]["reasoning_effort"] == "high"
+
+    assert [c["reasoning_effort"] for c in fake.calls] == ["low", "high", "high"]
+    assert all(c["reasoning_effort"] in ("off", "low", "high", "xhigh") for c in fake.calls)
+
+
+def test_auto_reasoning_subagent_readonly_low_vs_edit_high(tmp_path: Path) -> None:
+    """En modo orchestrator+auto, el padre va en high, subagente readonly en low y subagente edit en high."""
+    fake = FakeLlamaClient(
+        [
+            # 1. Padre (high) invoca subagente readonly
+            [
+                {
+                    "type": "done",
+                    "result": StreamResult(
+                        tool_calls=[
+                            {
+                                "id": "sa_ro",
+                                "type": "function",
+                                "function": {
+                                    "name": "run_subagent",
+                                    "arguments": json.dumps({"role": "Explorer", "mode": "readonly", "task": "Lee demo.txt"}),
+                                },
+                            }
+                        ],
+                        usage={"prompt_tokens": 50, "completion_tokens": 12},
+                    ),
+                }
+            ],
+            # 2. Subagente readonly (low) responde
+            [{"type": "done", "result": StreamResult(content="demo.txt dice hola", usage={"prompt_tokens": 30, "completion_tokens": 6})}],
+            # 3. Padre (high) invoca subagente edit
+            [
+                {
+                    "type": "done",
+                    "result": StreamResult(
+                        tool_calls=[
+                            {
+                                "id": "sa_ed",
+                                "type": "function",
+                                "function": {
+                                    "name": "run_subagent",
+                                    "arguments": json.dumps({"role": "Editor", "mode": "edit", "task": "Actualiza demo.txt"}),
+                                },
+                            }
+                        ],
+                        usage={"prompt_tokens": 70, "completion_tokens": 12},
+                    ),
+                }
+            ],
+            # 4. Subagente edit (high) responde
+            [{"type": "done", "result": StreamResult(content="Edicion completa", usage={"prompt_tokens": 35, "completion_tokens": 8})}],
+            # 5. Padre (high) cierra
+            [{"type": "done", "result": StreamResult(content="Todo coordinado.", usage={"prompt_tokens": 90, "completion_tokens": 6})}],
+        ]
+    )
+    ws, app = make_test_app(tmp_path, fake)
+    (ws / "demo.txt").write_text("hola\n", encoding="utf-8")
+
+    with TestClient(app) as client:
+        proj = client.post("/api/projects", json={"root_path": str(ws)}).json()
+        sess = client.post(
+            f"/api/projects/{proj['id']}/sessions",
+            json={"mode": "orchestrator", "reasoning_effort": "auto"},
+        ).json()
+        res = client.post(
+            f"/api/sessions/{sess['id']}/messages",
+            json={"content": "Coordina lectura y edicion", "mode": "orchestrator", "reasoning_effort": "auto"},
+        )
+        assert res.status_code == 200
+        assert res.json()["message"]["content"] == "Todo coordinado."
+
+    assert [c["reasoning_effort"] for c in fake.calls] == ["high", "low", "high", "high", "high"]
 

@@ -21,6 +21,7 @@ from .approvals import ApprovalManager
 from .command_guard import (
     check_protected_process_kill,
     classify_command,
+    classify_destructive_file_command,
     is_readonly_command,
     should_auto_approve,
 )
@@ -204,7 +205,7 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                     "command": {"type": "string", "description": "Comando de PowerShell a ejecutar."},
                     "summary": {
                         "type": "string",
-                        "description": "Resumen corto de 3 a 7 palabras de lo que hace el comando, ej. 'Ejecutar compilacion de TypeScript'.",
+                        "description": "OBLIGATORIO. Descripcion corta en espanol (5 a 12 palabras) de QUE hace el comando y POR QUE, en lenguaje para un usuario no tecnico, ej. 'Compilar el frontend para detectar errores de tipos', 'Deshabilitar el servicio de actualizacion de Brave'. Se muestra al usuario antes de ejecutar.",
                     },
                     "cwd": {"type": "string", "description": "Subcarpeta relativa donde ejecutar (por defecto '.')."},
                 },
@@ -391,6 +392,104 @@ def _write_text_raw(target_path: Path, content: str) -> None:
 def _read_head_bytes(target_path: Path, limit: int = 4096) -> bytes:
     with target_path.open("rb") as f:
         return f.read(limit)
+
+
+def extract_file_outline_sync(
+    project_root: Path,
+    rel_path: str,
+    *,
+    max_items: int = 200,
+    max_output_chars: int = MAX_TOOL_OUTPUT_CHARS,
+) -> dict[str, Any]:
+    """Extrae simbolos, funciones o secciones clave con rangos de linea (reusable en tools y Context Pack)."""
+    try:
+        target = resolve_safe_path(project_root, rel_path)
+    except WorkspaceSecurityError as exc:
+        return {"ok": False, "error": str(exc)}
+    if not target.exists() or not target.is_file():
+        return {"ok": False, "error": f"Archivo no encontrado: {rel_path}"}
+    try:
+        if target.stat().st_size > 2_000_000:
+            return {"ok": False, "error": f"Archivo demasiado grande para esquema automatico: {rel_path}"}
+    except OSError as exc:
+        return {"ok": False, "error": str(exc)}
+
+    head = _read_head_bytes(target, 4096)
+    if b"\x00" in head:
+        return {"ok": False, "error": f"El archivo '{rel_path}' parece binario."}
+
+    text = _read_text_raw(target)
+    lines = text.splitlines()
+    total_lines = len(lines)
+    rel = target.relative_to(project_root).as_posix()
+    ext = target.suffix.lower()
+
+    items: list[str] = []
+    if ext == ".py":
+        try:
+            tree = ast.parse(text)
+
+            def _walk(node: ast.AST, prefix: str = "") -> None:
+                for child in ast.iter_child_nodes(node):
+                    if isinstance(child, ast.ClassDef):
+                        end_ln = getattr(child, "end_lineno", child.lineno)
+                        items.append(f"L{child.lineno}-L{end_ln}: class {prefix}{child.name}")
+                        _walk(child, f"{prefix}{child.name}.")
+                    elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        kind = "async def" if isinstance(child, ast.AsyncFunctionDef) else "def"
+                        end_ln = getattr(child, "end_lineno", child.lineno)
+                        items.append(f"L{child.lineno}-L{end_ln}: {kind} {prefix}{child.name}()")
+
+            _walk(tree)
+        except SyntaxError:
+            items = []
+
+    if not items and ext in {".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts", ".py"}:
+        pat = re.compile(
+            r"^\s*(?:export\s+(?:default\s+)?)?(?:async\s+)?(?:function\*?|class|interface|type|enum|def)\s+([A-Za-z_][\w$]*)"
+            r"|^\s*(?:export\s+)?const\s+([A-Za-z_][\w$]*)\s*=\s*(?:memo\(|forwardRef\(|async\s*\(|\(|[A-Za-z_][\w$]*\s*=>)"
+        )
+        for idx, ln in enumerate(lines, start=1):
+            if pat.match(ln):
+                items.append(f"L{idx}: {ln.strip()[:100]}")
+    elif not items and ext in {".css", ".scss", ".less"}:
+        sec_pat = re.compile(
+            r"^\s*/\*\s*[=\-]{3,}\s*(.+?)\s*[=\-]*\s*\*/|^\s*(@media|@keyframes|[.#][A-Za-z_][\w\-]*[^{]*)\{"
+        )
+        for idx, ln in enumerate(lines, start=1):
+            if sec_pat.match(ln):
+                items.append(f"L{idx}: {ln.strip()[:100]}")
+    elif not items and ext in {".md", ".mdx"}:
+        for idx, ln in enumerate(lines, start=1):
+            if re.match(r"^\s{0,3}#{1,4}\s+\S", ln):
+                items.append(f"L{idx}: {ln.strip()[:100]}")
+    elif not items and ext in {".html", ".htm", ".vue", ".svelte"}:
+        tag_pat = re.compile(
+            r"^\s*<(header|nav|main|section|footer|article|aside|script|style)\b[^>]*>|id=[\"']([^\"']+)[\"']",
+            re.IGNORECASE,
+        )
+        for idx, ln in enumerate(lines, start=1):
+            if tag_pat.search(ln):
+                items.append(f"L{idx}: {ln.strip()[:100]}")
+    elif not items and ext == ".json":
+        for idx, ln in enumerate(lines, start=1):
+            if re.match(r'^\s{2}"[^"]+"\s*:', ln):
+                items.append(f"L{idx}: {ln.strip()[:100]}")
+
+    truncated = len(items) > max_items
+    shown = items[:max_items]
+    return {
+        "ok": True,
+        "path": rel,
+        "total_lines": total_lines,
+        "symbol_count": len(items),
+        "truncated": truncated,
+        "outline": (
+            _truncate("\n".join(shown), max_output_chars)
+            if shown
+            else "(sin simbolos estructurales detectados; usa read_file por tramos de lineas)"
+        ),
+    }
 
 
 def _match_eol(text: str, reference: str) -> str:
@@ -1012,80 +1111,11 @@ class ToolExecutor:
         }
 
     async def _file_outline(self, args: dict[str, Any]) -> dict[str, Any]:
-        target = resolve_safe_path(self.project_root, str(args.get("path", "")))
-        if not target.exists() or not target.is_file():
-            return {"ok": False, "error": f"Archivo no encontrado: {args.get('path', '')}"}
-        head = await asyncio.to_thread(_read_head_bytes, target, 4096)
-        if b"\x00" in head:
-            return {"ok": False, "error": f"El archivo '{args.get('path', '')}' parece binario."}
-
-        text = await asyncio.to_thread(_read_text_raw, target)
-        lines = text.splitlines()
-        total_lines = len(lines)
-        rel = target.relative_to(self.project_root).as_posix()
-        ext = target.suffix.lower()
-
-        def _extract() -> list[str]:
-            items: list[str] = []
-            if ext == ".py":
-                try:
-                    tree = ast.parse(text)
-                    def _walk(node: ast.AST, prefix: str = "") -> None:
-                        for child in ast.iter_child_nodes(node):
-                            if isinstance(child, ast.ClassDef):
-                                end_ln = getattr(child, "end_lineno", child.lineno)
-                                items.append(f"L{child.lineno}-L{end_ln}: class {prefix}{child.name}")
-                                _walk(child, f"{prefix}{child.name}.")
-                            elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                                kind = "async def" if isinstance(child, ast.AsyncFunctionDef) else "def"
-                                end_ln = getattr(child, "end_lineno", child.lineno)
-                                items.append(f"L{child.lineno}-L{end_ln}: {kind} {prefix}{child.name}()")
-                    _walk(tree)
-                    if items:
-                        return items
-                except SyntaxError:
-                    pass
-
-            if ext in {".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts", ".py"}:
-                pat = re.compile(
-                    r"^\s*(?:export\s+(?:default\s+)?)?(?:async\s+)?(?:function\*?|class|interface|type|enum|def)\s+([A-Za-z_][\w$]*)"
-                    r"|^\s*(?:export\s+)?const\s+([A-Za-z_][\w$]*)\s*=\s*(?:memo\(|forwardRef\(|async\s*\(|\(|[A-Za-z_][\w$]*\s*=>)"
-                )
-                for idx, ln in enumerate(lines, start=1):
-                    m = pat.match(ln)
-                    if m:
-                        items.append(f"L{idx}: {ln.strip()[:100]}")
-            elif ext in {".css", ".scss", ".less"}:
-                sec_pat = re.compile(r"^\s*/\*\s*[=\-]{3,}\s*(.+?)\s*[=\-]*\s*\*/|^\s*(@media|@keyframes|[.#][A-Za-z_][\w\-]*[^{]*)\{")
-                for idx, ln in enumerate(lines, start=1):
-                    if sec_pat.match(ln):
-                        items.append(f"L{idx}: {ln.strip()[:100]}")
-            elif ext in {".md", ".mdx"}:
-                for idx, ln in enumerate(lines, start=1):
-                    if re.match(r"^\s{0,3}#{1,4}\s+\S", ln):
-                        items.append(f"L{idx}: {ln.strip()[:100]}")
-            elif ext in {".html", ".htm", ".vue", ".svelte"}:
-                tag_pat = re.compile(r"^\s*<(header|nav|main|section|footer|article|aside|script|style)\b[^>]*>|id=[\"']([^\"']+)[\"']", re.IGNORECASE)
-                for idx, ln in enumerate(lines, start=1):
-                    if tag_pat.search(ln):
-                        items.append(f"L{idx}: {ln.strip()[:100]}")
-            elif ext == ".json":
-                for idx, ln in enumerate(lines, start=1):
-                    if re.match(r'^\s{2}"[^"]+"\s*:', ln):
-                        items.append(f"L{idx}: {ln.strip()[:100]}")
-            return items
-
-        symbols = await asyncio.to_thread(_extract)
-        truncated = len(symbols) > 200
-        shown = symbols[:200]
-        return {
-            "ok": True,
-            "path": rel,
-            "total_lines": total_lines,
-            "symbol_count": len(symbols),
-            "truncated": truncated,
-            "outline": _truncate("\n".join(shown), MAX_TOOL_OUTPUT_CHARS) if shown else "(sin simbolos estructurales detectados; usa read_file por tramos de lineas)",
-        }
+        return await asyncio.to_thread(
+            extract_file_outline_sync,
+            self.project_root,
+            str(args.get("path", "")),
+        )
 
     @staticmethod
     def _build_diff_tool_result(
@@ -1349,11 +1379,19 @@ class ToolExecutor:
 
         allowed_prefixes = self.allowed_prefixes_provider() if self.allowed_prefixes_provider else []
         classification = classify_command(command, self.project_root, cwd_path, allowed_prefixes)
+        # Regla git: destructivos de archivos dentro del proyecto se auto-ejecutan
+        # solo si los objetivos estan versionados (recuperables).
+        destructive_cls = classify_destructive_file_command(
+            command, self.project_root, cwd_path, allowed_prefixes
+        )
+        if destructive_cls is not None:
+            classification = destructive_cls
         auto_approved = should_auto_approve(
             classification,
             command_policy=self.command_policy,
             auto_approve_readonly_cmds=self.auto_approve_readonly_cmds,
         )
+        summary = str(args.get("summary") or "").strip() or None
         if auto_approved:
             approval_row = self.storage.create_command_approval(
                 session_id=self.session_id,
@@ -1364,6 +1402,7 @@ class ToolExecutor:
                 risk_level=classification.risk_level,
                 risk_reason=classification.reason,
                 suggested_prefix=classification.suggested_prefix,
+                summary=summary,
             )
             await self.emit_event({"type": "command_auto_approved", "approval": approval_row})
         else:
@@ -1376,6 +1415,7 @@ class ToolExecutor:
                 risk_level=classification.risk_level,
                 risk_reason=classification.reason,
                 suggested_prefix=classification.suggested_prefix,
+                summary=summary,
             )
             await self.emit_event({"type": "command_approval_required", "approval": approval_row})
             approved = await self.approvals.wait_for_command(approval_row["id"], session_id=self.session_id)

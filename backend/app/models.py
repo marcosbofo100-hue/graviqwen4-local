@@ -6,7 +6,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 
-ReasoningEffort = Literal["off", "low", "high", "xhigh"]
+ReasoningEffort = Literal["auto", "off", "low", "high", "xhigh"]
 AgentMode = Literal["plan", "execute", "orchestrator"]
 DiffPolicy = Literal["ask", "auto"]
 DecisionType = Literal["approve", "reject"]
@@ -38,7 +38,7 @@ class ProjectOut(BaseModel):
 class SessionCreate(BaseModel):
     title: str = "Nueva sesion"
     mode: AgentMode = "execute"
-    reasoning_effort: ReasoningEffort = "low"
+    reasoning_effort: ReasoningEffort = "auto"
 
 
 class SessionRenameIn(BaseModel):
@@ -105,6 +105,7 @@ class CommandApprovalOut(BaseModel):
     risk_level: str | None = None
     risk_reason: str | None = None
     suggested_prefix: str | None = None
+    summary: str | None = None
     exit_code: int | None = None
     stdout: str | None = None
     stderr: str | None = None
@@ -247,7 +248,7 @@ class EditorContextIn(BaseModel):
 class ChatTurnRequest(BaseModel):
     content: str
     mode: AgentMode = "execute"
-    reasoning_effort: ReasoningEffort = "low"
+    reasoning_effort: ReasoningEffort = "auto"
     diff_policy: DiffPolicy = "auto"
     auto_approve_readonly_cmds: bool = True
     command_policy: CommandPolicy | None = None

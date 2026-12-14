@@ -690,7 +690,6 @@ def test_smart_command_guard_and_policies(tmp_path: Path) -> None:
     for ext_cmd in (
         r"Get-Content C:\Windows\win.ini",
         r'python -c "open(r\"C:\Windows\win.ini\").read()"',
-        r"Set-Location ..\..",
     ):
         c_ext = classify_command(ext_cmd, ws, ws, allowed_prefixes=["Get-Content", "python"])
         assert c_ext.risk_level == "outside_project"
@@ -698,12 +697,22 @@ def test_smart_command_guard_and_policies(tmp_path: Path) -> None:
         assert should_auto_approve(c_ext, command_policy="smart") is False
         assert should_auto_approve(c_ext, command_policy="workspace_auto") is False
 
-    # 4. Sensibles dentro del proyecto: piden confirmacion en smart, salvo allowlist o workspace_auto
+    # 3b. La navegacion pura (cd / set-location / pushd) NO es outside_project:
+    #     es un segmento seguro de solo-navegacion y se auto-aprueba en smart.
+    for nav_cmd in (r"Set-Location ..\..", "cd ..", "cd frontend; npx tsc --noEmit; cd .."):
+        c_nav = classify_command(nav_cmd, ws, ws)
+        assert c_nav.risk_level != "outside_project"
+        assert should_auto_approve(c_nav, command_policy="smart") is True
+
+    # 4. Sensibles dentro del proyecto: bajo smart se auto-ejecutan (regla del usuario:
+    #    todo lo de dentro del proyecto corre salvo lo verdaderamente peligroso).
     c_py = classify_command('python -X utf8 -c "print(123)"', ws, ws)
     assert c_py.risk_level == "sensitive"
     assert c_py.suggested_prefix == "python"
-    assert should_auto_approve(c_py, command_policy="smart") is False
+    assert should_auto_approve(c_py, command_policy="smart") is True
     assert should_auto_approve(c_py, command_policy="workspace_auto") is True
+    # En strict si se pide confirmacion (solo readonly/allowlist se auto-ejecutan)
+    assert should_auto_approve(c_py, command_policy="strict") is False
 
     c_py_allow = classify_command('python -X utf8 -c "print(123)"', ws, ws, allowed_prefixes=["python"])
     assert c_py_allow.risk_level == "allowlisted"

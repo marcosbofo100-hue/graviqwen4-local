@@ -422,7 +422,9 @@ export const TerminalPanel = memo(function TerminalPanel({
                           ? 'risk-destructive'
                           : cmd.risk_level === 'outside_project'
                             ? 'risk-outside'
-                            : 'risk-sensitive'
+                            : cmd.risk_level === 'system_global'
+                              ? 'risk-system-global'
+                              : 'risk-sensitive'
                       }`}
                     >
                       {cmd.risk_reason}
@@ -434,6 +436,11 @@ export const TerminalPanel = memo(function TerminalPanel({
                   <CopyMiniButton text={cmd.command} />
                 </div>
               </div>
+              {cmd.summary ? (
+                <div className="approval-summary-line" title={cmd.summary}>
+                  {cmd.summary}
+                </div>
+              ) : null}
               <div className="mono-block">{cmd.command}</div>
               <div style={{ display: 'flex', gap: '8px', justifyContent: 'flex-end', flexWrap: 'wrap' }}>
                 <button
@@ -447,7 +454,8 @@ export const TerminalPanel = memo(function TerminalPanel({
                 </button>
                 {cmd.suggested_prefix &&
                   cmd.risk_level !== 'destructive' &&
-                  cmd.risk_level !== 'outside_project' && (
+                  cmd.risk_level !== 'outside_project' &&
+                  cmd.risk_level !== 'system_global' && (
                     <button
                       type="button"
                       className="btn-allow-prefix"

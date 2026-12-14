@@ -1,5 +1,5 @@
 export type AgentMode = 'plan' | 'execute' | 'orchestrator';
-export type ReasoningEffort = 'off' | 'low' | 'high' | 'xhigh';
+export type ReasoningEffort = 'auto' | 'off' | 'low' | 'high' | 'xhigh';
 export type DiffPolicy = 'ask' | 'auto';
 export type CommandPolicy = 'strict' | 'smart' | 'workspace_auto';
 export type DecisionType = 'approve' | 'reject';
@@ -156,6 +156,7 @@ export interface CommandApproval {
   risk_level?: string | null;
   risk_reason?: string | null;
   suggested_prefix?: string | null;
+  summary?: string | null;
   exit_code: number | null;
   stdout: string | null;
   stderr: string | null;

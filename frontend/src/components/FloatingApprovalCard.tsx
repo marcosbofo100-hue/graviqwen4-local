@@ -73,7 +73,9 @@ export const FloatingApprovalCard = memo(function FloatingApprovalCard({
                         ? 'risk-destructive'
                         : current.item.risk_level === 'outside_project'
                           ? 'risk-outside'
-                          : 'risk-sensitive'
+                          : current.item.risk_level === 'system_global'
+                            ? 'risk-system-global'
+                            : 'risk-sensitive'
                     }`}
                     title={current.item.risk_level ?? undefined}
                   >
@@ -109,6 +111,11 @@ export const FloatingApprovalCard = memo(function FloatingApprovalCard({
               </div>
             </div>
 
+            {current.item.summary ? (
+              <div className="floating-approval-summary" title={current.item.summary}>
+                {current.item.summary}
+              </div>
+            ) : null}
             <div className="floating-approval-cmd">{current.item.command}</div>
 
             <div className="floating-approval-actions">
@@ -126,7 +133,8 @@ export const FloatingApprovalCard = memo(function FloatingApprovalCard({
               </button>
               {current.item.suggested_prefix &&
                 current.item.risk_level !== 'destructive' &&
-                current.item.risk_level !== 'outside_project' && (
+                current.item.risk_level !== 'outside_project' &&
+                current.item.risk_level !== 'system_global' && (
                   <button
                     type="button"
                     className="btn-allow-prefix"

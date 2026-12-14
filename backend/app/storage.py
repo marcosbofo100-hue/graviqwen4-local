@@ -201,6 +201,8 @@ class Storage:
                 conn.execute("ALTER TABLE command_approvals ADD COLUMN risk_reason TEXT")
             if "suggested_prefix" not in cmd_cols:
                 conn.execute("ALTER TABLE command_approvals ADD COLUMN suggested_prefix TEXT")
+            if "summary" not in cmd_cols:
+                conn.execute("ALTER TABLE command_approvals ADD COLUMN summary TEXT")
             msg_cols = {r["name"] for r in conn.execute("PRAGMA table_info(messages)").fetchall()}
             if "context_note" not in msg_cols:
                 conn.execute("ALTER TABLE messages ADD COLUMN context_note TEXT")
@@ -795,6 +797,7 @@ class Storage:
         risk_level: str | None = None,
         risk_reason: str | None = None,
         suggested_prefix: str | None = None,
+        summary: str | None = None,
     ) -> dict[str, Any]:
         cid = new_id()
         now = utc_now()
@@ -802,9 +805,9 @@ class Storage:
         with self._connect() as conn:
             conn.execute(
                 """INSERT INTO command_approvals
-                   (id, session_id, project_id, command, cwd_rel, status, risk_level, risk_reason, suggested_prefix, created_at, resolved_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (cid, session_id, project_id, command, cwd_rel, status, risk_level, risk_reason, suggested_prefix, now, resolved),
+                   (id, session_id, project_id, command, cwd_rel, status, risk_level, risk_reason, suggested_prefix, summary, created_at, resolved_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (cid, session_id, project_id, command, cwd_rel, status, risk_level, risk_reason, suggested_prefix, summary, now, resolved),
             )
             return dict(conn.execute("SELECT * FROM command_approvals WHERE id = ?", (cid,)).fetchone())
 
