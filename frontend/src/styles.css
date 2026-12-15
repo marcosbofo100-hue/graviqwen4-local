@@ -1475,6 +1475,16 @@ button:disabled {
   background: var(--bg-surface);
 }
 
+/* Bloque de turno completo (usuario + asistente + tools). content-visibility
+   permite al navegador omitir el render de bloques fuera del viewport: en
+   sesiones largas (600+ mensajes) el reflow al escribir en el composer deja
+   de escanear todo el historial. contain-intrinsic-size da una altura
+   estimada para que el scroll no salte. */
+.chat-turn-block {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 240px;
+}
+
 .msg-row {
   display: flex;
   flex-direction: column;
