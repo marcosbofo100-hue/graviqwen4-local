@@ -1,9 +1,9 @@
 # Interfaz de consola del supervisor de GraviQwen 4 Local.
 #
-# Muestra los 3 servicios (LLM [Basalt o llama-server], backend FastAPI, frontend Vite)
-# en una sola ventana con pestanas conmutables, logs en vivo y teclas de control:
+# Muestra los 4 servicios (LLM [Basalt o llama-server], backend FastAPI, frontend Vite,
+# broker de recursos) en una sola ventana con pestanas conmutables, logs en vivo y teclas de control:
 #
-#   1/2/3  -> cambiar de pestana (servicio)
+#   1/2/3/4 -> cambiar de pestana (servicio)
 #   E      -> alternar motor LLM entre Basalt (RTX 50) y llama-server (GGUF)
 #   R      -> reiniciar el servicio de la pestana activa
 #   S      -> parar el servicio de la pestana activa
@@ -196,6 +196,7 @@ $llamaScript = (Join-Path $scriptsDir "start_llama.ps1") -replace "'", "''"
 $basaltScript = (Join-Path $scriptsDir "start_basalt.ps1") -replace "'", "''"
 $backendScript = (Join-Path $scriptsDir "start_backend.ps1") -replace "'", "''"
 $frontendScript = (Join-Path $scriptsDir "start_frontend.ps1") -replace "'", "''"
+$brokerScript = (Join-Path $scriptsDir "start_broker.ps1") -replace "'", "''"
 
 function Get-LlmServiceSpec([string]$Eng) {
     if ($Eng -eq "basalt") {
@@ -214,7 +215,8 @@ $llmSpec = Get-LlmServiceSpec $activeEngine
 $blocks = @(
     $llmSpec.Block,
     [scriptblock]::Create("& '$backendScript' -NoReload"),
-    [scriptblock]::Create("& '$frontendScript'")
+    [scriptblock]::Create("& '$frontendScript'"),
+    [scriptblock]::Create("& '$brokerScript' -NoNewWindow")
 )
 
 $logDir = Join-Path $root "logs"
@@ -222,7 +224,8 @@ $logDir = Join-Path $root "logs"
 $services = @(
     [ServiceRunner]::new("LLM", $llmSpec.Description, "http://127.0.0.1:8080/health", $blocks[0]),
     [ServiceRunner]::new("Backend", "FastAPI orquestador", "http://127.0.0.1:8000/docs", $blocks[1]),
-    [ServiceRunner]::new("Frontend", "Vite React (LAN 0.0.0.0:5173)", "http://127.0.0.1:5173", $blocks[2])
+    [ServiceRunner]::new("Frontend", "Vite React (LAN 0.0.0.0:5173)", "http://127.0.0.1:5173", $blocks[2]),
+    [ServiceRunner]::new("Broker", "API recursos (127.0.0.1:8095)", "http://127.0.0.1:8095/health", $blocks[3])
 )
 foreach ($svc in $services) { $svc.LogDir = $logDir }
 
@@ -282,7 +285,7 @@ function Show-Header {
         Write-PadLine ("{0}[{1}] {2,-8} {3,-32} {4}{5}" -f $marker, ($i + 1), $svc.Name, $svc.Description, $status, $meta) $color $WinWidth
     }
     Write-PadLine "-------------------------------------------------------------------------------" "DarkGray" $WinWidth
-    Write-PadLine "  1/2/3 pestana | E motor | R reiniciar | S parar | I iniciar | A todos | H web | Q salir" "Gray" $WinWidth
+    Write-PadLine "  1/2/3/4 pestana | E motor | R reiniciar | S parar | I iniciar | A todos | H web | Q salir" "Gray" $WinWidth
     Write-PadLine "-------------------------------------------------------------------------------" "DarkGray" $WinWidth
 }
 
@@ -378,7 +381,7 @@ function Read-KeyTimeout([int]$TimeoutMs) {
 # Bucle principal
 # ---------------------------------------------------------------------------
 if (-not $NoAutoStart) {
-    Write-Host "Iniciando los 3 servicios..." -ForegroundColor Green
+    Write-Host "Iniciando los 4 servicios..." -ForegroundColor Green
     foreach ($svc in $services) { $svc.Start() }
 }
 
@@ -414,6 +417,7 @@ try {
                 "1" { $selected = 0 }
                 "2" { $selected = 1 }
                 "3" { $selected = 2 }
+                "4" { $selected = 3 }
                 "e" { Switch-LlmEngine }
                 "E" { Switch-LlmEngine }
                 "r" { Invoke-ServiceAction "restart" }
