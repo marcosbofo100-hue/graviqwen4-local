@@ -133,12 +133,10 @@ const ThinkingBlock = memo(function ThinkingBlock({
   streaming?: boolean;
   elapsedSec?: number;
 }) {
-  const [open, setOpen] = useState(streaming);
-  const bodyMounted = useLazyCollapse(open, streaming);
-
-  useEffect(() => {
-    if (streaming) setOpen(true);
-  }, [streaming]);
+  // Siempre inicia colapsado: el detalle de trabajo no debe aparecer expandido
+  // mientras el agente procesa; el usuario puede abrirlo manualmente.
+  const [open, setOpen] = useState(false);
+  const bodyMounted = useLazyCollapse(open);
 
   return (
     <div className="thinking-box">
@@ -148,7 +146,7 @@ const ThinkingBlock = memo(function ThinkingBlock({
         onClick={() => setOpen((v) => !v)}
         aria-expanded={open}
       >
-        <span className={streaming ? 'active-shimmer' : undefined}>
+        <span>
           {streaming
             ? `Pensando${elapsedSec && elapsedSec > 0 ? ` ${formatDuration(elapsedSec)}` : ''}`
             : `Pensó (${text.length} car.)`}
@@ -367,13 +365,11 @@ const ToolCallCard = memo(function ToolCallCard({
         >
           {isRead && <span className="tool-step-diamond" aria-hidden="true">◆</span>}
           {!isRead && running && <span className="pulse-dot" style={{ marginRight: '2px' }} />}
-          <span className={`tool-step-verb ${running ? 'active-shimmer' : ''}`}>{verb}</span>
+          <span className="tool-step-verb">{verb}</span>
           {(isRead || isEdit || name === 'save_artifact') && iconNode}
           {!isRead && !isEdit && !isCommand && name !== 'save_artifact' && iconNode}
           <span
-            className={`tool-step-target ${(isRead || isEdit || name === 'save_artifact') ? 'is-file' : ''} ${
-              running ? 'active-shimmer' : ''
-            }`}
+            className={`tool-step-target ${(isRead || isEdit || name === 'save_artifact') ? 'is-file' : ''}`}
           >
             {targetText}
           </span>
@@ -637,17 +633,15 @@ const TaskStepsCard = memo(function TaskStepsCard({
   onOpenFile?: (path: string, line?: number) => void;
   onOpenDiff?: (relPath: string, diffText?: string) => void;
 }) {
-  const [open, setOpen] = useState(isRunning);
-  // El timeline completo (ThinkingBlocks + ToolCallCards) solo se monta con
-  // el acordeon abierto; al colapsar se desmonta tras la animacion.
-  const bodyMounted = useLazyCollapse(open, isRunning);
+  // Siempre inicia colapsado: mientras el agente trabaja solo se ve la fila
+  // principal "Trabajando ..."; el timeline se monta solo si el usuario lo abre.
+  const [open, setOpen] = useState(false);
+  const bodyMounted = useLazyCollapse(open);
   const wasRunningRef = useRef(isRunning);
 
-  // Replica Antigravity: expande el timeline en vivo mientras trabaja y colapsa al terminar.
+  // Si el usuario expandio el timeline durante la ejecucion, colapsar al terminar.
   useEffect(() => {
-    if (isRunning && !wasRunningRef.current) {
-      setOpen(true);
-    } else if (!isRunning && wasRunningRef.current) {
+    if (!isRunning && wasRunningRef.current) {
       setOpen(false);
     }
     wasRunningRef.current = isRunning;
@@ -799,8 +793,8 @@ const TaskStepsCard = memo(function TaskStepsCard({
                     <div className="tool-step-row">
                       <span className="tool-step-btn">
                         <span className="pulse-dot" style={{ marginRight: '2px' }} />
-                        <span className="tool-step-verb active-shimmer">Preparando</span>
-                        <span className="tool-step-target active-shimmer">{dt.name}</span>
+                        <span className="tool-step-verb">Preparando</span>
+                        <span className="tool-step-target">{dt.name}</span>
                         <span className="tool-step-meta">({(dt.chars / 1024).toFixed(1)} KB...)</span>
                       </span>
                     </div>
@@ -819,7 +813,7 @@ const TaskStepsCard = memo(function TaskStepsCard({
                 ))}
                 {activeLiveTool?.status !== 'running' && visibleDraftingTools.length === 0 && (
                   <div className="task-steps-live-row">
-                    <span className={runPhase === 'waiting_approval' ? 'task-steps-summary waiting' : 'active-shimmer'}>
+                    <span className={runPhase === 'waiting_approval' ? 'task-steps-summary waiting' : undefined}>
                       {labelText}
                     </span>
                   </div>
