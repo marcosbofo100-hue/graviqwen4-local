@@ -1155,6 +1155,8 @@ def create_app(
             question_id,
             {
                 "cancelled": body.cancelled,
+                "mode": body.mode,
+                "clarification_question": body.clarification_question.strip(),
                 "answers": [a.model_dump() for a in body.answers],
             },
         )
@@ -1475,6 +1477,8 @@ def create_app(
                         q_id,
                         {
                             "cancelled": bool(msg.get("cancelled", False)),
+                            "mode": str(msg.get("mode") or "answer"),
+                            "clarification_question": str(msg.get("clarification_question") or "").strip(),
                             "answers": list(msg.get("answers", [])),
                         },
                     )

@@ -13,7 +13,7 @@ import type {
   LocalModelInfo,
   ModelInstallJob,
   Project,
-  QuestionAnswerPayload,
+  QuestionSubmitPayload,
   ReasoningEffort,
   ReviewDecision,
   SearchMatch,
@@ -448,7 +448,7 @@ export const api = {
 
   answerUserQuestion: (
     questionId: string,
-    payload: { cancelled?: boolean; answers: QuestionAnswerPayload[] },
+    payload: QuestionSubmitPayload,
   ) =>
     request<{ ok: boolean; resolved: boolean; question_id: string }>(
       `/api/questions/${questionId}/answer`,

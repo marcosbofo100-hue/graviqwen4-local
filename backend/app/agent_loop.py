@@ -22,12 +22,15 @@ from .tools import (
     SUBAGENT_EDIT_TOOLS_SCHEMA,
     TOOLS_SCHEMA,
     ToolExecutor,
+    assistant_message_asked_question,
+    detect_consultative_question,
     extract_file_outline_sync,
 )
 from .workspace import WorkspaceSecurityError, list_all_files, read_project_rules, resolve_safe_path
 
 
 _DISCOVERY_TOOLS = {"list_dir", "find_files", "grep_search", "read_file", "file_outline", "inspect_image"}
+_CONSULTATIVE_READONLY_TOOLS = frozenset(_DISCOVERY_TOOLS)
 _BROAD_DISCOVERY_TOOLS = {"list_dir", "find_files", "grep_search"}
 _PRODUCTIVE_ACTION_TOOLS = {"write_file", "edit_file", "delete_file", "run_subagent", "ask_question", "save_artifact"}
 _SHELL_PIPE_DISPLAY_VERBS = {
@@ -453,7 +456,7 @@ def build_system_prefix(project_root: Path) -> str:
         "7. Cuando la especificacion este clara, implementa directamente lo solicitado hasta completarlo y verificarlo; NO sugieras prompts de continuacion ni frases como 'Pideme: ...'.\n"
         "8. Las imagenes o capturas adjuntas son contexto visual para resolver la peticion escrita del usuario: no describas la captura paso a paso salvo que el usuario lo pida. Cuando repliques una UI larga dividida en franjas (`franja 1/N..N/N`), respeta textos, colores, bordes y jerarquia de cada seccion de arriba hacia abajo (trabajando por secciones modulares si es extensa). Si generas capturas de verificacion en disco, mide la altura real del documento antes de capturar y usa `inspect_image(path=...)` para validar; si el usuario menciona un adjunto previo no cargado ahora, usa `inspect_image(attachment_id=...)`.\n"
         "9. En tareas no triviales (3 o mas pasos), llama a `update_steps` al inicio de cada nueva peticion en paralelo con tus primeras herramientas (crea un checklist NUEVO solo para la peticion actual con el paso 1 en `in_progress`, NUNCA arrastres pasos `done` de peticiones previas). Dentro del mismo turno, conserva exactamente esos titulos al ir cambiando su `status` (solo agrega un paso si surge un bloqueo real nuevo) y marca todo `done` antes de tu respuesta final. En preguntas directas o de 1-2 pasos, omite `update_steps`.\n"
-        "10. Si al analizar la peticion y el codigo real detectas discrepancias, reglas de negocio ambiguas o multiples arquitecturas/flujos validos (que no deban adivinarse), llama a `ask_question` con 1 a 4 preguntas y opciones concretas (marcando la recomendada con `(Recomendada)`) antes de editar, y continua la tarea en cuanto el usuario responda. Si todo es inequivoco o trivial, actua sin preguntar.\n"
+        "10. Si al analizar la peticion y el codigo real detectas discrepancias, reglas de negocio ambiguas o multiples arquitecturas/flujos validos (que no deban adivinarse), llama a `ask_question` con 1 a 4 preguntas y opciones concretas (marcando la recomendada con `(Recomendada)`) antes de editar. Si el usuario responde a una pregunta tuya con otra pregunta, pide tu recomendacion o expresa dudas en lugar de confirmar, NO edites ni ejecutes cambios: analiza su duda (usando solo lectura si necesitas comprobar datos), respondelo en el chat con analisis, opciones y recomendacion clara, y espera su confirmacion. Si todo es inequivoco o trivial, actua sin preguntar.\n"
         "11. Si necesitas analisis numerico o multimedia en Python (cv2, ffprobe, JSON), ejecuta UN solo script completo que imprima todas las metricas juntas en lugar de multiples llamadas cortas y no dejes scripts temporales `_tmp_*` sin borrar en el proyecto. Antes de cerrar tu respuesta final, verifica sintaxis/tests y marca todos los pasos de `update_steps` como `done`.\n"
         "12. En modo Ejecutar, `run_subagent(..., mode='readonly')` esta disponible SOLO para aislar investigacion extensa o diagnosticos pesados (multiples modulos o scripts largos) exigiendo rutas, lineas, simbolos y cifras exactas; para tareas directas sobre 1-3 archivos actua directo, y aplica siempre tu mismo todas las ediciones de codigo."
     )
@@ -1478,6 +1481,17 @@ class AgentOrchestrator:
             else:
                 active_tools = EXECUTE_TOOLS_SCHEMA
 
+            last_prior_assistant = next(
+                (pm for pm in reversed(prior_msgs) if pm.get("role") == "assistant"),
+                None,
+            )
+            consultative_pause_active = bool(
+                last_prior_assistant is not None
+                and assistant_message_asked_question(last_prior_assistant)
+                and detect_consultative_question(req.content)
+            )
+            consultative_pause_question = req.content.strip() if consultative_pause_active else ""
+
             final_assistant: dict[str, Any] | None = None
             last_prompt_tokens = 0
             last_usage_history_len = 0
@@ -1609,6 +1623,8 @@ class AgentOrchestrator:
                         attachments_count=len(req.attachments),
                         history=history,
                     )
+                    if consultative_pause_active and req.reasoning_effort == "auto":
+                        turn_base_effort = "high"
                 iter_reasoning_effort = (
                     "high"
                     if (req.reasoning_effort == "auto" and escalated_turn_effort)
@@ -1631,9 +1647,13 @@ class AgentOrchestrator:
                 active_payload = llm_messages
                 extra_ephemeral_notes: list[str] = []
                 current_steps = session.get("steps") or []
-                if steps_stale_iters >= 3 and any(
-                    isinstance(s, dict) and s.get("status") in ("in_progress", "pending")
-                    for s in current_steps
+                if (
+                    not consultative_pause_active
+                    and steps_stale_iters >= 3
+                    and any(
+                        isinstance(s, dict) and s.get("status") in ("in_progress", "pending")
+                        for s in current_steps
+                    )
                 ):
                     active_step = next(
                         (s for s in current_steps if isinstance(s, dict) and s.get("status") == "in_progress"),
@@ -1665,7 +1685,23 @@ class AgentOrchestrator:
                     pending_length_continuation = False
 
                 iter_tools = active_tools
-                if req.mode in ("execute", "orchestrator"):
+                if consultative_pause_active:
+                    iter_tools = [
+                        t
+                        for t in active_tools
+                        if t.get("function", {}).get("name") in _CONSULTATIVE_READONLY_TOOLS
+                    ]
+                    q_excerpt = consultative_pause_question[:240]
+                    q_line = f' Duda del usuario: "{q_excerpt}".' if q_excerpt else ""
+                    extra_ephemeral_notes.append(
+                        "[PAUSA CONSULTIVA ACTIVA: El usuario respondio a tu pregunta con otra pregunta o duda en lugar "
+                        f"de confirmar ejecucion.{q_line} Las herramientas de edicion, ejecucion y encuesta estan "
+                        "deshabilitadas temporalmente en este turno. Usa solo herramientas de lectura si necesitas "
+                        "verificar algo puntual del codigo; responde directamente en el chat analizando su duda, "
+                        "explicando pros/contras, dando opciones concretas con tu recomendacion, y cede la palabra "
+                        "esperando su confirmacion antes de modificar nada.]"
+                    )
+                elif req.mode in ("execute", "orchestrator"):
                     if consecutive_read_iters >= 14:
                         filtered = [
                             t
@@ -2013,6 +2049,22 @@ class AgentOrchestrator:
                         had_productive_action = True
                         if fn_name in ("write_file", "edit_file", "ask_question"):
                             consecutive_cmd_failures = 0
+                        if fn_name == "ask_question":
+                            try:
+                                ask_out = json.loads(str(item.get("preset_output") or "{}"))
+                            except Exception:
+                                ask_out = {}
+                            if isinstance(ask_out, dict) and ask_out.get("needs_clarification_reply"):
+                                consultative_pause_active = True
+                                q_direct = str(ask_out.get("clarification_question") or "").strip()
+                                if q_direct:
+                                    consultative_pause_question = q_direct
+                                else:
+                                    det = ask_out.get("detected_user_questions") or []
+                                    if isinstance(det, list) and det and isinstance(det[0], dict):
+                                        consultative_pause_question = str(det[0].get("user_question") or "").strip()
+                                if req.reasoning_effort == "auto":
+                                    escalated_turn_effort = True
                     elif fn_name == "run_command":
                         had_productive_action = True
                         try:

@@ -1,12 +1,12 @@
 import { memo, useEffect, useState } from 'react';
-import { Check, ChevronLeft, ChevronRight, HelpCircle, Sparkles } from 'lucide-react';
-import type { PendingUserQuestion, QuestionAnswerPayload } from '../types';
+import { Check, ChevronLeft, ChevronRight, HelpCircle, MessageSquare, Send, Sparkles } from 'lucide-react';
+import type { PendingUserQuestion, QuestionAnswerPayload, QuestionSubmitPayload } from '../types';
 
 interface AskQuestionCardProps {
   pendingQuestion: PendingUserQuestion | null;
   onSubmit: (
     questionId: string,
-    payload: { cancelled?: boolean; answers: QuestionAnswerPayload[] },
+    payload: QuestionSubmitPayload,
   ) => Promise<void>;
 }
 
@@ -18,6 +18,8 @@ export const AskQuestionCard = memo(function AskQuestionCard({
   const [selectedByIdx, setSelectedByIdx] = useState<Record<number, string[]>>({});
   const [customOpenByIdx, setCustomOpenByIdx] = useState<Record<number, boolean>>({});
   const [customTextByIdx, setCustomTextByIdx] = useState<Record<number, string>>({});
+  const [clarifyOpen, setClarifyOpen] = useState(false);
+  const [clarifyText, setClarifyText] = useState('');
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
@@ -25,6 +27,8 @@ export const AskQuestionCard = memo(function AskQuestionCard({
     setSelectedByIdx({});
     setCustomOpenByIdx({});
     setCustomTextByIdx({});
+    setClarifyOpen(false);
+    setClarifyText('');
     setBusy(false);
   }, [pendingQuestion?.id]);
 
@@ -85,7 +89,30 @@ export const AskQuestionCard = memo(function AskQuestionCard({
         selected: selectedByIdx[idx] ?? [],
         custom_text: (customTextByIdx[idx] ?? '').trim(),
       }));
-      await onSubmit(pendingQuestion.id, { cancelled: false, answers });
+      await onSubmit(pendingQuestion.id, { cancelled: false, mode: 'answer', answers });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleSubmitClarification() {
+    const trimmed = clarifyText.trim();
+    if (!pendingQuestion || !trimmed || busy) return;
+    setBusy(true);
+    try {
+      const partialAnswers: QuestionAnswerPayload[] = questions
+        .map((item, idx) => ({
+          question: item.question,
+          selected: selectedByIdx[idx] ?? [],
+          custom_text: (customTextByIdx[idx] ?? '').trim(),
+        }))
+        .filter((a) => a.selected.length > 0 || a.custom_text.length > 0);
+      await onSubmit(pendingQuestion.id, {
+        cancelled: false,
+        mode: 'clarify',
+        clarification_question: trimmed,
+        answers: partialAnswers,
+      });
     } finally {
       setBusy(false);
     }
@@ -188,12 +215,46 @@ export const AskQuestionCard = memo(function AskQuestionCard({
               onChange={(e) =>
                 setCustomTextByIdx((prev) => ({ ...prev, [qIdx]: e.target.value }))
               }
-              placeholder="Escribe tu indicacion o preferencia exacta..."
+              placeholder="Escribe tu indicacion, preferencia o pregunta..."
               autoFocus
               disabled={busy}
             />
           )}
         </div>
+
+        {clarifyOpen && (
+          <div className="ask-clarify-box">
+            <div className="ask-clarify-hint">
+              Pausa la ejecución: el modelo responderá tu duda con análisis y opciones antes de editar.
+            </div>
+            <div className="ask-clarify-row">
+              <input
+                type="text"
+                className="ask-question-custom-input"
+                value={clarifyText}
+                onChange={(e) => setClarifyText(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && clarifyText.trim() && !busy) {
+                    e.preventDefault();
+                    void handleSubmitClarification();
+                  }
+                }}
+                placeholder="Ej. ¿Cuál conviene más para rendimiento o qué implicaciones tiene?"
+                autoFocus
+                disabled={busy}
+              />
+              <button
+                type="button"
+                className="btn-primary ask-clarify-send"
+                disabled={!clarifyText.trim() || busy}
+                onClick={() => void handleSubmitClarification()}
+              >
+                <Send size={12} />
+                <span>Preguntar</span>
+              </button>
+            </div>
+          </div>
+        )}
 
         <div className="floating-approval-actions">
           <button
@@ -205,6 +266,16 @@ export const AskQuestionCard = memo(function AskQuestionCard({
           >
             <ChevronLeft size={13} />
             <span>Anterior</span>
+          </button>
+          <button
+            type="button"
+            className={`ask-question-clarify-toggle ${clarifyOpen ? 'active' : ''}`}
+            disabled={busy}
+            onClick={() => setClarifyOpen((prev) => !prev)}
+            title="Hacer una contra-pregunta o pedir recomendación antes de decidir"
+          >
+            <MessageSquare size={12} />
+            <span>Tengo una duda</span>
           </button>
           <button
             type="button"

@@ -264,6 +264,8 @@ class QuestionAnswerItem(BaseModel):
 
 class QuestionResponseIn(BaseModel):
     cancelled: bool = False
+    mode: Literal["answer", "clarify"] = "answer"
+    clarification_question: str = ""
     answers: list[QuestionAnswerItem] = Field(default_factory=list)
 
 

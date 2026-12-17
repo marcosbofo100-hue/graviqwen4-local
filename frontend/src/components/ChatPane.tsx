@@ -43,7 +43,7 @@ import type {
   LocalModelInfo,
   Message,
   PendingUserQuestion,
-  QuestionAnswerPayload,
+  QuestionSubmitPayload,
   ReasoningEffort,
   ReviewDecision,
   RunPhase,
@@ -72,7 +72,7 @@ interface ChatPaneProps {
   onDecideDiff: (diffId: string, decision: DecisionType) => Promise<void>;
   onAnswerQuestion?: (
     questionId: string,
-    payload: { cancelled?: boolean; answers: QuestionAnswerPayload[] },
+    payload: QuestionSubmitPayload,
   ) => Promise<void>;
   onReviewFiles: (decision: ReviewDecision, relPath?: string) => Promise<void>;
   onRevertLastTurn?: () => Promise<void>;
@@ -339,8 +339,9 @@ const ToolCallCard = memo(function ToolCallCard({
     targetText = String(args.role ?? 'worker');
     iconNode = <Sparkles size={12} style={{ color: 'var(--accent)', flexShrink: 0 }} />;
   } else if (name === 'ask_question') {
-    verb = running ? 'Consultando' : 'Consultó';
-    targetText = 'al usuario';
+    const isClarify = Boolean(out && out.mode === 'clarify');
+    verb = running ? 'Consultando' : isClarify ? 'Pausa consultiva' : 'Consultó';
+    targetText = isClarify ? 'respondiendo tu duda' : 'al usuario';
     iconNode = <Brain size={12} style={{ color: 'var(--accent)', flexShrink: 0 }} />;
   }
 

@@ -420,6 +420,13 @@ export interface QuestionAnswerPayload {
   custom_text: string;
 }
 
+export interface QuestionSubmitPayload {
+  cancelled?: boolean;
+  mode?: 'answer' | 'clarify';
+  clarification_question?: string;
+  answers: QuestionAnswerPayload[];
+}
+
 export interface SessionSearchResult {
   message_id: string;
   session_id: string;

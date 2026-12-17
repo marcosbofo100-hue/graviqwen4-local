@@ -53,7 +53,7 @@ import type {
   Message,
   PendingUserQuestion,
   Project,
-  QuestionAnswerPayload,
+  QuestionSubmitPayload,
   ReasoningEffort,
   ReviewDecision,
   RunPhase,
@@ -2141,7 +2141,7 @@ export function App() {
   const stableAnswerQuestion = useEventCallback(
     async (
       questionId: string,
-      payload: { cancelled?: boolean; answers: QuestionAnswerPayload[] },
+      payload: QuestionSubmitPayload,
     ) => {
       const targetSid = activeSessionRef.current?.id;
       const targetProjId = activeSessionRef.current?.project_id;

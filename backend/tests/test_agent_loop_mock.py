@@ -3351,3 +3351,196 @@ def test_new_turn_clears_prior_checklist_and_filters_inherited_done_steps(tmp_pa
 
 
 
+
+def test_detect_consultative_question_distinguishes_doubts_from_imperatives() -> None:
+    from app.tools import detect_consultative_question
+
+    # Dudas y contra-preguntas (con o sin signo de interrogacion)
+    assert detect_consultative_question("¿Cuál de las dos opciones es mejor para rendimiento?") is True
+    assert detect_consultative_question("Y si mejor usamos WebSocket en vez de polling, que implicaciones tiene") is True
+    assert detect_consultative_question("Explicame la diferencia entre la opcion 1 y la 2") is True
+    assert detect_consultative_question("Antes de implementar, ¿qué pasaría si dejamos el fallback activo?") is True
+    assert detect_consultative_question("No entiendo bien la pregunta 2, dame tus recomendaciones") is True
+
+    # Confirmaciones / ordenes directas (deben dejar avanzar sin bloqueo)
+    assert detect_consultative_question("Sí, aplica la opción 1") is False
+    assert detect_consultative_question("Opción 2 y usa TypeScript estricto") is False
+    assert detect_consultative_question("Sí, implementa la opción 1, ¿y asegúrate de correr tests?") is False
+    assert detect_consultative_question("Adelante, hazlo") is False
+
+
+def test_ask_question_clarify_mode_locks_write_tools_and_injects_consultative_pause(tmp_path: Path) -> None:
+    """Al responder a ask_question con mode='clarify' (botón 'Tengo una duda'), el agente pausa edición y responde primero."""
+    tc_ask = {
+        "id": "ask_clarify_1",
+        "type": "function",
+        "function": {
+            "name": "ask_question",
+            "arguments": json.dumps(
+                {
+                    "questions": [
+                        {
+                            "question": "¿Prefieres caché en memoria o en SQLite?",
+                            "options": ["(Recomendada) SQLite", "Memoria"],
+                            "is_multi_select": False,
+                        }
+                    ]
+                }
+            ),
+        },
+    }
+    fake = FakeLlamaClient(
+        [
+            [{"type": "done", "result": StreamResult(tool_calls=[tc_ask], usage={"prompt_tokens": 100, "completion_tokens": 20})}],
+            [{"type": "done", "result": StreamResult(content="Comparativa: SQLite persiste tras reinicios; memoria es más volátil. Recomiendo SQLite. ¿Confirmas?", usage={"prompt_tokens": 200, "completion_tokens": 30})}],
+        ]
+    )
+    ws, app = make_test_app(tmp_path, fake)
+
+    with TestClient(app) as client:
+        proj = client.post("/api/projects", json={"root_path": str(ws)}).json()
+        sess = client.post(f"/api/projects/{proj['id']}/sessions", json={"mode": "execute"}).json()
+
+        with client.websocket_connect(f"/ws/sessions/{sess['id']}") as websocket:
+            websocket.send_json({"action": "start_turn", "content": "Agrega caché al servicio", "mode": "execute"})
+            while True:
+                ev = websocket.receive_json()
+                if ev["type"] == "user_question_required":
+                    q_id = ev["question"]["id"]
+                    ans_resp = client.post(
+                        f"/api/questions/{q_id}/answer",
+                        json={
+                            "cancelled": False,
+                            "mode": "clarify",
+                            "clarification_question": "¿Qué impacto tiene SQLite en latencia frente a memoria?",
+                            "answers": [],
+                        },
+                    )
+                    assert ans_resp.status_code == 200
+                if ev["type"] == "run_finished":
+                    break
+
+    assert len(fake.calls) == 2
+    second_call = fake.calls[1]
+    tool_names = {t["function"]["name"] for t in (second_call["tools"] or [])}
+    assert "write_file" not in tool_names
+    assert "edit_file" not in tool_names
+    assert "delete_file" not in tool_names
+    assert "run_command" not in tool_names
+    assert "ask_question" not in tool_names
+    assert "read_file" in tool_names
+
+    last_msg_text = str(second_call["messages"][-1].get("content") or "")
+    assert "[PAUSA CONSULTIVA ACTIVA:" in last_msg_text
+    assert "latencia" in last_msg_text
+
+
+def test_ask_question_custom_text_counter_question_triggers_consultative_pause(tmp_path: Path) -> None:
+    """Escribir una contra-pregunta en 'Otra respuesta...' activa automáticamente la pausa consultiva."""
+    tc_ask = {
+        "id": "ask_custom_q",
+        "type": "function",
+        "function": {
+            "name": "ask_question",
+            "arguments": json.dumps(
+                {
+                    "questions": [
+                        {
+                            "question": "¿Qué motor de búsqueda prefieres?",
+                            "options": ["(Recomendada) Ripgrep", "Python regex"],
+                            "is_multi_select": False,
+                        }
+                    ]
+                }
+            ),
+        },
+    }
+    fake = FakeLlamaClient(
+        [
+            [{"type": "done", "result": StreamResult(tool_calls=[tc_ask])}],
+            [{"type": "done", "result": StreamResult(content="Ripgrep es ~10x más rápido y respeta .gitignore. ¿Usamos Ripgrep?")}],
+        ]
+    )
+    ws, app = make_test_app(tmp_path, fake)
+
+    with TestClient(app) as client:
+        proj = client.post("/api/projects", json={"root_path": str(ws)}).json()
+        sess = client.post(f"/api/projects/{proj['id']}/sessions", json={"mode": "execute"}).json()
+
+        with client.websocket_connect(f"/ws/sessions/{sess['id']}") as websocket:
+            websocket.send_json({"action": "start_turn", "content": "Mejora el buscador", "mode": "execute"})
+            while True:
+                ev = websocket.receive_json()
+                if ev["type"] == "user_question_required":
+                    q_id = ev["question"]["id"]
+                    ans_resp = client.post(
+                        f"/api/questions/{q_id}/answer",
+                        json={
+                            "cancelled": False,
+                            "answers": [
+                                {
+                                    "question": "¿Qué motor de búsqueda prefieres?",
+                                    "selected": [],
+                                    "custom_text": "¿Qué ventajas reales tiene Ripgrep aquí y cuál recomiendas?",
+                                }
+                            ],
+                        },
+                    )
+                    assert ans_resp.status_code == 200
+                if ev["type"] == "run_finished":
+                    break
+
+    assert len(fake.calls) == 2
+    second_call = fake.calls[1]
+    tool_names = {t["function"]["name"] for t in (second_call["tools"] or [])}
+    assert "write_file" not in tool_names
+    assert "edit_file" not in tool_names
+    assert "run_command" not in tool_names
+    assert "[PAUSA CONSULTIVA ACTIVA:" in str(second_call["messages"][-1].get("content") or "")
+
+
+def test_chat_counter_question_reply_triggers_consultative_pause_but_confirmation_executes(tmp_path: Path) -> None:
+    """En chat normal: responder a una pregunta del asistente con otra duda pausa escritura; confirmar la habilita."""
+    fake = FakeLlamaClient(
+        [
+            [{"type": "done", "result": StreamResult(content="Puedo hacerlo con opción A (WebSocket) u opción B (SSE). ¿Cuál prefieres?")}],
+            [{"type": "done", "result": StreamResult(content="WebSocket permite bidireccionalidad; SSE es más simple si solo recibes eventos. Recomiendo A. ¿Aplicamos A?")}],
+            [{"type": "done", "result": StreamResult(content="Aplicando opción A ahora.")}],
+        ]
+    )
+    ws, app = make_test_app(tmp_path, fake)
+
+    with TestClient(app) as client:
+        proj = client.post("/api/projects", json={"root_path": str(ws)}).json()
+        sess = client.post(f"/api/projects/{proj['id']}/sessions", json={"mode": "execute"}).json()
+
+        r1 = client.post(f"/api/sessions/{sess['id']}/messages", json={"content": "Agrega streaming en tiempo real", "mode": "execute"})
+        assert r1.status_code == 200
+
+        # Turno 2: el usuario responde con otra duda -> debe pausar escritura
+        r2 = client.post(
+            f"/api/sessions/{sess['id']}/messages",
+            json={"content": "¿Cuál conviene más si luego agregamos cancelación desde el cliente?", "mode": "execute"},
+        )
+        assert r2.status_code == 200
+
+        # Turno 3: el usuario confirma -> deben estar todas las herramientas de escritura disponibles
+        r3 = client.post(
+            f"/api/sessions/{sess['id']}/messages",
+            json={"content": "Sí, implementa la opción A", "mode": "execute"},
+        )
+        assert r3.status_code == 200
+
+    assert len(fake.calls) == 3
+    t2_tools = {t["function"]["name"] for t in (fake.calls[1]["tools"] or [])}
+    assert "write_file" not in t2_tools
+    assert "edit_file" not in t2_tools
+    assert "run_command" not in t2_tools
+    assert "read_file" in t2_tools
+    assert "[PAUSA CONSULTIVA ACTIVA:" in str(fake.calls[1]["messages"][-1].get("content") or "")
+
+    t3_tools = {t["function"]["name"] for t in (fake.calls[2]["tools"] or [])}
+    assert "write_file" in t3_tools
+    assert "edit_file" in t3_tools
+    assert "run_command" in t3_tools
+    assert "[PAUSA CONSULTIVA ACTIVA:" not in str(fake.calls[2]["messages"][-1].get("content") or "")
