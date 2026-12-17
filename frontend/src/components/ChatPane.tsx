@@ -616,6 +616,7 @@ const TaskStepsCard = memo(function TaskStepsCard({
   draftingTools,
   liveTools,
   subagentStatus,
+  streamContent = '',
   onOpenFile,
   onOpenDiff,
 }: {
@@ -630,6 +631,7 @@ const TaskStepsCard = memo(function TaskStepsCard({
   draftingTools: StreamingToolDraft[];
   liveTools: LiveToolEvent[];
   subagentStatus: SubagentStatus | null;
+  streamContent?: string;
   onOpenFile?: (path: string, line?: number) => void;
   onOpenDiff?: (relPath: string, diffText?: string) => void;
 }) {
@@ -668,7 +670,8 @@ const TaskStepsCard = memo(function TaskStepsCard({
     ) ||
     visibleLiveTools.length > 0 ||
     visibleDraftingTools.length > 0 ||
-    Boolean(streamThinking);
+    Boolean(streamThinking) ||
+    Boolean(streamContent.trim());
 
   const activeLiveTool =
     visibleLiveTools.find((lt) => lt.status === 'running') ??
@@ -819,6 +822,13 @@ const TaskStepsCard = memo(function TaskStepsCard({
                   </div>
                 )}
               </>
+            )}
+            {/* El texto en streaming solo se ve aqui, dentro del cuerpo
+                expandido: nunca debe aparecer debajo de la fila del timer. */}
+            {isRunning && streamContent.trim().length > 0 && (
+              <div className="markdown-body streaming-live task-steps-stream">
+                <MarkdownView content={streamContent} onOpenFile={onOpenFile} />
+              </div>
             )}
           </div>
           )}
@@ -1424,6 +1434,7 @@ export const ChatPane = memo(function ChatPane({
                             draftingTools={isActiveBlock ? draftingTools : []}
                             liveTools={isActiveBlock ? liveTools : []}
                             subagentStatus={isActiveBlock ? subagentStatus : null}
+                            streamContent={isActiveBlock ? streamContent : ''}
                             onOpenFile={onOpenFile}
                             onOpenDiff={onOpenPendingDiff}
                           />
@@ -1476,11 +1487,6 @@ export const ChatPane = memo(function ChatPane({
                           </>
                         )}
 
-                        {isActiveBlock && streamContent && (
-                          <div className="markdown-body streaming-live">
-                            <MarkdownView content={streamContent} onOpenFile={onOpenFile} />
-                          </div>
-                        )}
                       </div>
                     </div>
                   )}
@@ -1585,14 +1591,10 @@ export const ChatPane = memo(function ChatPane({
                     draftingTools={draftingTools}
                     liveTools={liveTools}
                     subagentStatus={subagentStatus}
+                    streamContent={streamContent}
                     onOpenFile={onOpenFile}
                     onOpenDiff={onOpenPendingDiff}
                   />
-                  {streamContent && (
-                    <div className="markdown-body streaming-live">
-                      <MarkdownView content={streamContent} onOpenFile={onOpenFile} />
-                    </div>
-                  )}
                 </div>
               </div>
             )}
