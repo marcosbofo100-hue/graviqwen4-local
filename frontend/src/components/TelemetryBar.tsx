@@ -31,6 +31,10 @@ export const TelemetryBar = memo(function TelemetryBar({
     telemetry?.vram_used_mib && telemetry?.vram_total_mib
       ? Math.min(100, Math.round((telemetry.vram_used_mib / telemetry.vram_total_mib) * 100))
       : 0;
+  // % de computo de la GPU: distingue memoria asignada (modelo residente de
+  // Basalt ocupa VRAM aunque la GPU este inactiva) de GPU trabajando de verdad.
+  const gpuUtilPct =
+    telemetry?.gpu_utilization_pct != null ? ` · GPU ${telemetry.gpu_utilization_pct}%` : '';
 
   const ramUsed = telemetry ? telemetry.ram_used_gb.toFixed(1) : '--';
   const ramTotal = telemetry ? telemetry.ram_total_gb.toFixed(1) : '32.0';
@@ -48,7 +52,9 @@ export const TelemetryBar = memo(function TelemetryBar({
       <div className="telemetry-items">
         <span className="telemetry-item">
           <Cpu size={12} style={{ color: 'var(--accent)' }} />
-          <span>VRAM {vramUsedGb}/{vramTotalGb} GB</span>
+          <span title="VRAM asignada (incluye el modelo residente de Basalt) y % de computo de la GPU">
+            VRAM {vramUsedGb}/{vramTotalGb} GB{gpuUtilPct}
+          </span>
           <span className="meter">
             <span
               className={`meter-fill ${vramPct > 90 ? 'danger' : vramPct > 80 ? 'warn' : ''}`}

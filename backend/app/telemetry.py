@@ -24,6 +24,9 @@ _nvml_lock = threading.Lock()
 _nvml_handle: Any = None
 _nvml_failed = False
 
+_gpu_util_cache_ts: float = 0.0
+_gpu_util_cache_val: int | None = None
+
 
 def _query_nvml() -> tuple[int, int, int] | None:
     """Consulta VRAM en memoria (<1 ms) mediante nvidia-ml-py sin lanzar subprocesos."""
@@ -43,6 +46,47 @@ def _query_nvml() -> tuple[int, int, int] | None:
     except Exception:
         _nvml_failed = True
         return None
+
+
+def _query_gpu_utilization() -> int | None:
+    """% de utilizacion de computo de la GPU (0-100), NVML con fallback nvidia-smi.
+
+    Es una metrica DISTINTA de la memoria asignada: un modelo residente en VRAM
+    (p. ej. Basalt) muestra ~100% de VRAM ocupada con GPU ~0% de computo.
+    """
+    global _gpu_util_cache_ts, _gpu_util_cache_val, _nvml_handle
+    now = time.monotonic()
+    ttl = _NVML_CACHE_TTL_S if (_nvml_handle is not None and not _nvml_failed) else _GPU_CACHE_TTL_S
+    if now - _gpu_util_cache_ts < ttl and _gpu_util_cache_val is not None:
+        return _gpu_util_cache_val
+
+    if not _nvml_failed:
+        try:
+            import pynvml
+
+            with _nvml_lock:
+                if _nvml_handle is None:
+                    pynvml.nvmlInit()
+                    _nvml_handle = pynvml.nvmlDeviceGetHandleByIndex(0)
+                util = int(pynvml.nvmlDeviceGetUtilizationRates(_nvml_handle).gpu)
+            _gpu_util_cache_val = util
+            _gpu_util_cache_ts = now
+            return util
+        except Exception:
+            pass
+
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"],
+            text=True,
+            timeout=5,
+        ).strip()
+        util = int(out.splitlines()[0].strip())
+        _gpu_util_cache_val = util
+        _gpu_util_cache_ts = now
+        return util
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+        return _gpu_util_cache_val if _gpu_util_cache_ts > 0 else None
 
 
 def _query_gpu_memory() -> tuple[int | None, int | None, int | None]:
@@ -79,10 +123,11 @@ def _query_gpu_memory() -> tuple[int | None, int | None, int | None]:
 
 async def collect_telemetry(settings: Settings, llama_client: LlamaClient) -> TelemetryOut:
     """Devuelve instantanea de hardware y estado de inferencia (autodetecta Basalt vs llama.cpp)."""
-    health, slots, gpu_mem = await asyncio.gather(
+    health, slots, gpu_mem, gpu_util = await asyncio.gather(
         llama_client.health(),
         llama_client.slots_status(),
         asyncio.to_thread(_query_gpu_memory),
+        asyncio.to_thread(_query_gpu_utilization),
     )
     vm = psutil.virtual_memory()
     gb = 1024**3
@@ -105,6 +150,7 @@ async def collect_telemetry(settings: Settings, llama_client: LlamaClient) -> Te
             vram_used_mib=vram_used,
             vram_free_mib=vram_free,
             vram_total_mib=vram_total,
+            gpu_utilization_pct=gpu_util,
             ram_used_gb=round(vm.used / gb, 2),
             ram_available_gb=round(vm.available / gb, 2),
             ram_total_gb=round(vm.total / gb, 2),
@@ -130,6 +176,7 @@ async def collect_telemetry(settings: Settings, llama_client: LlamaClient) -> Te
         vram_used_mib=vram_used,
         vram_free_mib=vram_free,
         vram_total_mib=vram_total,
+        gpu_utilization_pct=gpu_util,
         ram_used_gb=round(vm.used / gb, 2),
         ram_available_gb=round(vm.available / gb, 2),
         ram_total_gb=round(vm.total / gb, 2),

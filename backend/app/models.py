@@ -281,6 +281,7 @@ class TelemetryOut(BaseModel):
     vram_used_mib: int | None = None
     vram_free_mib: int | None = None
     vram_total_mib: int | None = None
+    gpu_utilization_pct: int | None = None
     ram_used_gb: float
     ram_available_gb: float
     ram_total_gb: float

@@ -227,6 +227,7 @@ export interface Telemetry {
   vram_used_mib: number | null;
   vram_free_mib: number | null;
   vram_total_mib: number | null;
+  gpu_utilization_pct?: number | null;
   ram_used_gb: number;
   ram_available_gb: number;
   ram_total_gb: number;
