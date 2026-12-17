@@ -925,7 +925,26 @@ export const ChatPane = memo(function ChatPane({
   // bajar al pie DESPUES de que el mensaje nuevo este renderizado (este
   // efecto corre tras el commit del DOM, a diferencia de hacerlo en
   // submitDraft, que ejecutaba antes de que el mensaje entrara al chat).
+  // Clave de la sesion ya scrolleada al pie: al abrir una sesion/pestaña
+  // (o al llegar sus mensajes despues de una carga asincrona) se fuerza el
+  // scroll al ultimo mensaje, ignorando shouldAutoScrollRef que pudo quedar
+  // en false por un scroll manual en la sesion anterior.
+  const lastScrolledSessionRef = useRef<string | null>(null);
   useEffect(() => {
+    const sessionKey = `${projectId ?? ''}:${sessionId ?? ''}`;
+    if (lastScrolledSessionRef.current !== sessionKey) {
+      lastScrolledSessionRef.current = sessionKey;
+      shouldAutoScrollRef.current = true;
+      const el = scrollContainerRef.current;
+      if (el) {
+        // rAF: el DOM del nuevo historial puede no estar maquetado aun.
+        requestAnimationFrame(() => {
+          const node = scrollContainerRef.current;
+          if (node) node.scrollTop = node.scrollHeight;
+        });
+      }
+      return;
+    }
     if (scrollPendingSendRef.current) {
       scrollPendingSendRef.current = false;
       shouldAutoScrollRef.current = true;
@@ -940,7 +959,7 @@ export const ChatPane = memo(function ChatPane({
     if (el) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [messages.length, streamContent, streamThinking, liveTools.length, draftingTools.length]);
+  }, [projectId, sessionId, messages.length, streamContent, streamThinking, liveTools.length, draftingTools.length]);
 
   // Al recibir la respuesta final (isRunning pasa de true a false) se hace
   // UN SOLO scroll suave al final del chat. No se repite despues, asi el
@@ -979,6 +998,8 @@ export const ChatPane = memo(function ChatPane({
     seenFinalMsgIdsRef.current = new Set();
     freshFinalMsgIdsRef.current = new Set();
     streamedBlockKeysRef.current = new Set();
+    // Al cambiar de sesion el chat debe abrirse siempre al pie.
+    shouldAutoScrollRef.current = true;
   }, [projectId, sessionId]);
 
   function handleChatScroll() {
