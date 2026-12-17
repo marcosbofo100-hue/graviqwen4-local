@@ -840,3 +840,63 @@ async def test_approval_manager_cancel_session_isolated_and_compact_large_diff(t
     stored_diffs = st.list_diffs(sess["id"])
     assert len(stored_diffs) == 1
     assert "row_80" in stored_diffs[0]["diff_text"]
+
+
+def test_check_syntax_light_detects_undefined_python_names_without_false_positives(tmp_path: Path) -> None:
+    """Detecta NameError por imports faltantes en edit_file/write_file sin falsos positivos en closures/anotaciones."""
+    from app.tools import ToolExecutor
+    from app.tools_diff import _check_syntax_light
+
+    valid_code = (
+        "from __future__ import annotations\n"
+        "from typing import TYPE_CHECKING\n"
+        "if TYPE_CHECKING:\n"
+        "    from some_pkg import HeavyType\n"
+        "\n"
+        "CONST = 10\n"
+        "class Box:\n"
+        "    val: HeavyType | None = None\n"
+        "    def run(self, items: list[int]) -> list[int]:\n"
+        "        outer = CONST\n"
+        "        def inner(x: int) -> int:\n"
+        "            return x + outer\n"
+        "        return [inner(i) for i in items if (j := i + 1) > 0 and j]\n"
+    )
+    assert _check_syntax_light("valid.py", valid_code) is None
+
+    broken_code = (
+        "def check_step(words):\n"
+        "    return set(words).issubset(_AUTO_SIMPLE_CONTINUATIONS)\n"
+    )
+    warn = _check_syntax_light("broken.py", broken_code)
+    assert warn is not None
+    assert "_AUTO_SIMPLE_CONTINUATIONS" in warn
+    assert "NameError" in warn
+
+    # Verificar que edit_file propaga syntax_warning inmediatamente al LLM
+    _ws, st, proj, sess, ap, events, _ex = make_executor(tmp_path)
+
+    async def _collect(lst: list[dict], ev: dict) -> None:
+        lst.append(ev)
+
+    ex_auto = ToolExecutor(
+        project_root=tmp_path,
+        project_id=proj["id"],
+        session_id=sess["id"],
+        storage=st,
+        approvals=ap,
+        emit_event=lambda ev: _collect(events, ev),
+        diff_policy="auto",
+    )
+    (tmp_path / "mod.py").write_text("ALLOWED = {'a'}\ndef f(x):\n    return x in ALLOWED\n", encoding="utf-8")
+    res = json.loads(
+        asyncio.run(
+            ex_auto.execute(
+                "edit_file",
+                {"path": "mod.py", "target": "ALLOWED = {'a'}\n", "replacement": ""},
+            )
+        )
+    )
+    assert res["ok"] is True
+    assert "syntax_warning" in res
+    assert "ALLOWED" in res["syntax_warning"]

@@ -12,6 +12,11 @@ from typing import Any, AsyncIterator, Awaitable, Callable
 
 from .agent_compaction import CompactionMixin
 from .agent_context import (
+    _AUTO_SIMPLE_CONTINUATIONS,
+    _BROAD_DISCOVERY_TOOLS,
+    _CONSULTATIVE_READONLY_TOOLS,
+    _DISCOVERY_TOOLS,
+    _PRODUCTIVE_ACTION_TOOLS,
     _detect_redundant_shell_read_cmd,
     _estimate_payload_tokens,
     _fit_messages_to_context,

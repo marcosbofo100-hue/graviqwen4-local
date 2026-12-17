@@ -36,99 +36,131 @@ _SHELL_PIPE_DISPLAY_VERBS = {
 
 
 def _detect_redundant_shell_read_cmd(command: str) -> str | None:
-    """Detecta comandos triviales que el modelo usa para leer archivos y que
-    deben sustituirse por las herramientas dedicadas (grep_search/read_file).
-
-    Devuelve el motivo del rechazo, o None si el comando es legitimo.
-    """
-    raw = (command or "").strip()
+    """Detecta comandos PowerShell triviales que sustituyen a grep_search/read_file dentro del repo."""
+    raw = command.strip()
     if not raw:
         return None
-    low = raw.lower()
-    if any(tok in low for tok in ("get-content", "gc ", "type ", "cat ", "more ", "select-string", "sls ")):
-        return (
-            "Comando de lectura de archivos rechazado: usa la herramienta 'grep_search' (buscar texto/regex) "
-            "o 'read_file' (leer lineas concretas). Evita Get-Content/Select-String/cat/type/more en run_command."
-        )
-    # Pipeline cuyo unico proposito es mostrar/sacar texto de un archivo (p.ej. Get-Content x | Select-Object -First 40).
-    if "|" in raw:
-        segments = [s.strip() for s in raw.split("|") if s.strip()]
-        head = segments[0].lower() if segments else ""
-        head_cmd = head.split()[0] if head.split() else ""
-        if head_cmd in {"get-content", "gc", "type", "cat", "more"}:
-            tail_verbs = {s.split()[0].lower() for s in segments[1:] if s.split()}
-            if tail_verbs & _SHELL_PIPE_DISPLAY_VERBS:
-                return (
-                    "Pipeline de lectura de archivos rechazado: usa 'read_file' con start_line/end_line "
-                    "para leer un rango concreto del archivo en lugar de Get-Content | Select-Object/Format-List."
-                )
-    return None
-
-
-_VALID_LLAMA_EFFORTS = {"low", "medium", "high"}
-_AUTO_HIGH_KEYWORDS = (
-    "refactor", "arquitet", "arquitect", "debug", "depura", "analiza", "analisis", "compara",
-    "complejo", "concurrent", "concurrencia", "criterio", "decision", "diseña", "disena",
-    "estrategia", "evalua", "implementa", "investiga", "migra", "optimiza", "planea",
-    "planifica", "razona", "seguran", "tradeoff", "verifica",
-)
-_AUTO_SIMPLE_CONTINUATIONS = (
-    "si", "ok", "dale", "hazlo", "hazlo ya", "continua", "continuar", "sigue", "siguiente",
-    "adelante", "procede", "proceder", "继续", "继续做", "继续吧", "go on", "continue",
-)
-
-
-def _sanitize_llama_effort(value: str | None) -> str | None:
-    """Normaliza el esfuerzo de razonamiento para llama-server."""
-    if not value:
+    if any(tok in raw for tok in (";", "&&", "||", "$(", ">", "<")):
         return None
-    normalized = str(value).strip().lower()
-    if normalized in _VALID_LLAMA_EFFORTS:
-        return normalized
+    if re.search(r"(?:[a-zA-Z]:\\|\\\\|\$env:)", raw):
+        return None
+
+    segments = [seg.strip() for seg in raw.split("|")]
+    if not segments or not segments[0]:
+        return None
+    if len(segments) > 1:
+        for tail in segments[1:]:
+            tail_verb = (tail.split(None, 1)[0] if tail else "").lower()
+            if tail_verb not in _SHELL_PIPE_DISPLAY_VERBS:
+                return None
+
+    first_tokens = segments[0].split()
+    verb = first_tokens[0].lower()
+    lower_first = segments[0].lower()
+    if verb in ("select-string", "sls", "rg", "findstr"):
+        return (
+            f"Evita usar `{first_tokens[0]}` via `run_command` para buscar en el proyecto. "
+            "Usa `grep_search` (mucho mas rapido, sin shell ni saturar contexto)."
+        )
+    if verb in ("get-content", "gc", "cat", "type"):
+        if re.search(r"(?:^|\s)-(?:tail|wait|totalcount|encoding)\b", lower_first):
+            return None
+        return (
+            f"Evita usar `{first_tokens[0]}` via `run_command` para leer archivos. "
+            "Usa `read_file` o `file_outline` directamente."
+        )
     return None
 
 
-def _extract_prior_resolved_effort(messages: list[dict[str, Any]]) -> str | None:
-    """Recupera el ultimo esfuerzo resuelto persistido en metadata de assistant."""
-    for msg in reversed(messages):
+_VALID_LLAMA_EFFORTS = frozenset({"off", "low", "high", "xhigh"})
+_AUTO_HIGH_KEYWORDS = (
+    "arquitect", "refactor", "debug", "depur", "diagnost", "trace",
+    "traceback", "exception", "error", "bug", "falla", "crash", "memory",
+    "cache", "optimi", "rendim", "benchmark", "compar", "analiz", "audit",
+    "migra", "segurid", "concurr", "async", "race", "deadlock", "disen",
+    "implement", "planifica", "planear", "orquest", "subagent", "paso a paso",
+    "por que", "porque", "root cause", "causa raiz", "pytest", "tests",
+    "integracion", "completo", "completa", "desplieg", "deploy",
+)
+_AUTO_SIMPLE_CONTINUATIONS = frozenset({
+    "si", "ok", "okay", "vale", "adelante", "continua", "listo", "perfecto",
+    "gracias", "dale", "hazlo", "procede", "yes", "continue", "confirmado",
+})
+
+
+def _sanitize_llama_effort(effort: str | None, *, fallback: str = "high") -> str:
+    """Garantiza un nivel soportado por el chat_template Jinja de Qwen4."""
+    val = str(effort or "").strip().lower()
+    if val in _VALID_LLAMA_EFFORTS:
+        return val
+    if val == "medium":
+        return "low"
+    return fallback if fallback in _VALID_LLAMA_EFFORTS else "high"
+
+
+def _extract_prior_resolved_effort(history: list[dict[str, Any]] | None) -> tuple[str | None, bool]:
+    """Lee el ultimo esfuerzo resuelto en el historial no compactado y si la ejecucion previa quedo inconclusa."""
+    if not history:
+        return None, False
+    # Ignora el ultimo mensaje 'user' del turno en curso si ya fue persistido en DB antes de run_turn.
+    scan = list(history)
+    if scan and scan[-1].get("role") == "user":
+        scan.pop()
+    incomplete = bool(scan and scan[-1].get("role") == "tool")
+    for msg in reversed(scan):
         if msg.get("role") != "assistant":
             continue
-        meta = msg.get("metadata")
-        if not isinstance(meta, dict):
-            continue
-        resolved = _sanitize_llama_effort(str(meta.get("reasoning_effort") or ""))
-        if resolved:
-            return resolved
-    return None
+        usage = msg.get("usage")
+        resolved: str | None = None
+        if isinstance(usage, dict):
+            raw = str(usage.get("reasoning_effort") or "").strip().lower()
+            if raw in ("low", "high", "xhigh"):
+                resolved = raw
+        if msg.get("tool_calls") and not str(msg.get("content") or "").strip():
+            incomplete = True
+        return resolved, incomplete
+    return None, False
 
 
 def _resolve_auto_reasoning_effort(
     *,
-    user_text: str,
+    requested_effort: str,
     mode: str,
-    is_scratch: bool,
-    messages: list[dict[str, Any]] | None = None,
+    user_content: str,
+    attachments_count: int = 0,
+    history: list[dict[str, Any]] | None = None,
 ) -> str:
-    """Resuelve el esfuerzo de razonamiento para modo auto sin depender del LLM.
+    """Resuelve 'auto' a 'low' o 'high' por turno manteniendo afinidad KV-cache entre turnos."""
+    if requested_effort != "auto":
+        return _sanitize_llama_effort(requested_effort, fallback="high")
 
-    Reglas deterministas:
-    - 'low' para saludos/continuations cortos o preguntas triviales.
-    - 'high' para trabajo tecnico complejo.
-    - Si no hay senal clara, mantiene el ultimo esfuerzo resuelto de la sesion.
-    """
-    text = (user_text or "").strip()
-    low_text = text.lower()
-    if not text or len(text) <= 24 or any(kw in low_text for kw in _AUTO_SIMPLE_CONTINUATIONS):
-        return "low"
-    if any(kw in low_text for kw in _AUTO_HIGH_KEYWORDS):
+    prior_effort, prior_incomplete = _extract_prior_resolved_effort(history)
+    # KV-cache stickiness: el template Jinja de Qwen4 ubica Reasoning effort al inicio del sistema;
+    # cambiar high->low invalidaria todo el prefijo KV en cache.
+    if prior_effort in ("high", "xhigh"):
         return "high"
-    if mode == "plan" and not is_scratch:
-        return "medium"
-    if messages:
-        prior = _extract_prior_resolved_effort(messages)
-        if prior:
-            return prior
-    return "medium"
+
+    if mode in ("plan", "orchestrator") or attachments_count > 0:
+        return "high"
+
+    raw = (user_content or "").strip()
+    norm = raw.lower().translate(str.maketrans("áéíóúüñ", "aeiouun"))
+    clean_words = re.findall(r"[a-z0-9_]+", norm)
+
+    if prior_effort == "low" and len(clean_words) <= 3 and clean_words and set(clean_words).issubset(_AUTO_SIMPLE_CONTINUATIONS):
+        return "high" if prior_incomplete else "low"
+
+    if (
+        len(raw.split()) >= 22
+        or "```" in raw
+        or raw.count("\n") >= 3
+        or "traceback" in norm
+        or "error:" in norm
+        or "exception" in norm
+        or any(kw in norm for kw in _AUTO_HIGH_KEYWORDS)
+    ):
+        return "high"
+    return "low"
 
 
 def _build_project_context_pack(
@@ -407,12 +439,12 @@ def build_system_prefix(project_root: Path) -> str:
         "3. Al usar `run_command`, recuerda que se ejecuta en Windows PowerShell 5.1: NO uses `&&` ni `||`; usa `;` y comprueba `$LASTEXITCODE`. Evita bucles repetitivos de `Start-Sleep`. NUNCA mates procesos por nombre (`Stop-Process -Name python`, `taskkill /IM python.exe`) ni cierres un PID obtenido solo con `Get-Process` sin verificar su `CommandLine` mediante `Get-CimInstance Win32_Process`, o podrias matar el propio servidor backend.\n"
         "4. Usa `save_artifact` para guardar planes o informes en Markdown cuando el usuario pida planificar o documentar.\n"
         "5. En tus respuestas finales, cita unicamente archivos, simbolos y resultados que hayas verificado con tus herramientas.\n"
-        "6. Al crear codigo nuevo, divide modulos grandes (>250 lineas) en archivos mas pequenos y modulares en lugar de una sola llamada enorme a `write_file`.\n"
+        "6. Al crear codigo nuevo, divide modulos grandes (>250 lineas) en archivos mas pequenos y modulares en lugar de una sola llamada enorme a `write_file`. Al dividir o extraer codigo de un archivo existente, NUNCA reescribas funciones o constantes de memoria (especialmente tras una compactacion): lee las lineas exactas justo antes de moverlas preservando sus firmas e imports, y verifica todas las llamadas con `grep_search`.\n"
         "7. Cuando la especificacion este clara, implementa directamente lo solicitado hasta completarlo y verificarlo; NO sugieras prompts de continuacion ni frases como 'Pideme: ...'.\n"
         "8. Las imagenes o capturas adjuntas son contexto visual para resolver la peticion escrita del usuario: no describas la captura paso a paso salvo que el usuario lo pida. Cuando repliques una UI larga dividida en franjas (`franja 1/N..N/N`), respeta textos, colores, bordes y jerarquia de cada seccion de arriba hacia abajo (trabajando por secciones modulares si es extensa). Si generas capturas de verificacion en disco, mide la altura real del documento antes de capturar y usa `inspect_image(path=...)` para validar; si el usuario menciona un adjunto previo no cargado ahora, usa `inspect_image(attachment_id=...)`.\n"
         "9. En tareas no triviales (3 o mas pasos), llama a `update_steps` al inicio de cada nueva peticion en paralelo con tus primeras herramientas (crea un checklist NUEVO solo para la peticion actual con el paso 1 en `in_progress`, NUNCA arrastres pasos `done` de peticiones previas). Dentro del mismo turno, conserva exactamente esos titulos al ir cambiando su `status` (solo agrega un paso si surge un bloqueo real nuevo) y marca todo `done` antes de tu respuesta final. En preguntas directas o de 1-2 pasos, omite `update_steps`.\n"
         "10. Si al analizar la peticion y el codigo real detectas discrepancias, reglas de negocio ambiguas o multiples arquitecturas/flujos validos (que no deban adivinarse), llama a `ask_question` con 1 a 4 preguntas y opciones concretas (marcando la recomendada con `(Recomendada)`) antes de editar. Si el usuario responde a una pregunta tuya con otra pregunta, pide tu recomendacion o expresa dudas en lugar de confirmar, NO edites ni ejecutes cambios: analiza su duda (usando solo lectura si necesitas comprobar datos), respondelo en el chat con analisis, opciones y recomendacion clara, y espera su confirmacion. Si todo es inequivoco o trivial, actua sin preguntar.\n"
-        "11. Si necesitas analisis numerico o multimedia en Python (cv2, ffprobe, JSON), ejecuta UN solo script completo que imprima todas las metricas juntas en lugar de multiples llamadas cortas y no dejes scripts temporales `_tmp_*` sin borrar en el proyecto. Antes de cerrar tu respuesta final, verifica sintaxis/tests y marca todos los pasos de `update_steps` como `done`.\n"
+        "11. Si `edit_file`/`write_file` devuelve `syntax_warning`, corrigelo de inmediato antes de seguir. Si necesitas analisis numerico o multimedia en Python (cv2, ffprobe, JSON), ejecuta UN solo script completo que imprima todas las metricas juntas en lugar de multiples llamadas cortas y no dejes scripts temporales `_tmp_*` sin borrar en el proyecto. Antes de cerrar tu respuesta final o ejecutar `git commit`, verifica sintaxis/tests en verde (`exit_code == 0`) y marca todos los pasos de `update_steps` como `done`; NUNCA hagas `git commit` si los tests fallaron o se colgaron por timeout.\n"
         "12. En modo Ejecutar, `run_subagent(..., mode='readonly')` esta disponible SOLO para aislar investigacion extensa o diagnosticos pesados (multiples modulos o scripts largos) exigiendo rutas, lineas, simbolos y cifras exactas; para tareas directas sobre 1-3 archivos actua directo, y aplica siempre tu mismo todas las ediciones de codigo."
     )
     if rules_text:

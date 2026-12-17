@@ -7,6 +7,7 @@ sobre SQLite. No depende de la clase ToolExecutor.
 from __future__ import annotations
 
 import ast
+import builtins
 import difflib
 import json
 import re
@@ -25,14 +26,276 @@ def _is_git_internal_path(rel_path: str) -> bool:
     return ".git" in parts
 
 
+_PY_BUILTINS = frozenset(dir(builtins)) | {
+    "__name__",
+    "__file__",
+    "__doc__",
+    "__package__",
+    "__spec__",
+    "__annotations__",
+    "__builtins__",
+    "__cached__",
+    "__loader__",
+    "__debug__",
+}
+
+
+def _collect_target_names(node: ast.AST, dest: set[str]) -> None:
+    """Recoge todos los identificadores enlazados por un destino de asignacion/for/with/match."""
+    if isinstance(node, ast.Name):
+        dest.add(node.id)
+    elif isinstance(node, (ast.Tuple, ast.List, ast.Starred)):
+        elts = getattr(node, "elts", None)
+        if elts is not None:
+            for e in elts:
+                _collect_target_names(e, dest)
+        elif hasattr(node, "value"):
+            _collect_target_names(node.value, dest)
+    elif isinstance(node, ast.MatchAs):
+        if node.name:
+            dest.add(node.name)
+        if node.pattern is not None:
+            _collect_target_names(node.pattern, dest)
+    elif isinstance(node, ast.MatchStar) and node.name:
+        dest.add(node.name)
+    elif isinstance(node, ast.MatchMapping):
+        if node.rest:
+            dest.add(node.rest)
+        for p in node.patterns:
+            _collect_target_names(p, dest)
+    elif isinstance(node, (ast.MatchSequence, ast.MatchOr)):
+        for p in node.patterns:
+            _collect_target_names(p, dest)
+    elif isinstance(node, ast.MatchClass):
+        for p in node.patterns:
+            _collect_target_names(p, dest)
+        for p in node.kwd_patterns:
+            _collect_target_names(p, dest)
+
+
+def _collect_scope_bindings(stmts: list[ast.stmt], dest: set[str]) -> bool:
+    """Recoge los nombres definidos directamente en un bloque (sin descender a def/class internos).
+
+    Devuelve True si encuentra un `from ... import *` (en cuyo caso conviene omitir el chequeo).
+    """
+    has_star_import = False
+    for stmt in stmts:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            dest.add(stmt.name)
+        elif isinstance(stmt, ast.Import):
+            for alias in stmt.names:
+                dest.add(alias.asname or alias.name.split(".", 1)[0])
+        elif isinstance(stmt, ast.ImportFrom):
+            for alias in stmt.names:
+                if alias.name == "*":
+                    has_star_import = True
+                else:
+                    dest.add(alias.asname or alias.name)
+        elif isinstance(stmt, ast.Assign):
+            for t in stmt.targets:
+                _collect_target_names(t, dest)
+        elif isinstance(stmt, ast.AnnAssign):
+            _collect_target_names(stmt.target, dest)
+        elif isinstance(stmt, ast.AugAssign):
+            _collect_target_names(stmt.target, dest)
+        elif isinstance(stmt, (ast.For, ast.AsyncFor)):
+            _collect_target_names(stmt.target, dest)
+            has_star_import |= _collect_scope_bindings(stmt.body, dest)
+            has_star_import |= _collect_scope_bindings(stmt.orelse, dest)
+        elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+            for item in stmt.items:
+                if item.optional_vars is not None:
+                    _collect_target_names(item.optional_vars, dest)
+            has_star_import |= _collect_scope_bindings(stmt.body, dest)
+        elif isinstance(stmt, ast.If):
+            has_star_import |= _collect_scope_bindings(stmt.body, dest)
+            has_star_import |= _collect_scope_bindings(stmt.orelse, dest)
+        elif isinstance(stmt, ast.While):
+            has_star_import |= _collect_scope_bindings(stmt.body, dest)
+            has_star_import |= _collect_scope_bindings(stmt.orelse, dest)
+        elif isinstance(stmt, ast.Try) or (hasattr(ast, "TryStar") and isinstance(stmt, ast.TryStar)):
+            has_star_import |= _collect_scope_bindings(stmt.body, dest)
+            for h in stmt.handlers:
+                if h.name:
+                    dest.add(h.name)
+                has_star_import |= _collect_scope_bindings(h.body, dest)
+            has_star_import |= _collect_scope_bindings(stmt.orelse, dest)
+            has_star_import |= _collect_scope_bindings(stmt.finalbody, dest)
+        elif isinstance(stmt, ast.Match):
+            for case in stmt.cases:
+                _collect_target_names(case.pattern, dest)
+                has_star_import |= _collect_scope_bindings(case.body, dest)
+        elif isinstance(stmt, (ast.Global, ast.Nonlocal)):
+            dest.update(stmt.names)
+        # Recoge operadores walrus (:=) dentro de expresiones de este mismo scope
+        for sub in ast.iter_child_nodes(stmt):
+            if not isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                for inner in ast.walk(sub):
+                    if isinstance(inner, ast.NamedExpr) and isinstance(inner.target, ast.Name):
+                        dest.add(inner.target.id)
+    return has_star_import
+
+
+def _find_undefined_python_names(tree: ast.Module) -> list[tuple[str, int]]:
+    """Detecta referencias a nombres no definidos (posibles NameError) respetando scopes lexicos."""
+    mod_bindings: set[str] = set(_PY_BUILTINS)
+    if _collect_scope_bindings(tree.body, mod_bindings):
+        return []
+
+    future_annotations = any(
+        isinstance(s, ast.ImportFrom)
+        and s.module == "__future__"
+        and any(a.name == "annotations" for a in s.names)
+        for s in tree.body
+    )
+
+    found: dict[str, int] = {}
+
+    def _visit_expr(node: ast.AST | None, env: set[str], *, in_annotation: bool = False) -> None:
+        if node is None:
+            return
+        if in_annotation and future_annotations:
+            return
+        if isinstance(node, ast.Name):
+            if isinstance(node.ctx, ast.Load) and node.id not in env and node.id not in found:
+                found[node.id] = int(getattr(node, "lineno", 0) or 0)
+            return
+        if isinstance(node, ast.Lambda):
+            l_env = set(env)
+            for a in node.args.posonlyargs + node.args.args + node.args.kwonlyargs:
+                l_env.add(a.arg)
+            if node.args.vararg:
+                l_env.add(node.args.vararg.arg)
+            if node.args.kwarg:
+                l_env.add(node.args.kwarg.arg)
+            for d in list(node.args.defaults) + [x for x in node.args.kw_defaults if x is not None]:
+                _visit_expr(d, env)
+            _visit_expr(node.body, l_env)
+            return
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
+            c_env = set(env)
+            for gen in node.generators:
+                _visit_expr(gen.iter, c_env)
+                _collect_target_names(gen.target, c_env)
+                for cond in gen.ifs:
+                    _visit_expr(cond, c_env)
+            if isinstance(node, ast.DictComp):
+                _visit_expr(node.key, c_env)
+                _visit_expr(node.value, c_env)
+            else:
+                _visit_expr(node.elt, c_env)
+            return
+        if isinstance(node, ast.NamedExpr):
+            _visit_expr(node.value, env)
+            return
+        for child in ast.iter_child_nodes(node):
+            _visit_expr(child, env, in_annotation=in_annotation)
+
+    def _visit_stmts(stmts: list[ast.stmt], env: set[str], *, is_class_body: bool = False) -> None:
+        for stmt in stmts:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for dec in stmt.decorator_list:
+                    _visit_expr(dec, env)
+                for d in list(stmt.args.defaults) + [x for x in stmt.args.kw_defaults if x is not None]:
+                    _visit_expr(d, env)
+                for a in stmt.args.posonlyargs + stmt.args.args + stmt.args.kwonlyargs:
+                    _visit_expr(a.annotation, env, in_annotation=True)
+                if stmt.args.vararg:
+                    _visit_expr(stmt.args.vararg.annotation, env, in_annotation=True)
+                if stmt.args.kwarg:
+                    _visit_expr(stmt.args.kwarg.annotation, env, in_annotation=True)
+                _visit_expr(stmt.returns, env, in_annotation=True)
+
+                fn_env = set(env)
+                for a in stmt.args.posonlyargs + stmt.args.args + stmt.args.kwonlyargs:
+                    fn_env.add(a.arg)
+                if stmt.args.vararg:
+                    fn_env.add(stmt.args.vararg.arg)
+                if stmt.args.kwarg:
+                    fn_env.add(stmt.args.kwarg.arg)
+                if _collect_scope_bindings(stmt.body, fn_env):
+                    continue
+                _visit_stmts(stmt.body, fn_env)
+            elif isinstance(stmt, ast.ClassDef):
+                for dec in stmt.decorator_list:
+                    _visit_expr(dec, env)
+                for b in stmt.bases:
+                    _visit_expr(b, env)
+                for kw in stmt.keywords:
+                    _visit_expr(kw.value, env)
+                cls_local: set[str] = set()
+                if _collect_scope_bindings(stmt.body, cls_local):
+                    continue
+                # Los metodos de clase ven el scope externo (no los atributos de la clase sin self.)
+                cls_body_env = set(env) | cls_local
+                for cstmt in stmt.body:
+                    if isinstance(cstmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        _visit_stmts([cstmt], env)
+                    else:
+                        _visit_stmts([cstmt], cls_body_env, is_class_body=True)
+            elif isinstance(stmt, ast.AnnAssign):
+                _visit_expr(stmt.annotation, env, in_annotation=True)
+                _visit_expr(stmt.value, env)
+            elif isinstance(stmt, ast.If):
+                # No reportar nombres dentro de ramas `if TYPE_CHECKING:`
+                is_tc = (
+                    (isinstance(stmt.test, ast.Name) and stmt.test.id == "TYPE_CHECKING")
+                    or (isinstance(stmt.test, ast.Attribute) and stmt.test.attr == "TYPE_CHECKING")
+                )
+                _visit_expr(stmt.test, env)
+                if not is_tc:
+                    _visit_stmts(stmt.body, env, is_class_body=is_class_body)
+                _visit_stmts(stmt.orelse, env, is_class_body=is_class_body)
+            elif isinstance(stmt, (ast.For, ast.AsyncFor)):
+                _visit_expr(stmt.iter, env)
+                _visit_stmts(stmt.body, env, is_class_body=is_class_body)
+                _visit_stmts(stmt.orelse, env, is_class_body=is_class_body)
+            elif isinstance(stmt, ast.While):
+                _visit_expr(stmt.test, env)
+                _visit_stmts(stmt.body, env, is_class_body=is_class_body)
+                _visit_stmts(stmt.orelse, env, is_class_body=is_class_body)
+            elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+                for item in stmt.items:
+                    _visit_expr(item.context_expr, env)
+                _visit_stmts(stmt.body, env, is_class_body=is_class_body)
+            elif isinstance(stmt, ast.Try) or (hasattr(ast, "TryStar") and isinstance(stmt, ast.TryStar)):
+                _visit_stmts(stmt.body, env, is_class_body=is_class_body)
+                for h in stmt.handlers:
+                    _visit_expr(h.type, env)
+                    _visit_stmts(h.body, env, is_class_body=is_class_body)
+                _visit_stmts(stmt.orelse, env, is_class_body=is_class_body)
+                _visit_stmts(stmt.finalbody, env, is_class_body=is_class_body)
+            elif isinstance(stmt, ast.Match):
+                _visit_expr(stmt.subject, env)
+                for case in stmt.cases:
+                    _visit_expr(case.guard, env)
+                    _visit_stmts(case.body, env, is_class_body=is_class_body)
+            elif isinstance(stmt, (ast.Import, ast.ImportFrom, ast.Global, ast.Nonlocal, ast.Pass, ast.Break, ast.Continue)):
+                continue
+            else:
+                for child in ast.iter_child_nodes(stmt):
+                    _visit_expr(child, env)
+
+    _visit_stmts(tree.body, mod_bindings)
+    return sorted(found.items(), key=lambda x: x[1])
+
+
 def _check_syntax_light(rel_path: str, content: str) -> str | None:
-    """Validacion ligera (<5 ms) de sintaxis para .py y .json tras editar."""
+    """Validacion ligera (<10 ms) de sintaxis y nombres no definidos para .py y .json tras editar."""
     lower = rel_path.lower()
     if lower.endswith(".py"):
         try:
-            ast.parse(content, filename=rel_path)
+            tree = ast.parse(content, filename=rel_path)
         except SyntaxError as exc:
             return f"Error de sintaxis Python en L{exc.lineno or '?'}: {exc.msg}"
+        undef = _find_undefined_python_names(tree)
+        if undef:
+            sample = ", ".join(f"`{name}` (L{ln})" for name, ln in undef[:8])
+            extra = f" (+{len(undef) - 8} mas)" if len(undef) > 8 else ""
+            return (
+                f"Posibles nombres sin definir (NameError) en '{rel_path}': {sample}{extra}. "
+                "Verifica imports o definiciones faltantes antes de continuar."
+            )
     elif lower.endswith(".json"):
         try:
             json.loads(content)
