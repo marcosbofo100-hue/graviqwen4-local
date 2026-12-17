@@ -22,6 +22,7 @@ import type {
   Session,
   SessionDetail,
   SessionSearchResult,
+  MessagesPage,
   Telemetry,
   UiSettings,
 } from './types';
@@ -359,7 +360,15 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  getSessionDetail: (sessionId: string) => request<SessionDetail>(`/api/sessions/${sessionId}`),
+  getSessionDetail: (sessionId: string, limit = 80) =>
+    request<SessionDetail>(`/api/sessions/${sessionId}?limit=${limit}`),
+
+  getSessionMessages: (sessionId: string, opts?: { beforeRowid?: number | null; limit?: number }) => {
+    const params = new URLSearchParams();
+    params.set('limit', String(opts?.limit ?? 80));
+    if (opts?.beforeRowid) params.set('before_rowid', String(opts.beforeRowid));
+    return request<MessagesPage>(`/api/sessions/${sessionId}/messages?${params.toString()}`);
+  },
 
   cancelSession: (sessionId: string) =>
     request<{ ok: boolean; cancelled: boolean }>(`/api/sessions/${sessionId}/cancel`, {

@@ -482,6 +482,41 @@ class Storage:
             ).fetchall()
             return [self._decode_message(dict(r)) for r in rows]
 
+    def list_messages_page(
+        self,
+        session_id: str,
+        limit: int,
+        before_rowid: int | None = None,
+    ) -> tuple[list[dict[str, Any]], bool, int | None]:
+        """Paginacion inversa del historial: devuelve las ultimas `limit`
+        filas (en orden ascendente), si quedan mas anteriores y el rowid
+        del mensaje mas antiguo devuelto (cursor para la pagina previa).
+        """
+        limit = max(1, min(int(limit), 500))
+        with self._connect() as conn:
+            if before_rowid:
+                rows = conn.execute(
+                    "SELECT rowid AS _rowid, * FROM messages WHERE session_id = ? AND rowid < ? ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                    (session_id, int(before_rowid), limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT rowid AS _rowid, * FROM messages WHERE session_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                    (session_id, limit),
+                ).fetchall()
+            rows = list(rows)
+            oldest_rowid = int(rows[-1]["_rowid"]) if rows else None
+            has_more = False
+            if rows and oldest_rowid is not None:
+                prev = conn.execute(
+                    "SELECT 1 FROM messages WHERE session_id = ? AND rowid < ? LIMIT 1",
+                    (session_id, oldest_rowid),
+                ).fetchone()
+                has_more = prev is not None
+            rows.reverse()
+            decoded = [self._decode_message(dict(r)) for r in rows]
+        return decoded, has_more, oldest_rowid
+
     def list_recent_llm_messages(self, session_id: str, cutoff_rowid: int = 0) -> list[dict[str, Any]]:
         """Devuelve solo mensajes desde cutoff_rowid (mas ultimo user activo si quedo atras) para LLM."""
         if cutoff_rowid <= 0:

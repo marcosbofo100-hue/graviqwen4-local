@@ -105,6 +105,12 @@ export function App() {
   const [activeSession, setActiveSession] = useState<Session | null>(null);
 
   const [messages, setMessages] = useState<Message[]>([]);
+  // Paginacion inversa del historial: solo se cargan los ultimos mensajes
+  // al abrir la sesion; los anteriores se piden al scrollear hacia arriba.
+  const [hasMoreMessages, setHasMoreMessages] = useState(false);
+  const [loadingOlderMessages, setLoadingOlderMessages] = useState(false);
+  const oldestRowidRef = useRef<number | null>(null);
+  const loadingOlderRef = useRef(false);
   const [diffs, setDiffs] = useState<DiffProposal[]>([]);
   const [commands, setCommands] = useState<CommandApproval[]>([]);
   const [artifacts, setArtifacts] = useState<Artifact[]>([]);
@@ -363,7 +369,9 @@ export function App() {
         setScratchWorkspaceRoot(null);
       }
 
-      const detail = await api.getSessionDetail(sessionId);
+      // Solo la pagina mas reciente: el resto del historial se carga al
+      // scrollear hacia arriba (loadOlderMessages).
+      const detail = await api.getSessionDetail(sessionId, 80);
       if (sessionSeqRef.current !== reqSeq || workspaceSeqRef.current !== expectedWsSeq) {
         return null;
       }
@@ -397,6 +405,8 @@ export function App() {
       setMode(detail.session.mode);
       setReasoningEffort(detail.session.reasoning_effort);
       setMessages(detail.messages);
+      setHasMoreMessages(Boolean(detail.has_more_messages));
+      oldestRowidRef.current = detail.oldest_rowid ?? null;
       setDiffs(detail.diffs);
       setCommands(detail.command_approvals);
       setArtifacts(detail.artifacts);
@@ -435,6 +445,33 @@ export function App() {
     },
     [],
   );
+
+  // Carga la pagina de mensajes anteriores (scrollear hacia arriba en el chat).
+  // Los mensajes nuevos se prependean conservando sus ids para no duplicar.
+  const loadOlderMessages = useCallback(async () => {
+    const sid = activeSessionRef.current?.id;
+    if (!sid || loadingOlderRef.current) return;
+    const before = oldestRowidRef.current;
+    if (before == null) return;
+    loadingOlderRef.current = true;
+    setLoadingOlderMessages(true);
+    try {
+      const page = await api.getSessionMessages(sid, { beforeRowid: before, limit: 80 });
+      if (activeSessionRef.current?.id !== sid) return;
+      setMessages((prev) => {
+        const known = new Set(prev.map((m) => m.id));
+        const fresh = page.messages.filter((m) => !known.has(m.id));
+        return fresh.length ? [...fresh, ...prev] : prev;
+      });
+      oldestRowidRef.current = page.oldest_rowid;
+      setHasMoreMessages(page.has_more);
+    } catch {
+      // Fallo transitorio: el usuario puede reintentar scrolleando de nuevo.
+    } finally {
+      loadingOlderRef.current = false;
+      setLoadingOlderMessages(false);
+    }
+  }, []);
 
   const expandedDirsRef = useRef(expandedDirs);
   useEffect(() => {
@@ -2408,6 +2445,9 @@ export function App() {
               mode={mode}
               onChangeMode={stableChangeMode}
               messages={messages}
+              hasMoreMessages={hasMoreMessages}
+              loadingOlderMessages={loadingOlderMessages}
+              onLoadOlderMessages={loadOlderMessages}
               diffs={diffs}
               pendingCommands={pendingCommands}
               pendingDiffs={pendingDiffs}

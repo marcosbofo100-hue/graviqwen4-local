@@ -6,7 +6,7 @@ import shutil
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 
 from ..models import (
     ChatTurnRequest,
@@ -86,14 +86,7 @@ def register(app: FastAPI, st: AppState) -> None:
                 lines.append("")
         return {"session_id": session_id, "title": sess["title"], "markdown": "\n".join(lines)}
 
-    @app.get("/api/sessions/{session_id}")
-    def get_session_detail(session_id: str) -> dict[str, Any]:
-        sess = storage.get_session(session_id)
-        if not sess:
-            raise HTTPException(status_code=404, detail="Sesion no encontrada")
-
-        messages = storage.list_messages(session_id)
-
+    def _attach_previews(messages: list[dict[str, Any]]) -> None:
         # Resolver previews de adjuntos en una sola consulta SQLite.
         attachment_ids = [aid for msg in messages for aid in (msg.get("attachments") or [])]
         previews = storage.get_attachment_previews(attachment_ids)
@@ -102,14 +95,54 @@ def register(app: FastAPI, st: AppState) -> None:
                 aid: previews[aid] for aid in (msg.get("attachments") or []) if aid in previews
             }
 
+    @app.get("/api/sessions/{session_id}")
+    def get_session_detail(
+        session_id: str,
+        limit: int = Query(default=80, ge=1, le=500),
+    ) -> dict[str, Any]:
+        sess = storage.get_session(session_id)
+        if not sess:
+            raise HTTPException(status_code=404, detail="Sesion no encontrada")
+
+        # Paginacion inversa: solo los ultimos `limit` mensajes para que
+        # abrir una pestana/sesion no cargue todo el historial de golpe.
+        messages, has_more, oldest_rowid = storage.list_messages_page(
+            session_id, limit=limit
+        )
+        _attach_previews(messages)
+
         return {
             "session": sess,
             "messages": messages,
+            "has_more_messages": has_more,
+            "oldest_rowid": oldest_rowid,
             "diffs": storage.list_diffs(session_id),
             "command_approvals": storage.list_command_approvals(session_id),
             "artifacts": storage.list_artifacts(session_id),
             "is_running": orchestrator.is_running(session_id),
             "pending_question": approvals.get_pending_question(session_id),
+        }
+
+    @app.get("/api/sessions/{session_id}/messages")
+    def get_session_messages_page(
+        session_id: str,
+        limit: int = Query(default=80, ge=1, le=500),
+        before_rowid: int | None = Query(default=None, ge=1),
+    ) -> dict[str, Any]:
+        """Pagina del historial (mas reciente primero al pedir `before_rowid`).
+        El frontend la usa al scrollear hacia arriba para cargar mensajes
+        anteriores sin recargar la sesion completa.
+        """
+        if not storage.get_session(session_id):
+            raise HTTPException(status_code=404, detail="Sesion no encontrada")
+        messages, has_more, oldest_rowid = storage.list_messages_page(
+            session_id, limit=limit, before_rowid=before_rowid
+        )
+        _attach_previews(messages)
+        return {
+            "messages": messages,
+            "has_more": has_more,
+            "oldest_rowid": oldest_rowid,
         }
 
     @app.post("/api/sessions/{session_id}/messages")

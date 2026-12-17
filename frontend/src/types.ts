@@ -200,11 +200,19 @@ export interface Attachment {
 export interface SessionDetail {
   session: Session;
   messages: Message[];
+  has_more_messages?: boolean;
+  oldest_rowid?: number | null;
   diffs: DiffProposal[];
   command_approvals: CommandApproval[];
   artifacts: Artifact[];
   is_running: boolean;
   pending_question?: PendingUserQuestion | null;
+}
+
+export interface MessagesPage {
+  messages: Message[];
+  has_more: boolean;
+  oldest_rowid: number | null;
 }
 
 export interface Telemetry {

@@ -65,6 +65,9 @@ interface ChatPaneProps {
   mode: AgentMode;
   onChangeMode: (mode: AgentMode) => void;
   messages: Message[];
+  hasMoreMessages?: boolean;
+  loadingOlderMessages?: boolean;
+  onLoadOlderMessages?: () => Promise<void> | void;
   diffs: DiffProposal[];
   pendingCommands: CommandApproval[];
   pendingDiffs: DiffProposal[];
@@ -850,6 +853,9 @@ export const ChatPane = memo(function ChatPane({
   mode,
   onChangeMode,
   messages,
+  hasMoreMessages = false,
+  loadingOlderMessages = false,
+  onLoadOlderMessages,
   diffs,
   pendingCommands,
   pendingDiffs,
@@ -907,6 +913,9 @@ export const ChatPane = memo(function ChatPane({
   const [restoringCheckpoint, setRestoringCheckpoint] = useState(false);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const shouldAutoScrollRef = useRef(true);
+  // Ancla de posicion cuando se prependean mensajes antiguos: tras el render
+  // se compensa el crecimiento del contenido para que la vista no salte.
+  const prependAnchorRef = useRef<{ scrollHeight: number; scrollTop: number } | null>(null);
 
   useEffect(() => {
     if (!isRunning || !runStartedAt) {
@@ -930,19 +939,27 @@ export const ChatPane = memo(function ChatPane({
   // scroll al ultimo mensaje, ignorando shouldAutoScrollRef que pudo quedar
   // en false por un scroll manual en la sesion anterior.
   const lastScrolledSessionRef = useRef<string | null>(null);
+  // Ventana de guarda tras cambiar de sesion: durante ella los eventos de
+  // scroll NO desactivan shouldAutoScrollRef. Sin esta guarda, el scroll
+  // programatico dispara handleChatScroll mientras el contenido aun esta
+  // creciendo (markdown/imagenes) y la distancia al pie parece grande,
+  // dejando el chat "en medio" al abrir una pestana.
+  const sessionSwitchGuardUntilRef = useRef(0);
   useEffect(() => {
     const sessionKey = `${projectId ?? ''}:${sessionId ?? ''}`;
     if (lastScrolledSessionRef.current !== sessionKey) {
       lastScrolledSessionRef.current = sessionKey;
       shouldAutoScrollRef.current = true;
-      const el = scrollContainerRef.current;
-      if (el) {
-        // rAF: el DOM del nuevo historial puede no estar maquetado aun.
-        requestAnimationFrame(() => {
-          const node = scrollContainerRef.current;
-          if (node) node.scrollTop = node.scrollHeight;
-        });
-      }
+      sessionSwitchGuardUntilRef.current = Date.now() + 1500;
+      const scrollToEnd = () => {
+        const node = scrollContainerRef.current;
+        if (node) node.scrollTop = node.scrollHeight;
+      };
+      // Varias pasadas: el DOM del nuevo historial puede no estar maquetado
+      // aun (rAF) y los mensajes llegan despues de una carga asincrona.
+      requestAnimationFrame(scrollToEnd);
+      window.setTimeout(scrollToEnd, 250);
+      window.setTimeout(scrollToEnd, 700);
       return;
     }
     if (scrollPendingSendRef.current) {
@@ -1005,10 +1022,33 @@ export const ChatPane = memo(function ChatPane({
   function handleChatScroll() {
     const el = scrollContainerRef.current;
     if (!el) return;
+    if (Date.now() < sessionSwitchGuardUntilRef.current) return;
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
     const atBottom = distanceFromBottom <= 64;
     shouldAutoScrollRef.current = atBottom;
+    // Cerca del inicio: pedir la siguiente pagina de mensajes antiguos.
+    if (
+      el.scrollTop < 120 &&
+      hasMoreMessages &&
+      !loadingOlderMessages &&
+      !prependAnchorRef.current &&
+      onLoadOlderMessages
+    ) {
+      prependAnchorRef.current = { scrollHeight: el.scrollHeight, scrollTop: el.scrollTop };
+      void onLoadOlderMessages();
+    }
   }
+
+  // Tras prependear mensajes antiguos, restaurar la posicion de lectura
+  // compensando el alto nuevo del contenido (evita el salto hacia arriba).
+  useEffect(() => {
+    const anchor = prependAnchorRef.current;
+    if (!anchor) return;
+    prependAnchorRef.current = null;
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight - anchor.scrollHeight + anchor.scrollTop;
+  }, [messages.length]);
 
   // Fase 1: memoizar el mapa de resultados de herramientas.
   // Antes se reconstruía un Map() iterando `messages` en CADA render;
