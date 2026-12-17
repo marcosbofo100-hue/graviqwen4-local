@@ -237,6 +237,11 @@ export interface Telemetry {
   active_model: string | null;
   n_cpu_moe: number | null;
   mtp_enabled: boolean | null;
+  gpu_yield_state?: string;
+  gpu_yield_owner?: string | null;
+  gpu_yield_manual?: boolean;
+  llm_loading?: boolean;
+  llm_load_percent?: number | null;
 }
 
 export interface BasaltPackInfo {
@@ -426,6 +431,7 @@ export interface WsEvent {
   message_id?: string;
   restore_chat?: boolean;
   reverted_paths?: string[];
+  gpu_yield?: Record<string, unknown>;
 }
 
 export interface PendingQuestionItem {

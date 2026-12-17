@@ -108,3 +108,37 @@ def test_build_llama_cmd_missing_model(tmp_path, monkeypatch):
     profile["model_path"] = str(tmp_path / "no-existe.gguf")
     with pytest.raises(controls.ServiceControlError):
         controls.build_llama_cmd(profile)
+
+
+def test_basalt_status_and_unload_load_controls(monkeypatch):
+    import controls
+    import services
+
+    basalt_state = {"loaded": True}
+
+    def _fake_detect(port=8080):
+        return "basalt", {"service": "basalt", "loaded": basalt_state["loaded"], "loading": False}
+
+    monkeypatch.setattr(services, "detect_llm_engine", _fake_detect)
+    monkeypatch.setattr(services, "find_basalt_processes", lambda port=8080: [])
+    monkeypatch.setattr(services, "_llama_busy", lambda: False)
+
+    st_loaded = services.llama_status()
+    assert st_loaded.state == "ready"
+    assert st_loaded.extra.get("engine") == "basalt"
+
+    basalt_state["loaded"] = False
+    st_unloaded = services.llama_status()
+    assert st_unloaded.state == "stopped"
+    assert st_unloaded.extra.get("loaded") is False
+
+    monkeypatch.setattr(controls, "detect_llm_engine", _fake_detect)
+    monkeypatch.setattr(controls, "find_basalt_processes", lambda port=8080: [])
+    monkeypatch.setattr(controls, "wait_vram_clear", lambda **kw: {"gpu_available": False})
+    called = []
+    monkeypatch.setattr(controls, "_basalt_unload", lambda: called.append("unload") or True)
+    monkeypatch.setattr(controls, "_basalt_load", lambda: called.append("load") or True)
+
+    controls.stop_llama_server()
+    controls.start_llama_server()
+    assert called == ["unload", "load"]

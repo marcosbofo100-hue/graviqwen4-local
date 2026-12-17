@@ -35,6 +35,7 @@ def register(app: FastAPI, st: AppState) -> None:
     orchestrator = st.orchestrator
     model_mgr = st.model_mgr
     profile_path = st.profile_path
+    gpu_yield = st.gpu_yield
 
     @app.get("/api/health")
     async def health() -> dict[str, Any]:
@@ -43,7 +44,37 @@ def register(app: FastAPI, st: AppState) -> None:
 
     @app.get("/api/telemetry")
     async def telemetry():
-        return await collect_telemetry(app.state.settings, llama)
+        return await collect_telemetry(app.state.settings, llama, gpu_yield=gpu_yield)
+
+    @app.get("/api/gpu/yield/status")
+    async def gpu_yield_status() -> dict[str, Any]:
+        return gpu_yield.status()
+
+    @app.post("/api/gpu/yield/release")
+    async def gpu_yield_release() -> dict[str, Any]:
+        if orchestrator.is_inference_busy:
+            raise HTTPException(
+                status_code=409,
+                detail="Espera a que termine la generacion actual antes de liberar la GPU.",
+            )
+        res = await gpu_yield.yield_gpu(
+            owner="usuario (manual)",
+            reason="Liberacion manual desde la barra superior",
+            manual=True,
+        )
+        if not res.get("ok"):
+            raise HTTPException(status_code=502, detail=str(res.get("error") or "No se pudo liberar la GPU"))
+        return res
+
+    @app.post("/api/gpu/yield/restore")
+    async def gpu_yield_restore() -> dict[str, Any]:
+        res = await gpu_yield.restore_gpu(
+            wait_for_external_gpu=False,
+            force=True,
+        )
+        if not res.get("ok"):
+            raise HTTPException(status_code=502, detail=str(res.get("error") or "No se pudo recargar el LLM"))
+        return res
 
     # --- Model Management (Local Discovery, HF Installer, Runtime Switch) ---
     @app.get("/api/models")

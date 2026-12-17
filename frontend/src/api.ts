@@ -72,6 +72,16 @@ export function buildTerminalWsUrl(
 export const api = {
   getTelemetry: () => request<Telemetry>('/api/telemetry'),
 
+  releaseGpuYield: () =>
+    request<{ ok: boolean; state: string; owner?: string | null }>('/api/gpu/yield/release', {
+      method: 'POST',
+    }),
+
+  restoreGpuYield: () =>
+    request<{ ok: boolean; state: string; engine?: string | null }>('/api/gpu/yield/restore', {
+      method: 'POST',
+    }),
+
   listModels: () =>
     request<{
       models_dir: string;

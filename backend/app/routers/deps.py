@@ -8,6 +8,7 @@ from pathlib import Path
 from ..agent_loop import AgentOrchestrator
 from ..approvals import ApprovalManager
 from ..config import Settings
+from ..gpu_yield import GpuYieldManager
 from ..llm_client import LlamaClient
 from ..model_manager import ModelManager
 from ..speech import SpeechTranscriber
@@ -28,3 +29,4 @@ class AppState:
     hub: WebSocketHub
     model_mgr: ModelManager
     profile_path: Path
+    gpu_yield: GpuYieldManager

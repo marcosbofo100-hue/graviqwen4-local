@@ -159,6 +159,41 @@ async def release_lock(owner: str) -> dict:
     return {"ok": True, "released": True}
 
 
+@app.post("/gpu/yield")
+async def gpu_yield(req: LockRequest) -> dict:
+    """Operacion atomica: adquiere lock, descarga Basalt (/v1/unload) o para llama-server y verifica VRAM libre."""
+    ttl = req.ttl_seconds if req.ttl_seconds is not None else DEFAULT_TTL
+    try:
+        info = await asyncio.to_thread(locks.acquire, req.owner, ttl)
+    except LockConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    try:
+        pids = await _run_control(controls.stop_service, LLAMA_NAME)
+        vram = await asyncio.to_thread(vram_info, bypass_cache=True)
+    except ServiceControlError as exc:
+        await asyncio.to_thread(locks.release, req.owner)
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {"ok": True, "action": "gpu_yield", "stopped_pids": pids, "vram": vram, "lock": info.to_dict()}
+
+
+@app.post("/gpu/restore")
+async def gpu_restore(owner: str) -> dict:
+    """Operacion atomica: libera lock y recarga Basalt (/v1/load) o arranca llama-server."""
+    try:
+        await asyncio.to_thread(locks.release, owner)
+    except LockConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    try:
+        pid = await _run_control(controls.start_service, LLAMA_NAME)
+    except ServiceControlError as exc:
+        if "ya esta" in str(exc).lower():
+            return {"ok": True, "action": "gpu_restore", "already_loaded": True}
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {"ok": True, "action": "gpu_restore", "pid": pid}
+
+
 def main() -> None:
     print(f"Qwen4 Resource Broker escuchando en http://{BROKER_HOST}:{BROKER_PORT} (solo loopback)")
     uvicorn.run(app, host=BROKER_HOST, port=BROKER_PORT, log_level="warning")

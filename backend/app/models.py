@@ -291,3 +291,8 @@ class TelemetryOut(BaseModel):
     active_model: str | None = None
     n_cpu_moe: int | None = None
     mtp_enabled: bool | None = None
+    gpu_yield_state: str = "active"
+    gpu_yield_owner: str | None = None
+    gpu_yield_manual: bool = False
+    llm_loading: bool = False
+    llm_load_percent: int | None = None

@@ -1,4 +1,4 @@
-"""Recoleccion de telemetria local: VRAM (NVML/nvidia-smi), RAM (psutil) y salud de llama-server."""
+"""Recoleccion de telemetria local: VRAM (NVML/nvidia-smi), RAM (psutil) y salud del motor LLM."""
 
 from __future__ import annotations
 
@@ -121,7 +121,11 @@ def _query_gpu_memory() -> tuple[int | None, int | None, int | None]:
         return _gpu_cache_val if _gpu_cache_ts > 0 else (None, None, None)
 
 
-async def collect_telemetry(settings: Settings, llama_client: LlamaClient) -> TelemetryOut:
+async def collect_telemetry(
+    settings: Settings,
+    llama_client: LlamaClient,
+    gpu_yield: Any | None = None,
+) -> TelemetryOut:
     """Devuelve instantanea de hardware y estado de inferencia (autodetecta Basalt vs llama.cpp)."""
     health, slots, gpu_mem, gpu_util = await asyncio.gather(
         llama_client.health(),
@@ -134,6 +138,18 @@ async def collect_telemetry(settings: Settings, llama_client: LlamaClient) -> Te
     vram_used, vram_free, vram_total = gpu_mem
     details = health.get("details") if isinstance(health.get("details"), dict) else {}
     is_basalt = str(details.get("service") or "").lower() == "basalt"
+    load_obj = details.get("load") if isinstance(details.get("load"), dict) else {}
+    llm_loading = bool(details.get("loading", False)) or bool(load_obj)
+    raw_pct = load_obj.get("percent")
+    llm_load_percent = int(raw_pct) if isinstance(raw_pct, (int, float)) else None
+
+    yield_state = "active"
+    yield_owner: str | None = None
+    yield_manual = False
+    if gpu_yield is not None:
+        yield_state = str(getattr(gpu_yield, "state", "active") or "active")
+        yield_owner = getattr(gpu_yield, "owner", None)
+        yield_manual = bool(getattr(gpu_yield, "manual", False))
 
     if is_basalt:
         basalt_model = str(details.get("model") or "Qwen4-35B-A3B")
@@ -160,16 +176,24 @@ async def collect_telemetry(settings: Settings, llama_client: LlamaClient) -> Te
             active_model=basalt_model,
             n_cpu_moe=None,
             mtp_enabled=None,
+            gpu_yield_state=yield_state,
+            gpu_yield_owner=yield_owner,
+            gpu_yield_manual=yield_manual,
+            llm_loading=llm_loading,
+            llm_load_percent=llm_load_percent,
         )
 
     model_path = settings.profile.get("model_path")
     model_label = Path(model_path).stem if isinstance(model_path, str) and model_path else None
+    prev_engine = getattr(gpu_yield, "previous_engine", None) if gpu_yield is not None else None
+    engine_id = "basalt" if prev_engine == "basalt" else "llama.cpp"
+    engine_label = "Basalt" if prev_engine == "basalt" else "llama-server"
     return TelemetryOut(
         llama_server_online=bool(health["online"]),
         llama_is_processing=bool(slots.get("is_processing", False)),
         llama_base_url=settings.llama_base_url,
-        llm_engine="llama.cpp",
-        llm_engine_label="llama-server",
+        llm_engine=engine_id,
+        llm_engine_label=engine_label,
         active_model_label=model_label,
         vision_mode="on" if settings.profile.get("mmproj_path") else "off",
         drafter="MTP" if settings.profile.get("mtp_enabled") else None,
@@ -186,4 +210,9 @@ async def collect_telemetry(settings: Settings, llama_client: LlamaClient) -> Te
         active_model=model_path,
         n_cpu_moe=settings.profile.get("n_cpu_moe"),
         mtp_enabled=settings.profile.get("mtp_enabled"),
+        gpu_yield_state=yield_state,
+        gpu_yield_owner=yield_owner,
+        gpu_yield_manual=yield_manual,
+        llm_loading=llm_loading,
+        llm_load_percent=llm_load_percent,
     )

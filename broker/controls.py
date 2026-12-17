@@ -16,14 +16,19 @@ import subprocess
 import time
 from pathlib import Path
 
+import httpx
 import psutil
 
 from services import (
     BACKEND_NAME,
+    LLAMA_HOST,
     LLAMA_NAME,
     LLAMA_PORT,
+    detect_llm_engine,
     find_backend_processes,
+    find_basalt_processes,
     find_llama_processes,
+    vram_info,
 )
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -51,13 +56,74 @@ def _terminate_tree(proc: psutil.Process, timeout: float = 8.0) -> None:
             pass
 
 
+def _basalt_unload(timeout: float = 20.0) -> bool:
+    """Descarga el modelo en Basalt via POST /v1/unload liberando VRAM y RAM."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            resp = httpx.post(
+                f"http://{LLAMA_HOST}:{LLAMA_PORT}/v1/unload",
+                json={},
+                headers={"Content-Type": "application/json"},
+                timeout=20.0,
+            )
+            if resp.status_code in (200, 204):
+                return True
+            if resp.status_code == 409:
+                time.sleep(0.5)
+                continue
+            if resp.status_code in (400, 503) and "not loaded" in resp.text.lower():
+                return True
+            raise ServiceControlError(f"Basalt /v1/unload rechazo la peticion: HTTP {resp.status_code} {resp.text[:160]}")
+        except httpx.HTTPError as exc:
+            raise ServiceControlError(f"Error conectando con Basalt /v1/unload: {exc}") from exc
+    raise ServiceControlError("Basalt siguio ocupado al intentar /v1/unload")
+
+
+def _basalt_load(timeout: float = 90.0) -> bool:
+    """Recarga el modelo en Basalt via POST /v1/load."""
+    try:
+        resp = httpx.post(
+            f"http://{LLAMA_HOST}:{LLAMA_PORT}/v1/load",
+            json={},
+            headers={"Content-Type": "application/json"},
+            timeout=timeout,
+        )
+        if resp.status_code in (200, 202, 204):
+            return True
+        raise ServiceControlError(f"Basalt /v1/load fallo: HTTP {resp.status_code} {resp.text[:180]}")
+    except httpx.HTTPError as exc:
+        raise ServiceControlError(f"Error conectando con Basalt /v1/load: {exc}") from exc
+
+
+def wait_vram_clear(max_used_mib: int = 3500, timeout: float = 15.0) -> dict:
+    """Espera a que la VRAM usada baje del umbral tras liberar el motor LLM."""
+    deadline = time.monotonic() + timeout
+    snap = vram_info(bypass_cache=True)
+    if not snap.get("gpu_available"):
+        return snap
+    while time.monotonic() < deadline:
+        if int(snap.get("vram_used_mib") or 0) <= max_used_mib:
+            return snap
+        time.sleep(0.4)
+        snap = vram_info(bypass_cache=True)
+    return snap
+
+
 def stop_llama_server() -> list[int]:
+    engine, _ = detect_llm_engine()
+    if engine == "basalt":
+        _basalt_unload()
+        wait_vram_clear()
+        procs = find_basalt_processes()
+        return [p.pid for p in procs]
     procs = find_llama_processes()
     if not procs:
         return []
     pids = [p.pid for p in procs]
     for p in procs:
         _terminate_tree(p)
+    wait_vram_clear()
     return pids
 
 
@@ -152,6 +218,13 @@ def build_llama_cmd(profile: dict) -> list[str]:
 
 
 def start_llama_server() -> int:
+    engine, basalt_health = detect_llm_engine()
+    if engine == "basalt":
+        if isinstance(basalt_health, dict) and basalt_health.get("loaded"):
+            raise ServiceControlError("Basalt ya esta cargado en GPU")
+        _basalt_load()
+        procs = find_basalt_processes()
+        return procs[0].pid if procs else 0
     if find_llama_processes():
         raise ServiceControlError("llama-server ya esta en ejecucion")
     cmd = build_llama_cmd(_read_profile())

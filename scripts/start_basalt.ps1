@@ -10,6 +10,7 @@ param(
     [int]$MaxContext = 65536,
     [string]$KvFormat = "int8",
     [string]$PleIo = "ram",
+    [int]$IdleUnloadSeconds = 0,
     [switch]$NoVision
 )
 
@@ -93,10 +94,22 @@ if (-not $NoVision) {
     $argsList += @("--vision", "dynamic")
 }
 
+$effIdleUnload = $IdleUnloadSeconds
+if ($effIdleUnload -le 0 -and $env:BASALT_IDLE_UNLOAD_SECONDS) {
+    $parsedIdle = 0
+    if ([int]::TryParse($env:BASALT_IDLE_UNLOAD_SECONDS, [ref]$parsedIdle) -and $parsedIdle -gt 0) {
+        $effIdleUnload = $parsedIdle
+    }
+}
+if ($effIdleUnload -gt 0) {
+    $argsList += @("--idle-unload", "$effIdleUnload")
+}
+
 Write-Host "Iniciando Basalt en http://${ListenHost}:${Port}..." -ForegroundColor Cyan
 Write-Host "  Motor      : Basalt ($resolvedDir)"
 Write-Host "  Modelo     : $modelName"
-Write-Host "  Contexto   : $MaxContext | KV=$KvFormat | PLE=$PleIo | Drafter=DFlash 2 | Vision=$(if ($NoVision) { 'off' } else { 'dynamic' })"
+$idleTag = if ($effIdleUnload -gt 0) { " | IdleUnload=${effIdleUnload}s" } else { "" }
+Write-Host "  Contexto   : $MaxContext | KV=$KvFormat | PLE=$PleIo | Drafter=DFlash 2 | Vision=$(if ($NoVision) { 'off' } else { 'dynamic' })$idleTag"
 
 Push-Location $resolvedDir
 try {

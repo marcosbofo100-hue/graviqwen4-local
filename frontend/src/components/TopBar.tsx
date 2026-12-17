@@ -1,5 +1,5 @@
 import { memo } from 'react';
-import { Cpu, FolderOpen, GitBranch, Settings } from 'lucide-react';
+import { Cpu, FolderOpen, GitBranch, Power, Settings } from 'lucide-react';
 import type { Project, Telemetry } from '../types';
 
 interface TopBarProps {
@@ -17,6 +17,8 @@ interface TopBarProps {
   onOpenApprovals: () => void;
   onOpenSettings: () => void;
   telemetry: Telemetry | null;
+  gpuYieldBusy?: boolean;
+  onToggleGpuYield?: () => void;
 }
 
 function PanelLayoutIcon({
@@ -74,11 +76,22 @@ export const TopBar = memo(function TopBar({
   onOpenApprovals,
   onOpenSettings,
   telemetry,
+  gpuYieldBusy = false,
+  onToggleGpuYield,
 }: TopBarProps) {
   const llamaOnline = telemetry?.llama_server_online ?? false;
   const isBasalt = telemetry?.llm_engine === 'basalt';
   const engineLabel = telemetry?.llm_engine_label || 'llama-server';
   const engineUrl = telemetry?.llama_base_url ?? 'http://127.0.0.1:8080';
+  const yieldState = telemetry?.gpu_yield_state ?? 'active';
+  const isYielded = yieldState !== 'active';
+  const isTransitioning =
+    gpuYieldBusy ||
+    yieldState === 'unloading' ||
+    yieldState === 'waiting_gpu' ||
+    yieldState === 'reloading' ||
+    Boolean(telemetry?.llm_loading);
+  const canToggleGpu = Boolean(onToggleGpuYield) && (llamaOnline || isYielded || isBasalt);
 
   return (
     <header className="top-bar">
@@ -131,7 +144,76 @@ export const TopBar = memo(function TopBar({
           </button>
         )}
 
-        {isBasalt && llamaOnline ? (
+        {canToggleGpu && (
+          <button
+            type="button"
+            className="btn-secondary"
+            disabled={isTransitioning || Boolean(telemetry?.llama_is_processing)}
+            onClick={onToggleGpuYield}
+            title={
+              isYielded
+                ? 'Recargar el modelo LLM en la GPU'
+                : 'Liberar VRAM y RAM del LLM para usar otra app de IA (ComfyUI, CanalInfantil, etc.) sin cerrar el IDE'
+            }
+            style={{
+              height: 26,
+              padding: '0 8px',
+              fontSize: 11,
+              gap: 5,
+              borderColor: isYielded ? 'var(--amber)' : undefined,
+              color: isYielded ? 'var(--amber)' : undefined,
+            }}
+          >
+            <Power size={12} />
+            <span>
+              {isTransitioning
+                ? yieldState === 'unloading'
+                  ? 'Liberando...'
+                  : yieldState === 'waiting_gpu'
+                    ? 'Esperando GPU...'
+                    : 'Cargando...'
+                : isYielded
+                  ? 'Cargar LLM'
+                  : 'Liberar GPU'}
+            </span>
+          </button>
+        )}
+
+        {isYielded ? (
+          <span
+            className="pill"
+            style={{
+              borderColor: 'var(--amber)',
+              color: 'var(--amber)',
+              background: 'rgba(245, 158, 11, 0.12)',
+            }}
+            title={`GPU cedida${telemetry?.gpu_yield_owner ? ` a: ${telemetry.gpu_yield_owner}` : ''}`}
+          >
+            <span>
+              {yieldState === 'unloading'
+                ? 'Liberando GPU...'
+                : yieldState === 'waiting_gpu'
+                  ? 'Esperando CUDA...'
+                  : yieldState === 'reloading'
+                    ? `Recargando${telemetry?.llm_load_percent != null ? ` ${telemetry.llm_load_percent}%` : '...'}`
+                    : 'GPU Libre'}
+            </span>
+          </span>
+        ) : telemetry?.llm_loading ? (
+          <span
+            className="pill"
+            style={{
+              borderColor: 'var(--amber)',
+              color: 'var(--amber)',
+              background: 'rgba(245, 158, 11, 0.12)',
+            }}
+            title={engineUrl}
+          >
+            <span>
+              {engineLabel} {telemetry.llm_load_percent != null ? `${telemetry.llm_load_percent}%` : '...'}
+            </span>
+          </span>
+        ) : isBasalt && llamaOnline ? (
           <a
             href={engineUrl}
             target="_blank"

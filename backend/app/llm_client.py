@@ -143,16 +143,16 @@ class LlamaClient:
         client = self._get_client()
         try:
             r = await client.get(f"{self.base_url}/health", timeout=3.0)
-            if r.status_code != 200:
-                return {"online": False, "details": {}}
             try:
                 data = r.json() if r.content else {}
             except ValueError:
                 data = {}
             if not isinstance(data, dict):
                 data = {}
+            if r.status_code != 200:
+                return {"online": False, "status_code": r.status_code, "details": data}
             online = bool(data.get("loaded", True))
-            return {"online": online, "details": data}
+            return {"online": online, "status_code": r.status_code, "details": data}
         except httpx.HTTPError:
             return {"online": False, "details": {}}
 

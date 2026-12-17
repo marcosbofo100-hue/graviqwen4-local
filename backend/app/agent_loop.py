@@ -28,6 +28,7 @@ from .agent_context import (
 from .agent_messages import MessageBuildingMixin
 from .approvals import ApprovalManager
 from .config import Settings, load_ui_settings
+from .gpu_yield import GpuYieldManager
 from .llm_client import ContextSizeExceededError, LlamaClient, StreamResult, repair_json_args
 from .models import ChatTurnRequest
 from .storage import Storage
@@ -53,11 +54,13 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
         storage: Storage,
         llama_client: LlamaClient,
         approvals: ApprovalManager,
+        gpu_yield: GpuYieldManager | None = None,
     ) -> None:
         self.settings = settings
         self.storage = storage
         self.llama = llama_client
         self.approvals = approvals
+        self.gpu_yield = gpu_yield
         self._inference_lock = asyncio.Lock()
         self._cancel_events: dict[str, asyncio.Event] = {}
         self._running_sessions: set[str] = set()
@@ -106,6 +109,8 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
             acquired = await acquire_task
             if cancel_ev is not None and cancel_ev.is_set():
                 raise asyncio.CancelledError()
+            if self.gpu_yield is not None and self.gpu_yield.state != "active":
+                await self.gpu_yield.ensure_ready_for_inference()
             yield
         except BaseException:
             if not acquired and not acquire_task.done():
@@ -175,6 +180,7 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
             allowed_prefixes_provider=allowed_prefixes_provider,
             command_timeout_s=self.settings.command_timeout_s,
             subagent_runner=None,
+            gpu_yield=self.gpu_yield,
         )
 
         # Reutilizar build_system_prefix(project_root) preserva reglas/AGENTS.md y favorece el KV Prefix Cache
@@ -480,6 +486,7 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                 command_timeout_s=self.settings.command_timeout_s,
                 subagent_runner=_subagent_cb if req.mode in ("execute", "orchestrator") else None,
                 prior_done_step_titles=prior_done_step_titles,
+                gpu_yield=self.gpu_yield,
             )
             if req.mode == "plan":
                 active_tools = PLAN_TOOLS_SCHEMA

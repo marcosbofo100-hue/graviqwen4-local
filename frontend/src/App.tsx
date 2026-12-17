@@ -175,6 +175,7 @@ export function App() {
 
   const [projectModalOpen, setProjectModalOpen] = useState(false);
   const [telemetry, setTelemetry] = useState<Telemetry | null>(null);
+  const [gpuYieldBusy, setGpuYieldBusy] = useState(false);
   const [wsConnected, setWsConnected] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -349,6 +350,25 @@ export function App() {
   }, []);
 
   const prevLoadedSessionRef = useRef<string | null>(null);
+
+  const handleToggleGpuYield = useCallback(async () => {
+    if (gpuYieldBusy) return;
+    const isYielded = (telemetry?.gpu_yield_state ?? 'active') !== 'active';
+    setGpuYieldBusy(true);
+    try {
+      if (isYielded) {
+        await api.restoreGpuYield();
+      } else {
+        await api.releaseGpuYield();
+      }
+      await refreshTelemetry();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      appendOutput(`GPU Yield: ${msg}`);
+    } finally {
+      setGpuYieldBusy(false);
+    }
+  }, [gpuYieldBusy, telemetry?.gpu_yield_state, refreshTelemetry, appendOutput]);
   const loadSessionDetail = useCallback(
     async (
       sessionId: string,
@@ -1208,6 +1228,14 @@ export function App() {
             void loadSessionDetail(sid, { expectedProjectId: projId });
             void refreshTelemetry();
             break;
+          case 'gpu_yield_status': {
+            const msg = typeof (ev as { message?: unknown }).message === 'string'
+              ? String((ev as { message?: string }).message)
+              : '';
+            if (msg) appendOutput(`[GPU] ${msg}`);
+            void refreshTelemetry();
+            break;
+          }
           case 'run_cancelled':
             lostConnectionDuringRun = false;
             setPendingQuestion(null);
@@ -2289,6 +2317,8 @@ export function App() {
         pendingCount={pendingCount}
         onOpenApprovals={stableOpenApprovals}
         onOpenSettings={stableOpenSettings}
+        gpuYieldBusy={gpuYieldBusy}
+        onToggleGpuYield={handleToggleGpuYield}
         telemetry={telemetry}
       />
 

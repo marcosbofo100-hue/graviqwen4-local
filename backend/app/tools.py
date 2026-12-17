@@ -39,6 +39,7 @@ from .tools_diff import (
     extract_file_outline_sync,
     revert_diff_on_disk,
 )
+from .gpu_yield import GpuYieldManager, detect_command_needs_gpu, detect_cuda_oom_in_output
 from .tools_exec import BACKEND_VENV_DIR, _clean_child_env, execute_powershell_command
 from .tools_prompts import assistant_message_asked_question, detect_consultative_question
 from .workspace import IGNORED_DIRS, WorkspaceSecurityError, resolve_safe_path
@@ -211,7 +212,12 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "run_command",
-            "description": "Ejecuta un comando en PowerShell dentro del directorio del proyecto (tests, compilacion, herramientas CLI). NO lo uses para leer o buscar archivos del proyecto (usa read_file o grep_search).",
+            "description": (
+                "Ejecuta un comando en PowerShell dentro del directorio del proyecto (tests, compilacion, herramientas CLI). "
+                "NO lo uses para leer o buscar archivos del proyecto (usa read_file o grep_search). "
+                "Si el comando lanzara IA local o carga pesada de GPU (ComfyUI, PyTorch, Diffusers, Whisper, TTS, upscaling, render CUDA), "
+                "indica needs_gpu=true para liberar VRAM/RAM del LLM automaticamente antes de ejecutarlo y recargarlo al terminar."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -221,6 +227,14 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                         "description": "OBLIGATORIO. Descripcion corta en espanol (5 a 12 palabras) de QUE hace el comando y POR QUE, en lenguaje para un usuario no tecnico, ej. 'Compilar el frontend para detectar errores de tipos', 'Deshabilitar el servicio de actualizacion de Brave'. Se muestra al usuario antes de ejecutar.",
                     },
                     "cwd": {"type": "string", "description": "Subcarpeta relativa donde ejecutar (por defecto '.')."},
+                    "needs_gpu": {
+                        "type": "boolean",
+                        "description": "Opcional. Pon true si el comando usa la GPU/VRAM para IA local (ComfyUI, PyTorch, video, audio, TTS, upscale). Si se omite, el sistema lo autodetecta.",
+                    },
+                    "timeout_s": {
+                        "type": "integer",
+                        "description": "Opcional. Timeout en segundos (10 a 3600). Cuando needs_gpu=true el minimo automatico es 1800s.",
+                    },
                 },
                 "required": ["command"],
             },
@@ -384,6 +398,7 @@ class ToolExecutor:
         command_timeout_s: int = 60,
         subagent_runner: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
         prior_done_step_titles: set[str] | None = None,
+        gpu_yield: GpuYieldManager | None = None,
     ) -> None:
         self.project_id = project_id
         self.project_root = project_root.resolve()
@@ -398,6 +413,7 @@ class ToolExecutor:
         self.allowed_prefixes_provider = allowed_prefixes_provider
         self.command_timeout_s = command_timeout_s
         self.subagent_runner = subagent_runner
+        self.gpu_yield = gpu_yield
         self._prior_done_step_titles = {
             str(t).strip().lower() for t in (prior_done_step_titles or set()) if str(t).strip()
         }
@@ -1075,19 +1091,60 @@ class ToolExecutor:
 
             loop.call_soon_threadsafe(_schedule)
 
+        raw_needs_gpu = args.get("needs_gpu")
+        explicit_needs_gpu = raw_needs_gpu if isinstance(raw_needs_gpu, bool) else None
+        gpu_detection = detect_command_needs_gpu(
+            command,
+            self.project_root,
+            cwd_rel,
+            explicit_needs_gpu=explicit_needs_gpu,
+        )
+        raw_timeout = args.get("timeout_s")
+        eff_timeout_s = self.command_timeout_s
+        if raw_timeout is not None:
+            try:
+                eff_timeout_s = max(10, min(3600, int(raw_timeout)))
+            except (TypeError, ValueError):
+                eff_timeout_s = self.command_timeout_s
+        elif gpu_detection.needs_gpu:
+            eff_timeout_s = max(self.command_timeout_s, 1800)
+
+        gpu_yielded = False
+        gpu_yield_note: str | None = None
+        if gpu_detection.needs_gpu and self.gpu_yield is not None:
+            owner_label = summary or command[:60]
+            yield_res = await self.gpu_yield.yield_gpu(
+                owner=owner_label,
+                reason=gpu_detection.reason,
+                manual=False,
+                emit_event=self.emit_event,
+            )
+            if yield_res.get("ok"):
+                gpu_yielded = True
+                gpu_yield_note = f"auto_yield ({gpu_detection.reason})"
+            else:
+                gpu_yield_note = f"auto_yield_warning: {yield_res.get('error', 'no se pudo ceder GPU')}"
+
         try:
             exit_code, stdout, stderr = await asyncio.to_thread(
                 execute_powershell_command,
                 self.project_root,
                 cwd_rel,
                 command,
-                self.command_timeout_s,
+                eff_timeout_s,
                 _on_cmd_output,
             )
             if pending_tasks:
                 await asyncio.gather(*list(pending_tasks), return_exceptions=True)
         except Exception as exc:
             exit_code, stdout, stderr = -1, "", f"{type(exc).__name__}: {exc}"
+        finally:
+            if gpu_yielded and self.gpu_yield is not None:
+                await self.gpu_yield.restore_gpu(
+                    wait_for_external_gpu=True,
+                    max_wait_gpu_s=300.0,
+                    emit_event=self.emit_event,
+                )
 
         updated = self.storage.update_command_approval(
             approval_row["id"],
@@ -1098,7 +1155,7 @@ class ToolExecutor:
         )
         await self.emit_event({"type": "command_finished", "approval": updated})
         summary = str(args.get("summary") or "").strip()
-        return {
+        result: dict[str, Any] = {
             "ok": exit_code == 0,
             "exit_code": exit_code,
             "command": command,
@@ -1106,6 +1163,14 @@ class ToolExecutor:
             "stdout": _truncate(stdout),
             "stderr": _truncate(stderr, 4000),
         }
+        if gpu_yield_note:
+            result["gpu_yield"] = gpu_yield_note
+        if not gpu_yielded and exit_code != 0 and detect_cuda_oom_in_output(stdout, stderr):
+            result["gpu_oom_hint"] = (
+                "Se detecto un error CUDA OOM / falta de VRAM mientras el LLM ocupaba la GPU. "
+                "Reintenta este comando con needs_gpu=true para descargar el LLM automaticamente antes de ejecutarlo."
+            )
+        return result
 
     async def _save_artifact(self, args: dict[str, Any]) -> dict[str, Any]:
         raw_name = Path(str(args.get("filename", "artifact.md"))).name

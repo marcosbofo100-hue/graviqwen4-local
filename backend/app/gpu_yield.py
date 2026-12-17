@@ -1,0 +1,960 @@
+"""Gestor de cesion automatica de GPU (Auto-Yield) y deteccion de cargas IA locales.
+
+Permite liberar VRAM/RAM del motor LLM activo (Basalt via POST /v1/unload + /v1/load,
+o llama-server via stop/start limpio) antes de ejecutar comandos pesados de IA/GPU
+(ComfyUI, PyTorch, Diffusers, Whisper, TTS, upscaling, etc.) y restaurar el LLM al
+terminar, verificando el estado real del hardware con NVML / nvidia-smi.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import shlex
+import subprocess
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Awaitable, Callable
+from urllib.parse import urlparse
+
+import httpx
+import psutil
+
+from .llm_client import LlamaClient
+from .workspace import WorkspaceSecurityError, resolve_safe_path
+
+EmitCallback = Callable[[dict[str, Any]], Awaitable[None]]
+
+# Comandos que nunca requieren descargar el LLM (salvo declaracion explicita needs_gpu=True).
+_NON_GPU_CMD_RE = re.compile(
+    r"(?:^|\s)(?:--help|-h|--version|-V|--dry-run|--validate|--check|--status|--list|py_compile)\b"
+    r"|^\s*(?:git|npm|pnpm|yarn|npx|tsc|vite|pytest|ruff|mypy|flake8|black|"
+    r"ls|dir|pwd|cd|echo|type|cat|where|which|Get-ChildItem|Get-Content|"
+    r"Select-String|Test-Path|Resolve-Path|pip\s+list|pip\s+show)\b",
+    re.IGNORECASE,
+)
+
+# Patrones fuertes en la linea de comando que indican uso de GPU / IA local.
+_GPU_CMD_PATTERNS = re.compile(
+    r"(?:"
+    r"comfy(?:ui|_autopilot|_client|_runner)|"
+    r"generate_(?:video|music|foley|voice|image|audio|scene|keyframes?)|"
+    r"upscale_video|realesrgan|real-esrgan|esrgan|"
+    r"diffusers|stable[_-]?diffusion|flux|wan2|ltx[-_]?2|acestep|mmaudio|"
+    r"ollama\s+run|vllm|faster[_-]?whisper|"
+    r"ffmpeg[^\n]*(?:-hwaccel\s+cuda|h264_nvenc|hevc_nvenc|av1_nvenc)"
+    r")",
+    re.IGNORECASE,
+)
+
+# Marcadores fuertes dentro de archivos .py que indican carga de modelos IA/GPU.
+_PY_STRONG_GPU_MARKERS = re.compile(
+    r"(?:"
+    r"\bimport\s+torch\b|\bfrom\s+torch\b|\btorch\.cuda\b|"
+    r"\bimport\s+diffusers\b|\bfrom\s+diffusers\b|"
+    r"\bComfyClient\b|\bcomfy_client\b|127\.0\.0\.1:8188|:8188/|"
+    r"\bfaster_whisper\b|\bctranslate2\b|\bimport\s+whisper\b|"
+    r"\bultralytics\b|\brealesrgan\b|\bbasicsr\b|\btriton\b|"
+    r"\bbitsandbytes\b|\baccelerate\b|\bonnxruntime_gpu\b|\bCUDAExecutionProvider\b|"
+    r"\bimport\s+cupy\b|\bimport\s+jax\b"
+    r")",
+    re.IGNORECASE,
+)
+
+# Marcadores secundarios (p. ej. transformers + cuda/AutoModel).
+_PY_SECONDARY_AI_RE = re.compile(r"\bfrom\s+transformers\b|\bimport\s+transformers\b", re.IGNORECASE)
+_PY_SECONDARY_CUDA_RE = re.compile(r"\bcuda\b|AutoModel|StableDiffusion|device_map", re.IGNORECASE)
+
+# Imports locales de 1 salto para wrappers CLI ligeros (ej. scripts/comfy_autopilot.py -> src.autopilot.comfy_client).
+_PY_LOCAL_IMPORT_RE = re.compile(
+    r"^\s*(?:from\s+([a-zA-Z_][a-zA-Z0-9_.]*)\s+import|import\s+([a-zA-Z_][a-zA-Z0-9_.]*))",
+    re.MULTILINE,
+)
+
+# Patrones en stderr/stdout que delatan un CUDA OOM cuando no se cedio la GPU.
+_CUDA_OOM_RE = re.compile(
+    r"(?:"
+    r"CUDA\s+out\s+of\s+memory|"
+    r"torch\.cuda\.OutOfMemoryError|"
+    r"OutOfMemoryError:\s*CUDA|"
+    r"CUBLAS_STATUS_ALLOC_FAILED|"
+    r"cuMemAlloc\s+failed|"
+    r"CUDA\s+error:\s*out\s+of\s+memory|"
+    r"Allocation\s+on\s+device\s+\d+\s+would\s+exceed\s+allowed\s+memory|"
+    r"not\s+enough\s+VRAM|"
+    r"out\s+of\s+video\s+memory"
+    r")",
+    re.IGNORECASE,
+)
+
+# Procesos de sistema/escritorio Windows que no son cargas de computo IA.
+_IGNORED_GPU_PROCESS_NAMES = frozenset(
+    {
+        "dwm.exe",
+        "csrss.exe",
+        "explorer.exe",
+        "shellexperiencehost.exe",
+        "searchhost.exe",
+        "startmenuexperiencehost.exe",
+        "textinputhost.exe",
+        "widgets.exe",
+        "msedge.exe",
+        "msedgewebview2.exe",
+        "chrome.exe",
+        "brave.exe",
+        "firefox.exe",
+        "code.exe",
+        "antigravity ide.exe",
+        "ms-teams.exe",
+        "windowsterminal.exe",
+        "conhost.exe",
+        "nvidia overlay.exe",
+        "nvcontainer.exe",
+        "comfy desktop.exe",
+        "snippingtool.exe",
+        "mstsc.exe",
+        "applicationframehost.exe",
+        "shellhost.exe",
+        "systemsettings.exe",
+        "crossdeviceresume.exe",
+        "microsoft.notes.exe",
+        "phoneexperiencehost.exe",
+        "yourphoneappproxyhost.exe",
+        "vgtray.exe",
+    }
+)
+
+
+def _check_comfyui_queue_and_free(comfy_url: str = "http://127.0.0.1:8188", *, free_if_idle: bool = False) -> dict[str, Any]:
+    """Consulta ComfyUI local (si existe): detecta trabajos en cola y opcionalmente libera modelos cacheados en VRAM."""
+    base = comfy_url.rstrip("/")
+    try:
+        r = httpx.get(f"{base}/queue", timeout=2.0)
+        if r.status_code != 200:
+            return {"online": False, "busy": False, "freed": False}
+        data = r.json()
+        running = data.get("queue_running") or []
+        pending = data.get("queue_pending") or []
+        busy = bool(running or pending)
+        freed = False
+        if not busy and free_if_idle:
+            try:
+                fr = httpx.post(
+                    f"{base}/free",
+                    json={"unload_models": True, "free_memory": True},
+                    timeout=5.0,
+                )
+                freed = fr.status_code == 200
+            except httpx.HTTPError:
+                freed = False
+        return {"online": True, "busy": busy, "running": len(running), "pending": len(pending), "freed": freed}
+    except (httpx.HTTPError, ValueError):
+        return {"online": False, "busy": False, "freed": False}
+
+
+@dataclass
+class GpuDetectionResult:
+    needs_gpu: bool
+    reason: str
+    matched_script: str | None = None
+
+
+def detect_cuda_oom_in_output(stdout: str, stderr: str) -> bool:
+    """Detecta si la salida de un comando fallo por falta de VRAM/CUDA OOM."""
+    combined = f"{stderr or ''}\n{stdout or ''}"
+    return bool(_CUDA_OOM_RE.search(combined))
+
+
+def _extract_python_scripts(command: str) -> list[str]:
+    """Extrae rutas .py mencionadas en un comando PowerShell/shell."""
+    candidates: list[str] = []
+    # Regex directa que tolera comillas simples, dobles y rutas Windows con backslash.
+    for m in re.finditer(r"""['"]?([^\s'"`;&|]+\.py)['"]?""", command, re.IGNORECASE):
+        raw = m.group(1).strip().strip("'\"")
+        if raw and raw not in candidates:
+            candidates.append(raw)
+    try:
+        for tok in shlex.split(command, posix=False):
+            clean = tok.strip().strip("'\"")
+            if clean.lower().endswith(".py") and clean not in candidates:
+                candidates.append(clean)
+    except ValueError:
+        pass
+    return candidates[:4]
+
+
+def _resolve_local_module_path(project_root: Path, mod_name: str) -> Path | None:
+    parts = [p for p in mod_name.split(".") if p]
+    if not parts:
+        return None
+    rel_file = Path(*parts).with_suffix(".py")
+    rel_pkg = Path(*parts) / "__init__.py"
+    for rel in (rel_file, rel_pkg):
+        try:
+            candidate = resolve_safe_path(project_root, rel.as_posix())
+            if candidate.exists() and candidate.is_file():
+                return candidate
+        except WorkspaceSecurityError:
+            continue
+    return None
+
+
+def _file_has_gpu_markers(path: Path, max_bytes: int = 65536) -> bool:
+    try:
+        raw = path.read_bytes()[:max_bytes]
+        text = raw.decode("utf-8", errors="ignore")
+    except OSError:
+        return False
+    if _PY_STRONG_GPU_MARKERS.search(text):
+        return True
+    if _PY_SECONDARY_AI_RE.search(text) and _PY_SECONDARY_CUDA_RE.search(text):
+        return True
+    return False
+
+
+def _inspect_python_script_for_gpu(script_path: Path, project_root: Path) -> bool:
+    """Inspecciona estaticamente un .py (y 1 salto de imports locales) en < 5 ms."""
+    if _file_has_gpu_markers(script_path):
+        return True
+    try:
+        head = script_path.read_bytes()[:32768].decode("utf-8", errors="ignore")
+    except OSError:
+        return False
+    checked = 0
+    for m in _PY_LOCAL_IMPORT_RE.finditer(head):
+        mod = (m.group(1) or m.group(2) or "").strip()
+        if not mod:
+            continue
+        mod_path = _resolve_local_module_path(project_root, mod)
+        if mod_path is None or mod_path == script_path:
+            continue
+        checked += 1
+        if _file_has_gpu_markers(mod_path, max_bytes=32768):
+            return True
+        if checked >= 8:
+            break
+    return False
+
+
+def detect_command_needs_gpu(
+    command: str,
+    project_root: Path,
+    cwd_rel: str = ".",
+    *,
+    explicit_needs_gpu: bool | None = None,
+) -> GpuDetectionResult:
+    """Determina si un comando requiere liberar la GPU antes de ejecutarse."""
+    if explicit_needs_gpu is True:
+        return GpuDetectionResult(True, "declared_by_agent")
+    if explicit_needs_gpu is False:
+        return GpuDetectionResult(False, "explicitly_disabled")
+
+    cmd = (command or "").strip()
+    if not cmd:
+        return GpuDetectionResult(False, "empty")
+
+    if _NON_GPU_CMD_RE.search(cmd):
+        return GpuDetectionResult(False, "non_gpu_command")
+
+    if _GPU_CMD_PATTERNS.search(cmd):
+        return GpuDetectionResult(True, "command_keyword_match")
+
+    # Inspeccion estatica de scripts .py referenciados dentro del proyecto.
+    try:
+        base_dir = resolve_safe_path(project_root, cwd_rel)
+    except WorkspaceSecurityError:
+        base_dir = project_root
+
+    for raw_script in _extract_python_scripts(cmd):
+        norm = raw_script.replace("\\", "/")
+        candidate: Path | None = None
+        for rel_attempt in (norm, (base_dir / norm).as_posix() if not Path(norm).is_absolute() else norm):
+            try:
+                p = Path(rel_attempt)
+                if p.is_absolute():
+                    resolved = p.resolve()
+                    if resolved.is_relative_to(project_root.resolve()) and resolved.is_file():
+                        candidate = resolved
+                        break
+                else:
+                    resolved = resolve_safe_path(project_root, rel_attempt)
+                    if resolved.exists() and resolved.is_file():
+                        candidate = resolved
+                        break
+            except (WorkspaceSecurityError, OSError):
+                continue
+        if candidate is not None and _inspect_python_script_for_gpu(candidate, project_root):
+            rel_label = candidate.relative_to(project_root.resolve()).as_posix()
+            return GpuDetectionResult(True, f"python_script_gpu_import:{rel_label}", matched_script=rel_label)
+
+    return GpuDetectionResult(False, "no_gpu_signals")
+
+
+def query_gpu_vram_realtime() -> dict[str, Any]:
+    """Consulta VRAM en tiempo real (sin cache) via NVML con fallback nvidia-smi."""
+    try:
+        import pynvml
+
+        pynvml.nvmlInit()
+        handle = pynvml.nvmlDeviceGetHandleByIndex(0)
+        info = pynvml.nvmlDeviceGetMemoryInfo(handle)
+        mib = 1024 * 1024
+        return {
+            "gpu_available": True,
+            "vram_used_mib": int(info.used // mib),
+            "vram_free_mib": int(info.free // mib),
+            "vram_total_mib": int(info.total // mib),
+        }
+    except Exception:
+        pass
+
+    try:
+        out = subprocess.check_output(
+            [
+                "nvidia-smi",
+                "--query-gpu=memory.used,memory.free,memory.total",
+                "--format=csv,noheader,nounits",
+            ],
+            text=True,
+            timeout=5,
+        ).strip()
+        if out:
+            used, free, total = [int(x.strip()) for x in out.splitlines()[0].split(",")]
+            return {
+                "gpu_available": True,
+                "vram_used_mib": used,
+                "vram_free_mib": free,
+                "vram_total_mib": total,
+            }
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+        pass
+
+    return {
+        "gpu_available": False,
+        "vram_used_mib": 0,
+        "vram_free_mib": 0,
+        "vram_total_mib": 0,
+    }
+
+
+def query_gpu_compute_apps() -> list[dict[str, Any]]:
+    """Lista procesos CUDA activos en la GPU con su PID, nombre y VRAM en MiB."""
+    apps: list[dict[str, Any]] = []
+    try:
+        import pynvml
+
+        pynvml.nvmlInit()
+        handle = pynvml.nvmlDeviceGetHandleByIndex(0)
+        procs = pynvml.nvmlDeviceGetComputeRunningProcesses(handle)
+        mib = 1024 * 1024
+        for p in procs:
+            pid = int(p.pid)
+            used_mib = int((p.usedGpuMemory or 0) // mib) if p.usedGpuMemory and p.usedGpuMemory < (1 << 60) else 0
+            name = ""
+            try:
+                name = psutil.Process(pid).name()
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                name = f"pid:{pid}"
+            apps.append({"pid": pid, "name": name, "used_mib": used_mib})
+        return apps
+    except Exception:
+        pass
+
+    try:
+        out = subprocess.check_output(
+            [
+                "nvidia-smi",
+                "--query-compute-apps=pid,process_name,used_memory",
+                "--format=csv,noheader,nounits",
+            ],
+            text=True,
+            timeout=5,
+        ).strip()
+        for line in out.splitlines():
+            parts = [p.strip() for p in line.split(",")]
+            if len(parts) < 3:
+                continue
+            try:
+                pid = int(parts[0])
+            except ValueError:
+                continue
+            pname = Path(parts[1]).name if parts[1] else f"pid:{pid}"
+            try:
+                used_mib = int(float(parts[2]))
+            except ValueError:
+                used_mib = 0
+            apps.append({"pid": pid, "name": pname, "used_mib": used_mib})
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+    return apps
+
+
+def find_external_gpu_compute_apps(
+    *,
+    ignore_pids: set[int] | None = None,
+    min_vram_mib: int = 256,
+) -> list[dict[str, Any]]:
+    """Devuelve procesos CUDA externos que siguen reteniendo VRAM significativa."""
+    ignored = ignore_pids or set()
+    active: list[dict[str, Any]] = []
+    for app in query_gpu_compute_apps():
+        pid = int(app.get("pid") or 0)
+        if pid in ignored:
+            continue
+        lname = str(app.get("name") or "").lower()
+        if lname in _IGNORED_GPU_PROCESS_NAMES:
+            continue
+        # Ignorar el propio servidor LLM si aun aparece con poca memoria residual
+        if any(tok in lname for tok in ("basalt", "llama-server")):
+            continue
+        used = int(app.get("used_mib") or 0)
+        # En Windows WDDM nvidia-smi devuelve [N/A] (used=0) para todas las apps de escritorio;
+        # solo contamos procesos con VRAM real reportada >= min_vram_mib.
+        if used >= min_vram_mib and pid > 0 and psutil.pid_exists(pid):
+            active.append(app)
+    return active
+
+
+def _find_llama_processes_for_port(port: int) -> list[psutil.Process]:
+    found: list[psutil.Process] = []
+    for proc in psutil.process_iter(["pid", "name", "cmdline"]):
+        try:
+            pname = (proc.info.get("name") or "").lower()
+            cmd = " ".join(proc.info.get("cmdline") or [])
+            if "llama-server" not in pname and "llama-server" not in cmd.lower():
+                continue
+            if f"--port {port}" in cmd or f"--port={port}" in cmd:
+                found.append(proc)
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            continue
+    return found
+
+
+def _stop_llama_server_for_port(port: int) -> list[int]:
+    procs = _find_llama_processes_for_port(port)
+    pids = [p.pid for p in procs]
+    for proc in procs:
+        try:
+            children = proc.children(recursive=True)
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            children = []
+        try:
+            proc.terminate()
+        except psutil.NoSuchProcess:
+            continue
+        _gone, alive = psutil.wait_procs([proc, *children], timeout=8.0)
+        for p in alive:
+            try:
+                p.kill()
+            except psutil.NoSuchProcess:
+                pass
+    return pids
+
+
+def _start_llama_server_from_profile(profile_path: Path, repo_root: Path, port: int) -> int:
+    profile: dict[str, Any] = {}
+    if profile_path.exists():
+        try:
+            profile = json.loads(profile_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            profile = {}
+
+    llama_exe = Path(str(profile.get("llama_server_exe") or r"C:\tools\llama.cpp\llama-server.exe"))
+    model_path = str(profile.get("model_path") or "")
+    if not llama_exe.exists():
+        raise RuntimeError(f"No existe llama-server en {llama_exe}")
+    if not model_path or not Path(model_path).exists():
+        raise RuntimeError(f"No existe el modelo GGUF en {model_path or '<sin definir>'}")
+
+    host = str(profile.get("host") or "127.0.0.1")
+    eff_port = int(profile.get("port") or port)
+    ctx = int(profile.get("ctx_size") or 65536)
+    threads = int(profile.get("threads") or 6)
+    n_cpu_moe = int(profile.get("n_cpu_moe") or 0)
+    load_mode = str(profile.get("load_mode") or ("none" if n_cpu_moe > 0 else "mmap"))
+    ctk = str(profile.get("cache_type_k") or "q8_0")
+    ctv = str(profile.get("cache_type_v") or "q8_0")
+    mmproj = profile.get("mmproj_path") if profile.get("enable_vision", True) else None
+
+    cmd = [
+        str(llama_exe),
+        "-m",
+        model_path,
+        "-c",
+        str(ctx),
+        "-np",
+        "1",
+        "-ngl",
+        "99",
+        "--threads",
+        str(threads),
+        "--load-mode",
+        load_mode,
+        "--flash-attn",
+        "on",
+        "-ctk",
+        ctk,
+        "-ctv",
+        ctv,
+        "--jinja",
+        "--reasoning-format",
+        "deepseek",
+        "--no-webui",
+        "--metrics",
+        "--host",
+        host,
+        "--port",
+        str(eff_port),
+    ]
+    if load_mode == "mmap":
+        cmd.extend(["--lazy-mode", "on"])
+    if mmproj and Path(str(mmproj)).exists():
+        cmd.extend(["--mmproj", str(mmproj), "--image-min-tokens", "1024"])
+    else:
+        cmd.extend(["--cache-reuse", "256"])
+    if n_cpu_moe > 0:
+        cmd.extend(["--n-cpu-moe", str(n_cpu_moe), "-ot", "per_layer_token_embd=CPU"])
+    if profile.get("mtp_enabled"):
+        cmd.extend(["--spec-type", "draft-mtp", "--spec-draft-n-max", str(int(profile.get("spec_draft_n_max") or 3))])
+
+    log_path = repo_root / "data" / "llama_server.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    popen_kwargs: dict[str, Any] = {}
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
+    log_f = log_path.open("ab")
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=log_f,
+            stderr=subprocess.STDOUT,
+            **popen_kwargs,
+        )
+    finally:
+        log_f.close()
+    return proc.pid
+
+
+class GpuYieldManager:
+    """Coordina la cesion temporal y restauracion del motor LLM (Basalt o llama-server)."""
+
+    def __init__(
+        self,
+        *,
+        llama_client: LlamaClient,
+        profile_path: Path,
+        repo_root: Path,
+        vram_clear_max_used_mib: int = 4500,
+    ) -> None:
+        self.llama = llama_client
+        self.profile_path = profile_path
+        self.repo_root = repo_root
+        self.vram_clear_max_used_mib = vram_clear_max_used_mib
+
+        self._lock = asyncio.Lock()
+        self.state: str = "active"  # active | unloading | yielded | waiting_gpu | reloading
+        self.owner: str | None = None
+        self.reason: str | None = None
+        self.manual: bool = False
+        self.previous_engine: str | None = None  # basalt | llama.cpp
+        self.yielded_at: float | None = None
+        self.last_error: str | None = None
+        self.external_apps: list[dict[str, Any]] = []
+        self._active_leases: int = 0
+
+    @property
+    def _llm_port(self) -> int:
+        parsed = urlparse(self.llama.base_url)
+        return int(parsed.port or 8080)
+
+    def status(self) -> dict[str, Any]:
+        return {
+            "state": self.state,
+            "owner": self.owner,
+            "reason": self.reason,
+            "manual": self.manual,
+            "previous_engine": self.previous_engine,
+            "yielded_at": self.yielded_at,
+            "active_leases": self._active_leases,
+            "external_apps": list(self.external_apps),
+            "last_error": self.last_error,
+        }
+
+    async def _probe_engine(self) -> tuple[str | None, bool, dict[str, Any]]:
+        """Detecta motor activo ('basalt' | 'llama.cpp' | None), si esta cargado y detalles /health."""
+        health = await self.llama.health()
+        details = health.get("details") if isinstance(health.get("details"), dict) else {}
+        if str(details.get("service") or "").lower() == "basalt":
+            return "basalt", bool(health.get("online")), details
+
+        # Probar directamente /v1/status de Basalt por si /health devolvio 503 al estar descargado/cargando.
+        try:
+            async with httpx.AsyncClient(timeout=2.5) as client:
+                r = await client.get(f"{self.llama.base_url}/v1/status")
+                if r.status_code == 200:
+                    data = r.json()
+                    if isinstance(data, dict) and ("loaded" in data or "model" in data or "vram" in data):
+                        return "basalt", bool(data.get("loaded", False)), data
+        except (httpx.HTTPError, ValueError):
+            pass
+
+        if bool(health.get("online")):
+            return "llama.cpp", True, details
+
+        procs = await asyncio.to_thread(_find_llama_processes_for_port, self._llm_port)
+        if procs:
+            return "llama.cpp", True, details
+
+        return None, False, details
+
+    async def _emit(self, emit_event: EmitCallback | None, payload: dict[str, Any]) -> None:
+        if emit_event is None:
+            return
+        try:
+            await emit_event(payload)
+        except Exception:
+            pass
+
+    async def _wait_vram_released(self, timeout_s: float = 15.0) -> dict[str, Any]:
+        """Espera a que la VRAM baje tras descargar Basalt o parar llama-server."""
+        deadline = time.monotonic() + timeout_s
+        snap = await asyncio.to_thread(query_gpu_vram_realtime)
+        if not snap.get("gpu_available"):
+            return snap
+        while time.monotonic() < deadline:
+            if int(snap.get("vram_used_mib") or 0) <= self.vram_clear_max_used_mib:
+                return snap
+            await asyncio.sleep(0.4)
+            snap = await asyncio.to_thread(query_gpu_vram_realtime)
+        return snap
+
+    async def yield_gpu(
+        self,
+        *,
+        owner: str,
+        reason: str = "",
+        manual: bool = False,
+        emit_event: EmitCallback | None = None,
+    ) -> dict[str, Any]:
+        """Libera VRAM y RAM del motor LLM activo antes de ejecutar carga GPU externa."""
+        async with self._lock:
+            self.last_error = None
+            if self.state == "yielded":
+                if manual:
+                    self.manual = True
+                else:
+                    self._active_leases += 1
+                self.owner = owner or self.owner
+                if reason:
+                    self.reason = reason
+                return {"ok": True, "already_yielded": True, **self.status()}
+
+            engine, is_loaded, _details = await self._probe_engine()
+            if engine is None:
+                # Ningun motor activo: permitir ejecutar igual y recordar que no habia nada que restaurar.
+                self.state = "yielded"
+                self.owner = owner
+                self.reason = reason or "Motor LLM no detectado"
+                self.manual = manual
+                self.previous_engine = None
+                self.yielded_at = time.time()
+                if not manual:
+                    self._active_leases += 1
+                return {"ok": True, "action": "noop_no_engine", **self.status()}
+
+            self.previous_engine = engine
+            self.state = "unloading"
+            self.owner = owner
+            self.reason = reason
+            await self._emit(
+                emit_event,
+                {
+                    "type": "gpu_yield_status",
+                    "gpu_yield": self.status(),
+                    "message": f"Liberando GPU ({engine}) para {owner}...",
+                },
+            )
+
+            # Esperar brevemente si hay una inferencia terminando en el motor.
+            wait_idle_until = time.monotonic() + 15.0
+            while time.monotonic() < wait_idle_until:
+                slots = await self.llama.slots_status()
+                if not slots.get("is_processing"):
+                    break
+                await asyncio.sleep(0.35)
+
+            action = "unloaded"
+            if engine == "basalt":
+                if is_loaded:
+                    unloaded = False
+                    last_detail = ""
+                    deadline = time.monotonic() + 20.0
+                    async with httpx.AsyncClient(timeout=30.0) as client:
+                        while time.monotonic() < deadline:
+                            try:
+                                r = await client.post(
+                                    f"{self.llama.base_url}/v1/unload",
+                                    json={},
+                                    headers={"Content-Type": "application/json"},
+                                )
+                                if r.status_code in (200, 204):
+                                    unloaded = True
+                                    break
+                                if r.status_code == 409:
+                                    # Motor momentaneamente ocupado
+                                    last_detail = r.text[:200]
+                                    await asyncio.sleep(0.5)
+                                    continue
+                                if r.status_code in (503, 400) and "not loaded" in r.text.lower():
+                                    unloaded = True
+                                    break
+                                last_detail = f"HTTP {r.status_code}: {r.text[:200]}"
+                                break
+                            except httpx.HTTPError as exc:
+                                last_detail = str(exc)
+                                break
+                    if not unloaded:
+                        self.state = "active"
+                        self.last_error = f"No se pudo descargar Basalt (/v1/unload): {last_detail}"
+                        return {"ok": False, "error": self.last_error, **self.status()}
+                else:
+                    action = "already_unloaded"
+            else:
+                # Motor llama.cpp: parar el proceso limpiamente por puerto.
+                stopped_pids = await asyncio.to_thread(_stop_llama_server_for_port, self._llm_port)
+                action = f"stopped_llama:{stopped_pids}"
+
+            vram_snap = await self._wait_vram_released(timeout_s=15.0)
+            self.state = "yielded"
+            self.manual = manual
+            self.yielded_at = time.time()
+            if not manual:
+                self._active_leases += 1
+
+            await self._emit(
+                emit_event,
+                {
+                    "type": "gpu_yield_status",
+                    "gpu_yield": self.status(),
+                    "vram": vram_snap,
+                    "message": (
+                        f"GPU libre ({vram_snap.get('vram_free_mib', 0)} MiB libres). "
+                        f"Ejecutando carga externa ({owner})..."
+                    ),
+                },
+            )
+            return {"ok": True, "action": action, "vram": vram_snap, **self.status()}
+
+    async def _wait_external_gpu_clear(
+        self,
+        *,
+        max_wait_s: float = 300.0,
+        emit_event: EmitCallback | None = None,
+    ) -> dict[str, Any]:
+        """Espera a que procesos CUDA externos (ej. ComfyUI) liberen la GPU antes de recargar el LLM."""
+        deadline = time.monotonic() + max_wait_s
+        last_notify = 0.0
+        comfy_free_attempted = False
+        while True:
+            ext_apps = await asyncio.to_thread(find_external_gpu_compute_apps)
+            vram_snap = await asyncio.to_thread(query_gpu_vram_realtime)
+            self.external_apps = ext_apps
+            vram_used = int(vram_snap.get("vram_used_mib") or 0)
+            vram_high = bool(vram_snap.get("gpu_available")) and vram_used > self.vram_clear_max_used_mib
+
+            # Si ComfyUI Desktop sigue abierto en :8188, verificar su cola real y pedir /free si ya quedo ocioso.
+            comfy_info = await asyncio.to_thread(
+                _check_comfyui_queue_and_free,
+                free_if_idle=(vram_high and not comfy_free_attempted),
+            )
+            if comfy_info.get("freed"):
+                comfy_free_attempted = True
+                await asyncio.sleep(1.0)
+                vram_snap = await asyncio.to_thread(query_gpu_vram_realtime)
+                vram_used = int(vram_snap.get("vram_used_mib") or 0)
+                vram_high = bool(vram_snap.get("gpu_available")) and vram_used > self.vram_clear_max_used_mib
+
+            comfy_busy = bool(comfy_info.get("busy"))
+            gpu_ok = (not comfy_busy) and (
+                (not vram_snap.get("gpu_available")) or (not ext_apps and not vram_high)
+            )
+            if gpu_ok:
+                return vram_snap
+            if time.monotonic() >= deadline:
+                return vram_snap
+
+            now = time.monotonic()
+            if now - last_notify >= 4.0:
+                last_notify = now
+                if comfy_busy:
+                    label = f"ComfyUI ejecutando ({comfy_info.get('running', 0)} en curso, {comfy_info.get('pending', 0)} en cola)"
+                else:
+                    label = ", ".join(f"{a['name']}({a['used_mib']}MiB)" for a in ext_apps[:3]) or f"{vram_used} MiB en uso"
+                await self._emit(
+                    emit_event,
+                    {
+                        "type": "gpu_yield_status",
+                        "gpu_yield": self.status(),
+                        "vram": vram_snap,
+                        "message": f"Esperando a que la GPU quede libre ({label})...",
+                    },
+                )
+            await asyncio.sleep(1.0)
+
+    async def restore_gpu(
+        self,
+        *,
+        wait_for_external_gpu: bool = True,
+        max_wait_gpu_s: float = 300.0,
+        force: bool = False,
+        emit_event: EmitCallback | None = None,
+    ) -> dict[str, Any]:
+        """Restaura el motor LLM (Basalt /v1/load o llama-server) tras confirmar GPU libre."""
+        async with self._lock:
+            self.last_error = None
+            if not force:
+                if self._active_leases > 0:
+                    self._active_leases -= 1
+                if self._active_leases > 0:
+                    return {"ok": True, "still_yielded": True, **self.status()}
+                if self.manual:
+                    # El usuario pidio pausa manual: no recargar automaticamente tras un comando.
+                    return {"ok": True, "still_yielded_manual": True, **self.status()}
+            else:
+                self._active_leases = 0
+                self.manual = False
+
+            target_engine = self.previous_engine
+            if target_engine is None:
+                detected, is_loaded, _details = await self._probe_engine()
+                if detected == "basalt" and not is_loaded:
+                    target_engine = "basalt"
+                elif detected is None and force:
+                    # Restauracion manual solicitada cuando no recordabamos el motor.
+                    target_engine = "llama.cpp" if self.profile_path.exists() else None
+                else:
+                    self.state = "active"
+                    self.owner = None
+                    self.reason = None
+                    self.yielded_at = None
+                    self.external_apps = []
+                    return {"ok": True, "action": "noop", **self.status()}
+
+            if wait_for_external_gpu:
+                self.state = "waiting_gpu"
+                await self._wait_external_gpu_clear(max_wait_s=max_wait_gpu_s, emit_event=emit_event)
+
+            self.state = "reloading"
+            self.external_apps = []
+            await self._emit(
+                emit_event,
+                {
+                    "type": "gpu_yield_status",
+                    "gpu_yield": self.status(),
+                    "message": f"Recargando modelo LLM ({target_engine})...",
+                },
+            )
+
+            ok = False
+            err_msg = ""
+            if target_engine == "basalt":
+                try:
+                    async with httpx.AsyncClient(timeout=120.0) as client:
+                        r = await client.post(
+                            f"{self.llama.base_url}/v1/load",
+                            json={},
+                            headers={"Content-Type": "application/json"},
+                        )
+                        if r.status_code in (200, 202, 204):
+                            ok = True
+                        else:
+                            err_msg = f"HTTP {r.status_code}: {r.text[:250]}"
+                except httpx.HTTPError as exc:
+                    err_msg = str(exc)
+
+                if ok:
+                    deadline = time.monotonic() + 90.0
+                    ready = False
+                    while time.monotonic() < deadline:
+                        h = await self.llama.health()
+                        if h.get("online"):
+                            ready = True
+                            break
+                        await asyncio.sleep(0.8)
+                    if not ready:
+                        ok = False
+                        err_msg = "Basalt no respondio listo tras /v1/load en 90s."
+            elif target_engine == "llama.cpp":
+                try:
+                    existing = await asyncio.to_thread(_find_llama_processes_for_port, self._llm_port)
+                    if not existing:
+                        await asyncio.to_thread(
+                            _start_llama_server_from_profile,
+                            self.profile_path,
+                            self.repo_root,
+                            self._llm_port,
+                        )
+                    deadline = time.monotonic() + 90.0
+                    ready = False
+                    while time.monotonic() < deadline:
+                        h = await self.llama.health()
+                        if h.get("online"):
+                            ready = True
+                            break
+                        await asyncio.sleep(1.0)
+                    if ready:
+                        ok = True
+                    else:
+                        err_msg = "llama-server no respondio /health tras reiniciar en 90s."
+                except Exception as exc:
+                    err_msg = str(exc)
+
+            if not ok:
+                self.state = "yielded"
+                self.last_error = err_msg or "Error restaurando el motor LLM"
+                await self._emit(
+                    emit_event,
+                    {
+                        "type": "gpu_yield_status",
+                        "gpu_yield": self.status(),
+                        "message": f"No se pudo recargar {target_engine}: {self.last_error}",
+                    },
+                )
+                return {"ok": False, "error": self.last_error, **self.status()}
+
+            self.state = "active"
+            self.owner = None
+            self.reason = None
+            self.manual = False
+            self.yielded_at = None
+            self.last_error = None
+            await self._emit(
+                emit_event,
+                {
+                    "type": "gpu_yield_status",
+                    "gpu_yield": self.status(),
+                    "message": f"Motor LLM ({target_engine}) listo nuevamente.",
+                },
+            )
+            return {"ok": True, "engine": target_engine, **self.status()}
+
+    async def ensure_ready_for_inference(
+        self,
+        *,
+        emit_event: EmitCallback | None = None,
+    ) -> dict[str, Any]:
+        """Garantiza que el LLM este cargado antes de iniciar inferencia (auto-restaura si estaba cedido)."""
+        if self.state == "active":
+            return {"ok": True, "state": "active"}
+        # Si fue pausado manualmente o quedo en yielded/waiting_gpu, restaurar de forma transparente.
+        return await self.restore_gpu(
+            wait_for_external_gpu=True,
+            max_wait_gpu_s=120.0,
+            force=True,
+            emit_event=emit_event,
+        )

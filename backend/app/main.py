@@ -20,6 +20,7 @@ from fastapi.middleware.gzip import GZipMiddleware
 from .agent_loop import AgentOrchestrator
 from .approvals import ApprovalManager
 from .config import PROFILE_PATH, Settings, load_ui_settings
+from .gpu_yield import GpuYieldManager
 from .llm_client import LlamaClient
 from .model_manager import ModelManager
 from .speech import SpeechTranscriber
@@ -44,11 +45,20 @@ def create_app(
         compute_type=cfg.whisper_compute_type,
     )
     approvals = ApprovalManager()
+    profile_path = cfg.repo_root / "config" / "llama_profile.json"
+    if cfg.models_dir == Path(r"C:\models") and PROFILE_PATH.exists():
+        profile_path = PROFILE_PATH
+    gpu_yield = GpuYieldManager(
+        llama_client=llama,
+        profile_path=profile_path,
+        repo_root=cfg.repo_root,
+    )
     orchestrator = AgentOrchestrator(
         settings=cfg,
         storage=storage,
         llama_client=llama,
         approvals=approvals,
+        gpu_yield=gpu_yield,
     )
     hub = WebSocketHub()
 
@@ -100,9 +110,7 @@ def create_app(
     app.state.approvals = approvals
     app.state.orchestrator = orchestrator
     app.state.hub = hub
-    profile_path = cfg.repo_root / "config" / "llama_profile.json"
-    if cfg.models_dir == Path(r"C:\models") and PROFILE_PATH.exists():
-        profile_path = PROFILE_PATH
+    app.state.gpu_yield = gpu_yield
     model_mgr = ModelManager(models_dir=cfg.models_dir, profile_path=profile_path, repo_root=cfg.repo_root)
     app.state.model_manager = model_mgr
 
@@ -116,6 +124,7 @@ def create_app(
         hub=hub,
         model_mgr=model_mgr,
         profile_path=profile_path,
+        gpu_yield=gpu_yield,
     )
 
     system.register(app, st)

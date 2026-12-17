@@ -110,16 +110,42 @@ export const TelemetryBar = memo(function TelemetryBar({
             </span>
           </span>
         )}
-        {telemetry?.llama_server_online && (
+        {telemetry?.gpu_yield_state && telemetry.gpu_yield_state !== 'active' ? (
           <span
             className="telemetry-item"
-            style={{ color: telemetry.llama_is_processing ? 'var(--amber)' : 'var(--text-muted)' }}
+            style={{ color: 'var(--amber)' }}
+            title={`Cesion automatica de GPU activa${telemetry.gpu_yield_owner ? `: ${telemetry.gpu_yield_owner}` : ''}`}
           >
-            {telemetry.llama_is_processing && (
-              <span className="pulse-dot" style={{ background: 'var(--amber)' }} />
-            )}
-            <span>{telemetry.llama_is_processing ? 'GPU: Generando' : 'GPU: Lista'}</span>
+            <span className="pulse-dot" style={{ background: 'var(--amber)' }} />
+            <span>
+              {telemetry.gpu_yield_state === 'unloading'
+                ? 'GPU: Liberando LLM...'
+                : telemetry.gpu_yield_state === 'waiting_gpu'
+                  ? 'GPU: Esperando fin CUDA...'
+                  : telemetry.gpu_yield_state === 'reloading'
+                    ? `GPU: Recargando LLM${telemetry.llm_load_percent != null ? ` (${telemetry.llm_load_percent}%)` : '...'}`
+                    : `GPU: Cedida${telemetry.gpu_yield_owner ? ` (${telemetry.gpu_yield_owner.slice(0, 26)})` : ''}`}
+            </span>
           </span>
+        ) : telemetry?.llm_loading ? (
+          <span className="telemetry-item" style={{ color: 'var(--amber)' }}>
+            <span className="pulse-dot" style={{ background: 'var(--amber)' }} />
+            <span>
+              LLM: Cargando{telemetry.llm_load_percent != null ? ` ${telemetry.llm_load_percent}%` : '...'}
+            </span>
+          </span>
+        ) : (
+          telemetry?.llama_server_online && (
+            <span
+              className="telemetry-item"
+              style={{ color: telemetry.llama_is_processing ? 'var(--amber)' : 'var(--text-muted)' }}
+            >
+              {telemetry.llama_is_processing && (
+                <span className="pulse-dot" style={{ background: 'var(--amber)' }} />
+              )}
+              <span>{telemetry.llama_is_processing ? 'GPU: Generando' : 'GPU: Lista'}</span>
+            </span>
+          )
         )}
         {telemetry?.llm_engine === 'basalt' ? (
           <span

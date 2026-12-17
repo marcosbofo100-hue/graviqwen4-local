@@ -71,8 +71,45 @@ def _processes_matching(substrings: list[str], port: int | None = None) -> list[
     return found
 
 
+def find_basalt_processes(port: int = LLAMA_PORT) -> list[psutil.Process]:
+    found: list[psutil.Process] = []
+    for proc in psutil.process_iter(["pid", "name", "cmdline", "create_time"]):
+        try:
+            pname = (proc.info.get("name") or "").lower()
+            cmd = " ".join(proc.info.get("cmdline") or [])
+            if "basalt" not in pname and "basalt" not in cmd.lower():
+                continue
+            if "serve" not in cmd.lower() and "basalt.exe" not in pname:
+                continue
+            if port is not None and f"--port {port}" not in cmd and f"--port={port}" not in cmd:
+                continue
+            found.append(proc)
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            continue
+    return found
+
+
 def find_llama_processes(port: int = LLAMA_PORT) -> list[psutil.Process]:
     return _processes_matching(["llama-server"], port=port)
+
+
+def detect_llm_engine(port: int = LLAMA_PORT) -> tuple[str | None, dict | None]:
+    """Detecta si en el puerto LLM corre Basalt o llama-server ('basalt' | 'llama-server' | None)."""
+    try:
+        resp = httpx.get(f"http://{LLAMA_HOST}:{port}/health", timeout=1.5)
+        try:
+            data = resp.json() if resp.content else {}
+        except ValueError:
+            data = {}
+        if isinstance(data, dict) and str(data.get("service") or "").lower() == "basalt":
+            return "basalt", data
+    except httpx.HTTPError:
+        pass
+    if find_basalt_processes(port=port):
+        return "basalt", None
+    if find_llama_processes(port=port):
+        return "llama-server", None
+    return None, None
 
 
 def find_backend_processes() -> list[psutil.Process]:
@@ -109,26 +146,69 @@ def _process_uptime_seconds(proc: psutil.Process) -> float:
 
 # -- estado por servicio ------------------------------------------------------
 def llama_status() -> ServiceStatus:
+    engine, basalt_health = detect_llm_engine()
+    if engine == "basalt":
+        procs = find_basalt_processes()
+        pid = procs[0].pid if procs else None
+        if isinstance(basalt_health, dict):
+            loaded = bool(basalt_health.get("loaded", False))
+            loading = bool(basalt_health.get("loading", False))
+            if loaded:
+                busy = _llama_busy()
+                state = "busy" if busy else "ready"
+                detail = "Basalt generando respuesta" if busy else "Basalt saludable"
+            elif loading:
+                load_info = basalt_health.get("load") if isinstance(basalt_health.get("load"), dict) else {}
+                pct = load_info.get("percent")
+                state = "starting"
+                detail = f"Basalt cargando modelo ({pct}%)" if pct is not None else "Basalt cargando modelo"
+            else:
+                state = "stopped"
+                detail = "Basalt activo (modelo descargado / VRAM libre)"
+            return ServiceStatus(
+                LLAMA_NAME,
+                state,
+                pid=pid,
+                port=LLAMA_PORT,
+                detail=detail,
+                extra={"engine": "basalt", "loaded": loaded, "loading": loading},
+            )
+        if procs:
+            uptime = _process_uptime_seconds(procs[0])
+            if uptime < START_GRACE_SECONDS:
+                return ServiceStatus(
+                    LLAMA_NAME, "starting", pid=pid, port=LLAMA_PORT,
+                    detail=f"Basalt iniciando ({int(uptime)}s)",
+                    extra={"engine": "basalt", "loaded": False},
+                )
+        return ServiceStatus(
+            LLAMA_NAME, "error", pid=pid, port=LLAMA_PORT,
+            detail="Proceso Basalt vivo pero /health sin respuesta",
+            extra={"engine": "basalt", "loaded": False},
+        )
+
     procs = find_llama_processes()
     if not procs:
-        return ServiceStatus(LLAMA_NAME, "stopped", port=LLAMA_PORT, detail="Proceso no encontrado")
+        return ServiceStatus(LLAMA_NAME, "stopped", port=LLAMA_PORT, detail="Proceso no encontrado", extra={"engine": "none"})
     proc = procs[0]
     health = probe_json(f"http://{LLAMA_HOST}:{LLAMA_PORT}/health", timeout=1.5)
     if health is not None:
         busy = _llama_busy()
         state = "busy" if busy else "ready"
         detail = "Generando respuesta" if busy else "Saludable"
-        return ServiceStatus(LLAMA_NAME, state, pid=proc.pid, port=LLAMA_PORT, detail=detail)
+        return ServiceStatus(LLAMA_NAME, state, pid=proc.pid, port=LLAMA_PORT, detail=detail, extra={"engine": "llama-server"})
     uptime = _process_uptime_seconds(proc)
     if uptime < START_GRACE_SECONDS:
         return ServiceStatus(
             LLAMA_NAME, "starting", pid=proc.pid, port=LLAMA_PORT,
             detail=f"Cargando modelo ({int(uptime)}s desde el arranque)",
+            extra={"engine": "llama-server"},
         )
     return ServiceStatus(
         LLAMA_NAME, "error", pid=proc.pid, port=LLAMA_PORT,
         detail="Proceso vivo pero /health sin respuesta hace mas de "
         f"{int(START_GRACE_SECONDS)}s. Revisa data/llama_server.log",
+        extra={"engine": "llama-server"},
     )
 
 
@@ -167,12 +247,12 @@ def ram_info() -> dict:
     }
 
 
-def vram_info() -> dict:
-    """VRAM via nvidia-smi con cache de 3s. Devuelve ceros si no hay GPU."""
+def vram_info(*, bypass_cache: bool = False) -> dict:
+    """VRAM via nvidia-smi con cache opcional de 3s. Devuelve ceros si no hay GPU."""
     global _vram_cache
     now = time.time()
     cached_at, cached = _vram_cache
-    if now - cached_at < _VRAM_CACHE_TTL:
+    if not bypass_cache and now - cached_at < _VRAM_CACHE_TTL:
         data = cached
     else:
         data = None
