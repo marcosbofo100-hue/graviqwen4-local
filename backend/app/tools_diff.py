@@ -1,0 +1,271 @@
+"""Utilidades de diff, escritura atómica y esquema de archivos (extraído de tools.py).
+
+Funciones puras de texto/disco y las operaciones apply/revert de diffs
+sobre SQLite. No depende de la clase ToolExecutor.
+"""
+
+from __future__ import annotations
+
+import ast
+import difflib
+import json
+import re
+from pathlib import Path
+from typing import Any
+
+from .storage import Storage
+from .workspace import WorkspaceSecurityError, resolve_safe_path
+
+
+MAX_TOOL_OUTPUT_CHARS = 12_000
+
+
+def _is_git_internal_path(rel_path: str) -> bool:
+    parts = [p for p in rel_path.replace("\\", "/").split("/") if p]
+    return ".git" in parts
+
+
+def _check_syntax_light(rel_path: str, content: str) -> str | None:
+    """Validacion ligera (<5 ms) de sintaxis para .py y .json tras editar."""
+    lower = rel_path.lower()
+    if lower.endswith(".py"):
+        try:
+            ast.parse(content, filename=rel_path)
+        except SyntaxError as exc:
+            return f"Error de sintaxis Python en L{exc.lineno or '?'}: {exc.msg}"
+    elif lower.endswith(".json"):
+        try:
+            json.loads(content)
+        except json.JSONDecodeError as exc:
+            return f"JSON invalido en L{exc.lineno}:C{exc.colno}: {exc.msg}"
+    return None
+
+
+def _truncate(text: str, limit: int = MAX_TOOL_OUTPUT_CHARS) -> str:
+    if len(text) <= limit:
+        return text
+    return text[:limit] + f"\n...[salida truncada a {limit} caracteres]"
+
+
+def _read_text_raw(target_path: Path) -> str:
+    """Lee UTF-8 preservando exactamente los saltos de linea originales (sin traduccion CRLF)."""
+    with target_path.open("r", encoding="utf-8", errors="replace", newline="") as f:
+        return f.read()
+
+
+def _write_text_raw(target_path: Path, content: str) -> None:
+    """Escribe UTF-8 preservando exactamente los saltos de linea de `content`."""
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    with target_path.open("w", encoding="utf-8", newline="") as f:
+        f.write(content)
+
+
+def _read_head_bytes(target_path: Path, limit: int = 4096) -> bytes:
+    with target_path.open("rb") as f:
+        return f.read(limit)
+
+
+def extract_file_outline_sync(
+    project_root: Path,
+    rel_path: str,
+    *,
+    max_items: int = 200,
+    max_output_chars: int = MAX_TOOL_OUTPUT_CHARS,
+) -> dict[str, Any]:
+    """Extrae simbolos, funciones o secciones clave con rangos de linea (reusable en tools y Context Pack)."""
+    try:
+        target = resolve_safe_path(project_root, rel_path)
+    except WorkspaceSecurityError as exc:
+        return {"ok": False, "error": str(exc)}
+    if not target.exists() or not target.is_file():
+        return {"ok": False, "error": f"Archivo no encontrado: {rel_path}"}
+    try:
+        if target.stat().st_size > 2_000_000:
+            return {"ok": False, "error": f"Archivo demasiado grande para esquema automatico: {rel_path}"}
+    except OSError as exc:
+        return {"ok": False, "error": str(exc)}
+
+    head = _read_head_bytes(target, 4096)
+    if b"\x00" in head:
+        return {"ok": False, "error": f"El archivo '{rel_path}' parece binario."}
+
+    text = _read_text_raw(target)
+    lines = text.splitlines()
+    total_lines = len(lines)
+    rel = target.relative_to(project_root).as_posix()
+    ext = target.suffix.lower()
+
+    items: list[str] = []
+    if ext == ".py":
+        try:
+            tree = ast.parse(text)
+
+            def _walk(node: ast.AST, prefix: str = "") -> None:
+                for child in ast.iter_child_nodes(node):
+                    if isinstance(child, ast.ClassDef):
+                        end_ln = getattr(child, "end_lineno", child.lineno)
+                        items.append(f"L{child.lineno}-L{end_ln}: class {prefix}{child.name}")
+                        _walk(child, f"{prefix}{child.name}.")
+                    elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        kind = "async def" if isinstance(child, ast.AsyncFunctionDef) else "def"
+                        end_ln = getattr(child, "end_lineno", child.lineno)
+                        items.append(f"L{child.lineno}-L{end_ln}: {kind} {prefix}{child.name}()")
+
+            _walk(tree)
+        except SyntaxError:
+            items = []
+
+    if not items and ext in {".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts", ".py"}:
+        pat = re.compile(
+            r"^\s*(?:export\s+(?:default\s+)?)?(?:async\s+)?(?:function\*?|class|interface|type|enum|def)\s+([A-Za-z_][\w$]*)"
+            r"|^\s*(?:export\s+)?const\s+([A-Za-z_][\w$]*)\s*=\s*(?:memo\(|forwardRef\(|async\s*\(|\(|[A-Za-z_][\w$]*\s*=>)"
+        )
+        for idx, ln in enumerate(lines, start=1):
+            if pat.match(ln):
+                items.append(f"L{idx}: {ln.strip()[:100]}")
+    elif not items and ext in {".css", ".scss", ".less"}:
+        sec_pat = re.compile(
+            r"^\s*/\*\s*[=\-]{3,}\s*(.+?)\s*[=\-]*\s*\*/|^\s*(@media|@keyframes|[.#][A-Za-z_][\w\-]*[^{]*)\{"
+        )
+        for idx, ln in enumerate(lines, start=1):
+            if sec_pat.match(ln):
+                items.append(f"L{idx}: {ln.strip()[:100]}")
+    elif not items and ext in {".md", ".mdx"}:
+        for idx, ln in enumerate(lines, start=1):
+            if re.match(r"^\s{0,3}#{1,4}\s+\S", ln):
+                items.append(f"L{idx}: {ln.strip()[:100]}")
+    elif not items and ext in {".html", ".htm", ".vue", ".svelte"}:
+        tag_pat = re.compile(
+            r"^\s*<(header|nav|main|section|footer|article|aside|script|style)\b[^>]*>|id=[\"']([^\"']+)[\"']",
+            re.IGNORECASE,
+        )
+        for idx, ln in enumerate(lines, start=1):
+            if tag_pat.search(ln):
+                items.append(f"L{idx}: {ln.strip()[:100]}")
+    elif not items and ext == ".json":
+        for idx, ln in enumerate(lines, start=1):
+            if re.match(r'^\s{2}"[^"]+"\s*:', ln):
+                items.append(f"L{idx}: {ln.strip()[:100]}")
+
+    truncated = len(items) > max_items
+    shown = items[:max_items]
+    return {
+        "ok": True,
+        "path": rel,
+        "total_lines": total_lines,
+        "symbol_count": len(items),
+        "truncated": truncated,
+        "outline": (
+            _truncate("\n".join(shown), max_output_chars)
+            if shown
+            else "(sin simbolos estructurales detectados; usa read_file por tramos de lineas)"
+        ),
+    }
+
+
+def _match_eol(text: str, reference: str) -> str:
+    """Si `reference` usa CRLF y `text` solo usa LF, adapta `text` a CRLF."""
+    if "\r\n" in reference and "\r\n" not in text and "\n" in text:
+        return text.replace("\n", "\r\n")
+    return text
+
+
+def _find_closest_line_hint(original: str, target: str) -> str:
+    """Devuelve pista con numero de linea aproximado cuando falla un bloque target."""
+    probe = next((ln.strip() for ln in target.splitlines() if ln.strip()), "")
+    if not probe:
+        return ""
+    lines = original.splitlines()
+    for idx, ln in enumerate(lines, start=1):
+        if ln.strip() == probe:
+            return f" Hay una linea coincidente cerca de L{idx}; revisa indentacion/saltos."
+    probe_lower = probe.lower()
+    for idx, ln in enumerate(lines, start=1):
+        if probe_lower in ln.lower():
+            return f" Posible coincidencia parcial cerca de L{idx}; lee ese rango con read_file."
+    best_ratio = 0.0
+    best_line = 0
+    for idx, ln in enumerate(lines[:2000], start=1):
+        stripped = ln.strip().lower()
+        if not stripped:
+            continue
+        ratio = difflib.SequenceMatcher(None, probe_lower, stripped).ratio()
+        if ratio > best_ratio:
+            best_ratio = ratio
+            best_line = idx
+    if best_ratio >= 0.55 and best_line > 0:
+        return f" Linea similar detectada cerca de L{best_line}; usa read_file para verificar."
+    return ""
+
+
+def _unified_diff(rel_path: str, old: str, new: str, *, is_delete: bool = False) -> str:
+    diff_lines = difflib.unified_diff(
+        old.splitlines(keepends=True),
+        [] if is_delete else new.splitlines(keepends=True),
+        fromfile=f"a/{rel_path}",
+        tofile="/dev/null" if is_delete else f"b/{rel_path}",
+    )
+    text = "".join(diff_lines)
+    return text if text else "(sin cambios)"
+
+
+def _is_delete_diff_row(diff: dict[str, Any]) -> bool:
+    return (
+        bool(diff.get("existed_before"))
+        and diff.get("new_content") == ""
+        and "\n+++ /dev/null" in str(diff.get("diff_text") or "")
+    )
+
+
+def _diff_line_stats(diff_text: str) -> tuple[int, int]:
+    """Cuenta lineas agregadas y eliminadas en un diff unificado."""
+    if not diff_text or diff_text == "(sin cambios)":
+        return 0, 0
+    added = 0
+    removed = 0
+    for line in diff_text.splitlines():
+        if line.startswith("+") and not line.startswith("+++"):
+            added += 1
+        elif line.startswith("-") and not line.startswith("---"):
+            removed += 1
+    return added, removed
+
+
+def apply_diff_on_disk(storage: Storage, project_root: Path, diff_id: str) -> dict[str, Any]:
+    """Aplica en disco un diff pendiente y actualiza su estado en SQLite."""
+    diff = storage.get_diff(diff_id)
+    if not diff:
+        raise KeyError(f"Diff no encontrado: {diff_id}")
+    if diff["status"] != "pending":
+        raise ValueError(f"Solo se pueden aplicar diffs en estado 'pending' (actual: {diff['status']})")
+
+    target_path = resolve_safe_path(project_root, diff["rel_path"])
+    if _is_delete_diff_row(diff):
+        if target_path.exists():
+            target_path.unlink()
+    else:
+        _write_text_raw(target_path, diff["new_content"])
+
+    updated = storage.update_diff_status(diff_id, "approved", review_status="accepted")
+    assert updated is not None
+    return updated
+
+
+def revert_diff_on_disk(storage: Storage, project_root: Path, diff_id: str) -> dict[str, Any]:
+    """Revierte en disco un diff previamente aplicado."""
+    diff = storage.get_diff(diff_id)
+    if not diff:
+        raise KeyError(f"Diff no encontrado: {diff_id}")
+    if diff["status"] != "approved":
+        raise ValueError(f"Solo se pueden revertir diffs en estado 'approved' (actual: {diff['status']})")
+
+    target_path = resolve_safe_path(project_root, diff["rel_path"])
+    if diff["existed_before"]:
+        _write_text_raw(target_path, diff["original_content"])
+    else:
+        if target_path.exists():
+            target_path.unlink()
+
+    updated = storage.update_diff_status(diff_id, "reverted", review_status="reverted")
+    assert updated is not None
+    return updated

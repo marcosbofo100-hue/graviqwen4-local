@@ -1,0 +1,420 @@
+"""Constantes y helpers puros del bucle del agente.
+
+Deteccion de shell redundante, resolucion de esfuerzo de razonamiento,
+paquete de contexto de proyecto, estimacion de tokens y ajuste de mensajes
+a la ventana de contexto. Sin estado ni dependencias del orquestador.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+from typing import Any
+
+from .models import EditorContextIn
+from .tools import extract_file_outline_sync
+from .workspace import WorkspaceSecurityError, list_all_files, read_project_rules, resolve_safe_path
+
+_DISCOVERY_TOOLS = {"list_dir", "find_files", "grep_search", "read_file", "file_outline", "inspect_image"}
+_CONSULTATIVE_READONLY_TOOLS = frozenset(_DISCOVERY_TOOLS)
+_BROAD_DISCOVERY_TOOLS = {"list_dir", "find_files", "grep_search"}
+_PRODUCTIVE_ACTION_TOOLS = {"write_file", "edit_file", "delete_file", "run_subagent", "ask_question", "save_artifact"}
+_SHELL_PIPE_DISPLAY_VERBS = {
+    "select-object",
+    "select",
+    "format-list",
+    "fl",
+    "format-table",
+    "ft",
+    "measure-object",
+    "measure",
+    "out-string",
+    "sort-object",
+    "sort",
+}
+
+
+def _detect_redundant_shell_read_cmd(command: str) -> str | None:
+    """Detecta comandos triviales que el modelo usa para leer archivos y que
+    deben sustituirse por las herramientas dedicadas (grep_search/read_file).
+
+    Devuelve el motivo del rechazo, o None si el comando es legitimo.
+    """
+    raw = (command or "").strip()
+    if not raw:
+        return None
+    low = raw.lower()
+    if any(tok in low for tok in ("get-content", "gc ", "type ", "cat ", "more ", "select-string", "sls ")):
+        return (
+            "Comando de lectura de archivos rechazado: usa la herramienta 'grep_search' (buscar texto/regex) "
+            "o 'read_file' (leer lineas concretas). Evita Get-Content/Select-String/cat/type/more en run_command."
+        )
+    # Pipeline cuyo unico proposito es mostrar/sacar texto de un archivo (p.ej. Get-Content x | Select-Object -First 40).
+    if "|" in raw:
+        segments = [s.strip() for s in raw.split("|") if s.strip()]
+        head = segments[0].lower() if segments else ""
+        head_cmd = head.split()[0] if head.split() else ""
+        if head_cmd in {"get-content", "gc", "type", "cat", "more"}:
+            tail_verbs = {s.split()[0].lower() for s in segments[1:] if s.split()}
+            if tail_verbs & _SHELL_PIPE_DISPLAY_VERBS:
+                return (
+                    "Pipeline de lectura de archivos rechazado: usa 'read_file' con start_line/end_line "
+                    "para leer un rango concreto del archivo en lugar de Get-Content | Select-Object/Format-List."
+                )
+    return None
+
+
+_VALID_LLAMA_EFFORTS = {"low", "medium", "high"}
+_AUTO_HIGH_KEYWORDS = (
+    "refactor", "arquitet", "arquitect", "debug", "depura", "analiza", "analisis", "compara",
+    "complejo", "concurrent", "concurrencia", "criterio", "decision", "diseña", "disena",
+    "estrategia", "evalua", "implementa", "investiga", "migra", "optimiza", "planea",
+    "planifica", "razona", "seguran", "tradeoff", "verifica",
+)
+_AUTO_SIMPLE_CONTINUATIONS = (
+    "si", "ok", "dale", "hazlo", "hazlo ya", "continua", "continuar", "sigue", "siguiente",
+    "adelante", "procede", "proceder", "继续", "继续做", "继续吧", "go on", "continue",
+)
+
+
+def _sanitize_llama_effort(value: str | None) -> str | None:
+    """Normaliza el esfuerzo de razonamiento para llama-server."""
+    if not value:
+        return None
+    normalized = str(value).strip().lower()
+    if normalized in _VALID_LLAMA_EFFORTS:
+        return normalized
+    return None
+
+
+def _extract_prior_resolved_effort(messages: list[dict[str, Any]]) -> str | None:
+    """Recupera el ultimo esfuerzo resuelto persistido en metadata de assistant."""
+    for msg in reversed(messages):
+        if msg.get("role") != "assistant":
+            continue
+        meta = msg.get("metadata")
+        if not isinstance(meta, dict):
+            continue
+        resolved = _sanitize_llama_effort(str(meta.get("reasoning_effort") or ""))
+        if resolved:
+            return resolved
+    return None
+
+
+def _resolve_auto_reasoning_effort(
+    *,
+    user_text: str,
+    mode: str,
+    is_scratch: bool,
+    messages: list[dict[str, Any]] | None = None,
+) -> str:
+    """Resuelve el esfuerzo de razonamiento para modo auto sin depender del LLM.
+
+    Reglas deterministas:
+    - 'low' para saludos/continuations cortos o preguntas triviales.
+    - 'high' para trabajo tecnico complejo.
+    - Si no hay senal clara, mantiene el ultimo esfuerzo resuelto de la sesion.
+    """
+    text = (user_text or "").strip()
+    low_text = text.lower()
+    if not text or len(text) <= 24 or any(kw in low_text for kw in _AUTO_SIMPLE_CONTINUATIONS):
+        return "low"
+    if any(kw in low_text for kw in _AUTO_HIGH_KEYWORDS):
+        return "high"
+    if mode == "plan" and not is_scratch:
+        return "medium"
+    if messages:
+        prior = _extract_prior_resolved_effort(messages)
+        if prior:
+            return prior
+    return "medium"
+
+
+def _build_project_context_pack(
+    project_root: Path,
+    *,
+    user_text: str,
+    is_scratch: bool,
+    is_initial_turn: bool,
+    editor_context: EditorContextIn | None = None,
+    prior_outlined_paths: set[str] | None = None,
+) -> str:
+    """Construye un paquete compacto (mapa inicial + outlines de @menciones/archivo activo) sin coste LLM."""
+    if not project_root.exists() or not project_root.is_dir():
+        return ""
+
+    sections: list[str] = []
+    files_cache: list[str] | None = None
+
+    def _get_files() -> list[str]:
+        nonlocal files_cache
+        if files_cache is None:
+            files_cache = list_all_files(project_root, max_files=300)
+        return files_cache
+
+    if is_initial_turn:
+        all_files = _get_files()
+        if all_files and (not is_scratch or len(all_files) > 0):
+            grouped: dict[str, list[str]] = {}
+            for rel in all_files:
+                parts = rel.split("/")
+                if len(parts) == 1:
+                    bucket = "raiz"
+                elif len(parts) == 2:
+                    bucket = parts[0]
+                else:
+                    bucket = f"{parts[0]}/{parts[1]}"
+                grouped.setdefault(bucket, []).append(rel if bucket == "raiz" else "/".join(parts[len(bucket.split("/")) :]) if bucket != "raiz" else rel)
+
+            total_tag = f"{len(all_files)}+" if len(all_files) >= 300 else str(len(all_files))
+            group_chunks: list[str] = []
+            budget = 1400
+            for bucket, items in grouped.items():
+                sample = items[:6]
+                extra = len(items) - len(sample)
+                suffix = f", +{extra}" if extra > 0 else ""
+                chunk = f"{bucket}=[{', '.join(sample)}{suffix}]"
+                if budget - len(chunk) - 2 < 0 and group_chunks:
+                    group_chunks.append("...")
+                    break
+                group_chunks.append(chunk)
+                budget -= len(chunk) + 2
+            sections.append(f"[Mapa inicial del proyecto ({total_tag} archivos): " + "; ".join(group_chunks) + "]")
+
+    already = prior_outlined_paths or set()
+    candidates: list[str] = []
+    seen_candidates: set[str] = set()
+
+    def _try_add_candidate(raw_path: str) -> None:
+        clean = raw_path.strip().strip("`'\"").rstrip(".,;:!?)")
+        if not clean or clean in seen_candidates:
+            return
+        try:
+            resolved = resolve_safe_path(project_root, clean)
+            if resolved.exists() and resolved.is_file():
+                rel = resolved.relative_to(project_root).as_posix()
+                if rel not in seen_candidates:
+                    seen_candidates.add(rel)
+                    candidates.append(rel)
+                return
+        except WorkspaceSecurityError:
+            return
+        # Si menciono solo nombre base (@App.tsx), buscar coincidencia unica en el arbol
+        if "/" not in clean and "\\" not in clean:
+            matches = [f for f in _get_files() if f.rsplit("/", 1)[-1].lower() == clean.lower()]
+            if len(matches) == 1 and matches[0] not in seen_candidates:
+                seen_candidates.add(matches[0])
+                candidates.append(matches[0])
+
+    for m in re.findall(r"(?:^|\s)@([^\s,;:'\"<>()\[\]]+)", user_text or ""):
+        _try_add_candidate(m)
+        if len(candidates) >= 3:
+            break
+
+    if len(candidates) < 3 and editor_context and editor_context.active_file:
+        active_clean = editor_context.active_file.strip().replace("\\", "/")
+        if active_clean and active_clean not in already:
+            _try_add_candidate(active_clean)
+
+    remaining_budget = 1800
+    for rel_path in candidates[:3]:
+        if remaining_budget < 220:
+            break
+        info = extract_file_outline_sync(
+            project_root,
+            rel_path,
+            max_items=35,
+            max_output_chars=min(900, remaining_budget),
+        )
+        if not info.get("ok"):
+            continue
+        if int(info.get("symbol_count") or 0) == 0 and int(info.get("total_lines") or 0) <= 40:
+            continue
+        block = (
+            f"[Outline automatico: {info['path']} ({info['total_lines']} lineas, "
+            f"{info['symbol_count']} simbolos)]\n{info['outline']}"
+        )
+        sections.append(block)
+        remaining_budget -= len(block)
+
+    if not sections:
+        return ""
+    return "\n\n" + "\n\n".join(sections)
+
+
+def _estimate_message_tokens(msg: dict[str, Any]) -> int:
+    """Estimacion conservadora de tokens para un mensaje (OpenAI o fila SQLite)."""
+    chars = 0
+    image_tokens = 0
+    content = msg.get("content")
+    if isinstance(content, str):
+        chars += len(content)
+    elif isinstance(content, list):
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            btype = block.get("type")
+            if btype == "text":
+                chars += len(str(block.get("text") or ""))
+            elif btype == "image_url":
+                image_tokens += 1500
+
+    attachments = msg.get("attachments") or []
+    if attachments and not isinstance(content, list):
+        image_tokens += 1500 * len(attachments)
+
+    reasoning_val = msg.get("reasoning_content")
+    if isinstance(reasoning_val, str) and reasoning_val:
+        chars += len(reasoning_val)
+
+    for tc in msg.get("tool_calls") or []:
+        if not isinstance(tc, dict):
+            continue
+        fn = tc.get("function") or {}
+        chars += len(str(fn.get("name") or "")) + len(str(fn.get("arguments") or "")) + 20
+
+    return (chars + 2) // 3 + image_tokens + 8
+
+
+def _estimate_payload_tokens(
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]] | None = None,
+) -> int:
+    total = sum(_estimate_message_tokens(m) for m in messages)
+    if tools:
+        total += (len(json.dumps(tools, ensure_ascii=False)) + 2) // 3
+    return total
+
+
+def _truncate_middle(text: str, max_chars: int) -> str:
+    if len(text) <= max_chars:
+        return text
+    marker = "\n...[contenido recortado por limite de contexto]...\n"
+    if max_chars <= len(marker) + 40:
+        return text[:max_chars]
+    head = (max_chars - len(marker)) // 2
+    tail = max_chars - len(marker) - head
+    return text[:head] + marker + text[-tail:]
+
+
+def _fit_messages_to_context(
+    messages: list[dict[str, Any]],
+    *,
+    aggressive: bool = False,
+) -> list[dict[str, Any]]:
+    """Recorta salidas largas o mensajes intermedios para recuperar una peticion tras overflow."""
+    max_tool_chars = 1200 if aggressive else 3000
+    max_text_chars = 1500 if aggressive else 4000
+
+    trimmed: list[dict[str, Any]] = []
+    media_msg_indices = [
+        idx
+        for idx, m in enumerate(messages)
+        if isinstance(m.get("content"), list)
+        and any(isinstance(b, dict) and b.get("type") == "image_url" for b in m["content"])
+    ]
+    user_media_msgs = [idx for idx in media_msg_indices if messages[idx].get("role") == "user"]
+    tool_media_msgs = [idx for idx in media_msg_indices if messages[idx].get("role") == "tool"]
+    keep_media_msgs: set[int] = set()
+    if user_media_msgs:
+        keep_media_msgs.add(user_media_msgs[-1])
+    if tool_media_msgs:
+        keep_media_msgs.add(tool_media_msgs[-1])
+
+    for i, m in enumerate(messages):
+        copy_m = dict(m)
+        role = copy_m.get("role")
+        content = copy_m.get("content")
+        if role == "tool" and isinstance(content, str) and len(content) > max_tool_chars:
+            copy_m["content"] = _truncate_middle(content, max_tool_chars)
+        elif role == "assistant" and isinstance(content, str) and i > 1 and len(content) > max_text_chars:
+            copy_m["content"] = _truncate_middle(content, max_text_chars)
+        elif aggressive and isinstance(content, list):
+            new_blocks: list[dict[str, Any]] = []
+            img_indices = [idx for idx, b in enumerate(content) if isinstance(b, dict) and b.get("type") == "image_url"]
+            keep_img_idx = img_indices[-1] if len(img_indices) > 1 else -1
+            drop_all_imgs_in_msg = len(media_msg_indices) > 1 and i not in keep_media_msgs
+            for idx, b in enumerate(content):
+                if isinstance(b, dict) and b.get("type") == "image_url" and (
+                    drop_all_imgs_in_msg or (len(img_indices) > 1 and idx != keep_img_idx)
+                ):
+                    new_blocks.append({"type": "text", "text": "[Imagen previa omitida por limite de contexto]"})
+                elif isinstance(b, dict) and b.get("type") == "text" and len(str(b.get("text") or "")) > max_text_chars * 2:
+                    new_blocks.append({"type": "text", "text": _truncate_middle(str(b["text"]), max_text_chars * 2)})
+                else:
+                    new_blocks.append(b)
+            copy_m["content"] = new_blocks
+        elif role == "user" and aggressive and isinstance(content, str) and len(content) > max_text_chars * 2:
+            copy_m["content"] = _truncate_middle(content, max_text_chars * 2)
+        trimmed.append(copy_m)
+
+    if aggressive and len(trimmed) > 5:
+        # Preservar system, posible resumen/usuario inicial y los ultimos 2 mensajes coherentes
+        head_end = 1
+        while head_end < len(trimmed) and trimmed[head_end].get("role") in ("assistant", "user") and head_end <= 2:
+            if trimmed[head_end].get("tool_calls"):
+                break
+            head_end += 1
+        tail_start = max(head_end, len(trimmed) - 2)
+        while tail_start > head_end and trimmed[tail_start].get("role") == "tool":
+            tail_start -= 1
+        if tail_start > head_end:
+            last_user = max((idx for idx, msg in enumerate(trimmed) if msg.get("role") == "user"), default=-1)
+            middle_user = [trimmed[last_user]] if head_end <= last_user < tail_start else []
+            trimmed = trimmed[:head_end] + middle_user + trimmed[tail_start:]
+
+    return trimmed
+
+
+def _format_editor_context_note(editor_context: EditorContextIn | None) -> str:
+    if not editor_context:
+        return ""
+    parts: list[str] = []
+    if editor_context.active_file:
+        pos = ""
+        if editor_context.cursor_line:
+            pos = f" (L{editor_context.cursor_line}"
+            if editor_context.cursor_col:
+                pos += f", C{editor_context.cursor_col}"
+            pos += ")"
+        parts.append(f"archivo activo='{editor_context.active_file}'{pos}")
+    clean_open = [str(p).strip() for p in (editor_context.open_files or []) if str(p).strip()][:10]
+    if clean_open:
+        parts.append(f"pestanas abiertas: {', '.join(clean_open)}")
+    if not parts:
+        return ""
+    return "\n\n[Contexto del editor IDE: " + " | ".join(parts) + "]"
+
+
+def _append_text_note(content: str | list[dict[str, Any]], note: str) -> str | list[dict[str, Any]]:
+    if not note:
+        return content
+    if isinstance(content, str):
+        return content + note
+    return [*content, {"type": "text", "text": note}]
+
+
+def build_system_prefix(project_root: Path) -> str:
+    """Construye un system prompt determinista e inmutable para maximizar Prefix Caching."""
+    rules_text = read_project_rules(project_root)
+    base = (
+        "Eres un agente local de ingenieria de software estilo Antigravity ejecutandose en Windows 11.\n"
+        f"Proyecto activo (raiz confinada): {project_root}\n\n"
+        "Reglas operativas obligatorias:\n"
+        "1. Todas las rutas de archivos son relativas a la raiz del proyecto; nunca salgas de ella.\n"
+        "2. Inspecciona siempre el codigo real con `list_dir`, `find_files`, `grep_search`, `file_outline` o `read_file` antes de editar; en archivos grandes (>300 lineas) usa `file_outline(path)` o `grep_search` primero en lugar de leer bloques secuenciales a ciegas. Agrupa lecturas o busquedas independientes en paralelo y evita releer lo ya visible. NUNCA uses `run_command` (`python -c`, `Get-Content`, `Select-String`) para leer o buscar archivos.\n"
+        "3. Al usar `run_command`, recuerda que se ejecuta en Windows PowerShell 5.1: NO uses `&&` ni `||`; usa `;` y comprueba `$LASTEXITCODE`. Evita bucles repetitivos de `Start-Sleep`. NUNCA mates procesos por nombre (`Stop-Process -Name python`, `taskkill /IM python.exe`) ni cierres un PID obtenido solo con `Get-Process` sin verificar su `CommandLine` mediante `Get-CimInstance Win32_Process`, o podrias matar el propio servidor backend.\n"
+        "4. Usa `save_artifact` para guardar planes o informes en Markdown cuando el usuario pida planificar o documentar.\n"
+        "5. En tus respuestas finales, cita unicamente archivos, simbolos y resultados que hayas verificado con tus herramientas.\n"
+        "6. Al crear codigo nuevo, divide modulos grandes (>250 lineas) en archivos mas pequenos y modulares en lugar de una sola llamada enorme a `write_file`.\n"
+        "7. Cuando la especificacion este clara, implementa directamente lo solicitado hasta completarlo y verificarlo; NO sugieras prompts de continuacion ni frases como 'Pideme: ...'.\n"
+        "8. Las imagenes o capturas adjuntas son contexto visual para resolver la peticion escrita del usuario: no describas la captura paso a paso salvo que el usuario lo pida. Cuando repliques una UI larga dividida en franjas (`franja 1/N..N/N`), respeta textos, colores, bordes y jerarquia de cada seccion de arriba hacia abajo (trabajando por secciones modulares si es extensa). Si generas capturas de verificacion en disco, mide la altura real del documento antes de capturar y usa `inspect_image(path=...)` para validar; si el usuario menciona un adjunto previo no cargado ahora, usa `inspect_image(attachment_id=...)`.\n"
+        "9. En tareas no triviales (3 o mas pasos), llama a `update_steps` al inicio de cada nueva peticion en paralelo con tus primeras herramientas (crea un checklist NUEVO solo para la peticion actual con el paso 1 en `in_progress`, NUNCA arrastres pasos `done` de peticiones previas). Dentro del mismo turno, conserva exactamente esos titulos al ir cambiando su `status` (solo agrega un paso si surge un bloqueo real nuevo) y marca todo `done` antes de tu respuesta final. En preguntas directas o de 1-2 pasos, omite `update_steps`.\n"
+        "10. Si al analizar la peticion y el codigo real detectas discrepancias, reglas de negocio ambiguas o multiples arquitecturas/flujos validos (que no deban adivinarse), llama a `ask_question` con 1 a 4 preguntas y opciones concretas (marcando la recomendada con `(Recomendada)`) antes de editar. Si el usuario responde a una pregunta tuya con otra pregunta, pide tu recomendacion o expresa dudas en lugar de confirmar, NO edites ni ejecutes cambios: analiza su duda (usando solo lectura si necesitas comprobar datos), respondelo en el chat con analisis, opciones y recomendacion clara, y espera su confirmacion. Si todo es inequivoco o trivial, actua sin preguntar.\n"
+        "11. Si necesitas analisis numerico o multimedia en Python (cv2, ffprobe, JSON), ejecuta UN solo script completo que imprima todas las metricas juntas en lugar de multiples llamadas cortas y no dejes scripts temporales `_tmp_*` sin borrar en el proyecto. Antes de cerrar tu respuesta final, verifica sintaxis/tests y marca todos los pasos de `update_steps` como `done`.\n"
+        "12. En modo Ejecutar, `run_subagent(..., mode='readonly')` esta disponible SOLO para aislar investigacion extensa o diagnosticos pesados (multiples modulos o scripts largos) exigiendo rutas, lineas, simbolos y cifras exactas; para tareas directas sobre 1-3 archivos actua directo, y aplica siempre tu mismo todas las ediciones de codigo."
+    )
+    if rules_text:
+        base += f"\n\nReglas del proyecto (AGENTS.md):\n{rules_text}"
+    return base
