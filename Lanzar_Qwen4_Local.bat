@@ -3,13 +3,19 @@ setlocal
 set "ROOT=%~dp0"
 if "%ROOT:~-1%"=="\" set "ROOT=%ROOT:~0,-1%"
 
-rem === Modo por defecto: panel de supervision (una sola ventana) ===
-rem === Uso: Lanzar_Qwen4_Local.bat          -> panel de servicios   ===
-rem ===       Lanzar_Qwen4_Local.bat Legacy   -> 3 pestanas (estilo antiguo) ===
+rem === Modo por defecto: panel de supervision con selector de motor LLM (Basalt / llama.cpp) ===
+rem === Uso: Lanzar_Qwen4_Local.bat          -> pregunta motor (sugiere Basalt en RTX 50)      ===
+rem ===      Lanzar_Qwen4_Local.bat Basalt   -> inicia directo con Basalt                      ===
+rem ===      Lanzar_Qwen4_Local.bat Llama    -> inicia directo con llama-server                ===
+rem ===      Lanzar_Qwen4_Local.bat Legacy   -> 3 pestanas (estilo antiguo)                    ===
 
 if /I "%~1"=="Legacy" goto :legacy
 
-start "GraviQwen 4 Panel" /D "%ROOT%" powershell -NoExit -NoProfile -ExecutionPolicy Bypass -File "%ROOT%\scripts\supervisor\SupervisorUI.ps1"
+set "ENGINE_ARG="
+if /I "%~1"=="Basalt" set "ENGINE_ARG=-Engine basalt"
+if /I "%~1"=="Llama"  set "ENGINE_ARG=-Engine llama"
+
+start "GraviQwen 4 Panel" /D "%ROOT%" powershell -NoExit -NoProfile -ExecutionPolicy Bypass -File "%ROOT%\scripts\supervisor\SupervisorUI.ps1" %ENGINE_ARG%
 goto :open_browser
 
 :legacy
@@ -27,6 +33,6 @@ if %ERRORLEVEL%==0 (
 )
 
 :open_browser
-rem === Esperar a que el frontend responda y abrir el navegador ===
-powershell -NoProfile -Command "$deadline=(Get-Date).AddSeconds(25); while((Get-Date)-lt $deadline){ try { $r=Invoke-WebRequest -UseBasicParsing -Uri 'http://127.0.0.1:5173' -TimeoutSec 2; if($r.StatusCode -eq 200){ break } } catch {}; Start-Sleep -Milliseconds 700 }; Start-Process 'http://127.0.0.1:5173'"
+rem === Esperar a que el frontend responda (dando margen al selector de motor) y abrir el navegador ===
+powershell -NoProfile -Command "$deadline=(Get-Date).AddSeconds(90); while((Get-Date)-lt $deadline){ try { $r=Invoke-WebRequest -UseBasicParsing -Uri 'http://127.0.0.1:5173' -TimeoutSec 2; if($r.StatusCode -eq 200){ Start-Process 'http://127.0.0.1:5173'; break } } catch {}; Start-Sleep -Milliseconds 700 }"
 endlocal

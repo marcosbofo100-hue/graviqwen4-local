@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
+import time
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator
 
@@ -83,7 +85,12 @@ def _parse_llama_error(raw_body: str, status_code: int | None = None) -> LlamaSe
     except (json.JSONDecodeError, TypeError, ValueError):
         pass
 
-    if err_type == "exceed_context_size_error" or "exceeds the available context size" in err_msg.lower():
+    low_msg = err_msg.lower()
+    if (
+        err_type in ("exceed_context_size_error", "context_length_exceeded")
+        or "exceeds the available context size" in low_msg
+        or ("context" in low_msg and ("exceed" in low_msg or "too long" in low_msg or "maximum context length" in low_msg))
+    ):
         return ContextSizeExceededError(
             err_msg,
             status_code=status_code,
@@ -107,9 +114,10 @@ class StreamResult:
 class LlamaClient:
     """Cliente HTTP/SSE para hablar con llama-server local."""
 
-    def __init__(self, base_url: str, timeout_s: float = 300.0) -> None:
+    def __init__(self, base_url: str, timeout_s: float = 300.0, model_name: str | None = None) -> None:
         self.base_url = base_url.rstrip("/")
         self.timeout_s = timeout_s
+        self.model_name = (model_name or os.environ.get("QWEN4_MODEL_NAME") or "qwen4").strip() or "qwen4"
         self.last_gen_tps: float | None = None
         self.last_prompt_tps: float | None = None
         self._client: httpx.AsyncClient | None = None
@@ -135,10 +143,17 @@ class LlamaClient:
         client = self._get_client()
         try:
             r = await client.get(f"{self.base_url}/health", timeout=3.0)
-            online = r.status_code == 200
-            data = r.json() if online else {}
+            if r.status_code != 200:
+                return {"online": False, "details": {}}
+            try:
+                data = r.json() if r.content else {}
+            except ValueError:
+                data = {}
+            if not isinstance(data, dict):
+                data = {}
+            online = bool(data.get("loaded", True))
             return {"online": online, "details": data}
-        except (httpx.HTTPError, ValueError):
+        except httpx.HTTPError:
             return {"online": False, "details": {}}
 
     async def slots_status(self) -> dict[str, Any]:
@@ -173,7 +188,7 @@ class LlamaClient:
         """Emite eventos incrementales y al final un evento 'done' con StreamResult."""
         eff_temp = 0.1 if reasoning_effort == "off" else temperature
         payload: dict[str, Any] = {
-            "model": "qwen4",
+            "model": self.model_name,
             "messages": messages,
             "temperature": eff_temp,
             "max_tokens": max_tokens,
@@ -204,6 +219,7 @@ class LlamaClient:
 
         client = self._get_client()
         emitted_any = False
+        first_token_at: float | None = None
         max_connect_attempts = 3
         retry_delays = (1.0, 2.0)
 
@@ -251,12 +267,16 @@ class LlamaClient:
 
                         r_delta = delta.get("reasoning_content") or delta.get("reasoning") or ""
                         if r_delta:
+                            if first_token_at is None:
+                                first_token_at = time.monotonic()
                             emitted_any = True
                             acc_reasoning.append(r_delta)
                             yield {"type": "thinking_delta", "delta": r_delta}
 
                         c_delta = delta.get("content") or ""
                         if c_delta:
+                            if first_token_at is None:
+                                first_token_at = time.monotonic()
                             emitted_any = True
                             # Fallback defensivo por si el servidor emite <think> dentro de content
                             combined = pending_tag_buf + c_delta
@@ -357,6 +377,9 @@ class LlamaClient:
 
         if timings.get("predicted_per_second"):
             self.last_gen_tps = round(float(timings["predicted_per_second"]), 2)
+        elif first_token_at is not None and usage.get("completion_tokens"):
+            gen_elapsed = max(0.05, time.monotonic() - first_token_at)
+            self.last_gen_tps = round(float(usage["completion_tokens"]) / gen_elapsed, 2)
         if timings.get("prompt_per_second"):
             self.last_prompt_tps = round(float(timings["prompt_per_second"]), 2)
 

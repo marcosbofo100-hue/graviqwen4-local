@@ -35,6 +35,7 @@ import { TaskSummaryCard } from './TaskSummaryCard';
 import type {
   AgentMode,
   Attachment,
+  BasaltPackInfo,
   CommandApproval,
   DecisionType,
   DictationLanguage,
@@ -90,6 +91,10 @@ interface ChatPaneProps {
   reasoningEffort: ReasoningEffort;
   onChangeReasoningEffort: (effort: ReasoningEffort) => void;
   localModels: LocalModelInfo[];
+  basaltPacks?: BasaltPackInfo[];
+  llmEngine?: string;
+  activeModelLabel?: string | null;
+  llmBaseUrl?: string | null;
   activatingModelPath: string | null;
   onActivateModel: (modelPath: string) => Promise<void>;
   onOpenModelManager: () => void;
@@ -864,6 +869,10 @@ export const ChatPane = memo(function ChatPane({
   reasoningEffort,
   onChangeReasoningEffort,
   localModels,
+  basaltPacks = [],
+  llmEngine = 'llama.cpp',
+  activeModelLabel = null,
+  llmBaseUrl = null,
   activatingModelPath,
   onActivateModel,
   onOpenModelManager,
@@ -1641,6 +1650,10 @@ export const ChatPane = memo(function ChatPane({
         reasoningEffort={reasoningEffort}
         onChangeReasoningEffort={onChangeReasoningEffort}
         localModels={localModels}
+        basaltPacks={basaltPacks}
+        llmEngine={llmEngine}
+        activeModelLabel={activeModelLabel}
+        llmBaseUrl={llmBaseUrl}
         activatingModelPath={activatingModelPath}
         onActivateModel={onActivateModel}
         onOpenModelManager={onOpenModelManager}

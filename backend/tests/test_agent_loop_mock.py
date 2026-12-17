@@ -3544,3 +3544,76 @@ def test_chat_counter_question_reply_triggers_consultative_pause_but_confirmatio
     assert "edit_file" in t3_tools
     assert "run_command" in t3_tools
     assert "[PAUSA CONSULTIVA ACTIVA:" not in str(fake.calls[2]["messages"][-1].get("content") or "")
+
+
+def test_telemetry_and_models_autodetect_basalt_and_protect_gguf_activate(tmp_path: Path) -> None:
+    """Si /health reporta service='basalt', telemetria y /api/models reflejan Basalt y bloquean activar GGUF."""
+    class BasaltFakeLlama(FakeLlamaClient):
+        async def health(self) -> dict[str, Any]:
+            return {
+                "online": True,
+                "details": {
+                    "status": "ok",
+                    "service": "basalt",
+                    "model": "Qwen4-35B-A3B",
+                    "max_context": 65536,
+                    "images": True,
+                    "loaded": True,
+                },
+            }
+
+        async def slots_status(self) -> dict[str, Any]:
+            return {"is_processing": False, "slots": [{"id": 0, "is_processing": False}]}
+
+    fake = BasaltFakeLlama([])
+    ws = tmp_path / "workspace"
+    ws.mkdir(parents=True, exist_ok=True)
+    models_dir = tmp_path / "models"
+    (models_dir / "basalt").mkdir(parents=True, exist_ok=True)
+    basalt_pack = models_dir / "basalt" / "Qwen4-35B-A3B-NVFP4.basalt"
+    basalt_pack.write_bytes(b"basalt-dummy" * 1024)
+    gguf_file = models_dir / "Qwen4-35B-A3B-UD-Q6_K_XL.gguf"
+    gguf_file.write_bytes(b"gguf-dummy" * 1024)
+
+    from app.config import Settings
+    from app.main import create_app
+
+    cfg = Settings(
+        repo_root=tmp_path,
+        llama_base_url="http://127.0.0.1:8080",
+        db_path=tmp_path / "agent.sqlite",
+        uploads_dir=tmp_path / "uploads",
+        ctx_size=32768,
+        compaction_threshold=0.75,
+        max_iterations=10,
+        default_image_max_px=1280,
+        default_video_max_frames=8,
+        command_timeout_s=15,
+        profile={"model_path": str(gguf_file), "n_cpu_moe": 27, "mtp_enabled": False},
+        ui_settings_path=tmp_path / "ui_settings.json",
+        models_dir=models_dir,
+    )
+    app = create_app(settings=cfg, llama_client=fake)  # type: ignore[arg-type]
+
+    with TestClient(app) as client:
+        tel = client.get("/api/telemetry").json()
+        assert tel["llama_server_online"] is True
+        assert tel["llm_engine"] == "basalt"
+        assert tel["llm_engine_label"] == "Basalt"
+        assert tel["active_model_label"] == "Qwen4-35B-A3B"
+        assert tel["vision_mode"] == "dynamic"
+        assert tel["drafter"] == "DFlash 2"
+        assert tel["ctx_size"] == 65536
+        assert tel["n_cpu_moe"] is None
+        assert tel["mtp_enabled"] is None
+
+        mods = client.get("/api/models").json()
+        assert mods["active_engine"] == "basalt"
+        assert len(mods["basalt_packs"]) == 1
+        assert mods["basalt_packs"][0]["quant"] == "NVFP4"
+        assert mods["basalt_packs"][0]["is_active"] is True
+        assert all(m["is_active"] is False for m in mods["local"])
+
+        act = client.post("/api/models/activate", json={"model_path": str(gguf_file)})
+        assert act.status_code == 409
+        assert "Basalt" in act.json()["detail"]

@@ -115,10 +115,21 @@ export const TelemetryBar = memo(function TelemetryBar({
             <span>{telemetry.llama_is_processing ? 'GPU: Generando' : 'GPU: Lista'}</span>
           </span>
         )}
-        {telemetry?.n_cpu_moe != null && (
-          <span className="telemetry-item" style={{ color: 'var(--text-muted)' }}>
-            ncmoe={telemetry.n_cpu_moe} · MTP {telemetry.mtp_enabled ? 'ON' : 'OFF'}
+        {telemetry?.llm_engine === 'basalt' ? (
+          <span
+            className="telemetry-item"
+            style={{ color: 'var(--text-muted)' }}
+            title="Motor nativo NVIDIA Blackwell con expertos NVFP4 y drafter DFlash 2"
+          >
+            Basalt · {telemetry.drafter ?? 'DFlash 2'}
+            {telemetry.vision_mode === 'dynamic' ? ' · Visión dinámica' : ''}
           </span>
+        ) : (
+          telemetry?.n_cpu_moe != null && (
+            <span className="telemetry-item" style={{ color: 'var(--text-muted)' }}>
+              ncmoe={telemetry.n_cpu_moe} · MTP {telemetry.mtp_enabled ? 'ON' : 'OFF'}
+            </span>
+          )
         )}
         <span
           className="telemetry-item"

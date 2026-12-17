@@ -3,15 +3,18 @@ import {
   Check,
   Cpu,
   Download,
+  ExternalLink,
   Eye,
   HardDrive,
   Loader2,
   Search,
   Trash2,
   X,
+  Zap,
 } from 'lucide-react';
 import { api } from '../api';
 import type {
+  BasaltPackInfo,
   HfCatalogItem,
   HfInspectResult,
   HfSearchResult,
@@ -23,6 +26,10 @@ interface ModelManagerModalProps {
   isOpen: boolean;
   modelsDir: string;
   localModels: LocalModelInfo[];
+  basaltPacks?: BasaltPackInfo[];
+  activeEngine?: string;
+  activeEngineModel?: string | null;
+  llmBaseUrl?: string;
   catalog: HfCatalogItem[];
   activatingPath: string | null;
   onClose: () => void;
@@ -35,6 +42,10 @@ export function ModelManagerModal({
   isOpen,
   modelsDir,
   localModels,
+  basaltPacks = [],
+  activeEngine = 'llama.cpp',
+  activeEngineModel = null,
+  llmBaseUrl = 'http://127.0.0.1:8080',
   catalog,
   activatingPath,
   onClose,
@@ -42,6 +53,7 @@ export function ModelManagerModal({
   onRefreshModels,
   onReportError,
 }: ModelManagerModalProps) {
+  const isBasaltActive = activeEngine === 'basalt';
   const [repoInput, setRepoInput] = useState('');
   const [inspecting, setInspecting] = useState(false);
   const [inspected, setInspected] = useState<HfInspectResult | null>(null);
@@ -157,7 +169,7 @@ export function ModelManagerModal({
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '12px' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
             <Cpu size={17} style={{ color: 'var(--accent)' }} />
-            <h3 style={{ margin: 0, fontSize: '15px' }}>Modelos locales GGUF</h3>
+            <h3 style={{ margin: 0, fontSize: '15px' }}>Motores y modelos locales</h3>
           </div>
           <button type="button" className="btn-icon-subtle" onClick={onClose} aria-label="Cerrar">
             <X size={16} />
@@ -165,33 +177,117 @@ export function ModelManagerModal({
         </div>
 
         <div style={{ overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '14px', paddingRight: '2px' }}>
-          <div className="settings-json-banner">
-            <HardDrive size={14} style={{ color: 'var(--accent)', flexShrink: 0 }} />
-            <div style={{ minWidth: 0 }}>
-              <div style={{ fontSize: '12px', fontWeight: 600 }}>Carpeta local de modelos</div>
-              <div className="mono-inline" style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
-                {modelsDir}
+          <div className="settings-json-banner" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
+              {isBasaltActive ? (
+                <Zap size={15} style={{ color: 'var(--emerald)', flexShrink: 0 }} />
+              ) : (
+                <HardDrive size={14} style={{ color: 'var(--accent)', flexShrink: 0 }} />
+              )}
+              <div style={{ minWidth: 0 }}>
+                <div style={{ fontSize: '12px', fontWeight: 600 }}>
+                  {isBasaltActive
+                    ? `Motor activo: Basalt (${activeEngineModel || 'Qwen4-35B-A3B'})`
+                    : 'Motor activo: llama-server (GGUF)'}
+                </div>
+                <div className="mono-inline" style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
+                  {isBasaltActive
+                    ? 'NVIDIA Blackwell · NVFP4 + DFlash 2 + Visión dinámica · Pulsa E en el Panel para cambiar a llama.cpp'
+                    : `${modelsDir} · Pulsa E en el Panel de Servicios para cambiar a Basalt (RTX 50)`}
+                </div>
               </div>
             </div>
+            {isBasaltActive && (
+              <a
+                href={llmBaseUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="btn-secondary"
+                style={{ padding: '4px 10px', fontSize: '11.5px', textDecoration: 'none', display: 'inline-flex', alignItems: 'center', gap: '5px' }}
+              >
+                <ExternalLink size={12} />
+                <span>Monitor Basalt</span>
+              </a>
+            )}
           </div>
+
+          {(basaltPacks.length > 0 || isBasaltActive) && (
+            <div className="settings-section">
+              <div className="settings-section-title">
+                Paquetes Basalt (.basalt — recomendado en RTX 50 / Blackwell) ({basaltPacks.length})
+              </div>
+              {basaltPacks.length === 0 ? (
+                <p style={{ margin: 0, fontSize: '12px', color: 'var(--text-muted)' }}>
+                  No se detectaron archivos .basalt en {modelsDir}\basalt.
+                </p>
+              ) : (
+                <div className="model-list-grid">
+                  {basaltPacks.map((pack) => (
+                    <div key={pack.id} className={`model-item-card ${pack.is_active ? 'active' : ''}`}>
+                      <div className="model-item-main">
+                        <div className="model-item-title-row">
+                          <span className="model-item-name">{pack.name}</span>
+                          <span className="pill" style={{ padding: '1px 6px', fontSize: '10.5px' }}>
+                            {pack.quant}
+                          </span>
+                          <span className="pill" style={{ padding: '1px 6px', fontSize: '10.5px' }}>
+                            {pack.size_gb} GB
+                          </span>
+                          <span
+                            className="pill online"
+                            style={{ padding: '1px 6px', fontSize: '10.5px', display: 'inline-flex', alignItems: 'center', gap: '3px' }}
+                          >
+                            <Eye size={10} />
+                            Visión dinámica
+                          </span>
+                        </div>
+                        <div className="model-item-sub">
+                          Basalt nativo (Blackwell) · DFlash 2 integrado · {pack.folder || 'raiz'}
+                        </div>
+                      </div>
+                      <div className="model-item-actions">
+                        {pack.is_active ? (
+                          <span className="pill online" style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                            <Check size={12} />
+                            Activo
+                          </span>
+                        ) : (
+                          <span className="pill" style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
+                            Motor Basalt (tecla E)
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
 
           <div className="settings-section">
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap', marginBottom: '6px' }}>
               <div className="settings-section-title" style={{ marginBottom: 0 }}>
-                Modelos instalados ({localModels.length})
+                Modelos GGUF — llama-server ({localModels.length})
               </div>
-              <label
-                style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '11.5px', color: 'var(--text-muted)', cursor: 'pointer' }}
-                title="Desactivar el proyector de vision (mmproj) libera ~900 MiB VRAM, habilita --cache-reuse y sube los tok/s en sesiones de solo codigo"
-              >
-                <input
-                  type="checkbox"
-                  checked={!enableVisionOnLoad}
-                  onChange={(e) => setEnableVisionOnLoad(!e.target.checked)}
-                />
-                <span>Modo Solo Codigo (sin mmproj: +VRAM / +tok/s)</span>
-              </label>
+              {!isBasaltActive && (
+                <label
+                  style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '11.5px', color: 'var(--text-muted)', cursor: 'pointer' }}
+                  title="Desactivar el proyector de vision (mmproj) libera ~900 MiB VRAM, habilita --cache-reuse y sube los tok/s en sesiones de solo codigo"
+                >
+                  <input
+                    type="checkbox"
+                    checked={!enableVisionOnLoad}
+                    onChange={(e) => setEnableVisionOnLoad(!e.target.checked)}
+                  />
+                  <span>Modo Solo Codigo (sin mmproj: +VRAM / +tok/s)</span>
+                </label>
+              )}
             </div>
+            {isBasaltActive && (
+              <p style={{ margin: '0 0 8px', fontSize: '11.5px', color: 'var(--text-muted)' }}>
+                Basalt está activo actualmente. Para cargar cualquiera de estos modelos GGUF, cambia el motor a llama-server con la tecla <strong>E</strong> en el Panel de Servicios.
+              </p>
+            )}
             {localModels.length === 0 ? (
               <p style={{ margin: 0, fontSize: '12px', color: 'var(--text-muted)' }}>
                 No se detectaron archivos .gguf en {modelsDir}. Instala uno abajo desde Hugging Face.
@@ -256,7 +352,12 @@ export function ModelManagerModal({
                               type="button"
                               className="btn-primary"
                               style={{ padding: '4px 10px', fontSize: '12px' }}
-                              disabled={Boolean(activatingPath)}
+                              disabled={Boolean(activatingPath) || isBasaltActive}
+                              title={
+                                isBasaltActive
+                                  ? 'Cambia a llama-server (tecla E en el Panel de Servicios) para activar modelos GGUF'
+                                  : 'Activar este modelo GGUF en llama-server'
+                              }
                               onClick={() => void onActivateModel(m.path, { enableVision: enableVisionOnLoad })}
                             >
                               {isActivating ? <Loader2 size={12} className="spin" /> : <Check size={12} />}

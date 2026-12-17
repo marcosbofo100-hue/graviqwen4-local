@@ -211,6 +211,11 @@ export interface Telemetry {
   llama_server_online: boolean;
   llama_is_processing?: boolean;
   llama_base_url: string;
+  llm_engine?: 'basalt' | 'llama.cpp' | string;
+  llm_engine_label?: string;
+  active_model_label?: string | null;
+  vision_mode?: string | null;
+  drafter?: string | null;
   vram_used_mib: number | null;
   vram_free_mib: number | null;
   vram_total_mib: number | null;
@@ -223,6 +228,18 @@ export interface Telemetry {
   active_model: string | null;
   n_cpu_moe: number | null;
   mtp_enabled: boolean | null;
+}
+
+export interface BasaltPackInfo {
+  id: string;
+  name: string;
+  folder: string;
+  quant: string;
+  path: string;
+  size_bytes: number;
+  size_gb: number;
+  supports_vision: boolean;
+  is_active: boolean;
 }
 
 export interface LocalModelInfo {

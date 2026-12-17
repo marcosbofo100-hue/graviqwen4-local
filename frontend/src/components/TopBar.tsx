@@ -76,6 +76,9 @@ export const TopBar = memo(function TopBar({
   telemetry,
 }: TopBarProps) {
   const llamaOnline = telemetry?.llama_server_online ?? false;
+  const isBasalt = telemetry?.llm_engine === 'basalt';
+  const engineLabel = telemetry?.llm_engine_label || 'llama-server';
+  const engineUrl = telemetry?.llama_base_url ?? 'http://127.0.0.1:8080';
 
   return (
     <header className="top-bar">
@@ -128,12 +131,25 @@ export const TopBar = memo(function TopBar({
           </button>
         )}
 
-        <span
-          className={`pill ${llamaOnline ? 'online' : 'offline'}`}
-          title={telemetry?.llama_base_url ?? 'http://127.0.0.1:8080'}
-        >
-          <span>{llamaOnline ? 'llama-server ON' : 'llama-server OFF'}</span>
-        </span>
+        {isBasalt && llamaOnline ? (
+          <a
+            href={engineUrl}
+            target="_blank"
+            rel="noreferrer"
+            className="pill online"
+            style={{ textDecoration: 'none', cursor: 'pointer' }}
+            title={`Motor Basalt activo en ${engineUrl} — Clic para abrir el monitor en vivo`}
+          >
+            <span>Basalt ON</span>
+          </a>
+        ) : (
+          <span
+            className={`pill ${llamaOnline ? 'online' : 'offline'}`}
+            title={engineUrl}
+          >
+            <span>{llamaOnline ? `${engineLabel} ON` : `${engineLabel} OFF`}</span>
+          </span>
+        )}
 
         <div className="top-panel-controls" role="group" aria-label="Paneles de espacio de trabajo">
           <button

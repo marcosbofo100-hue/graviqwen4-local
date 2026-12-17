@@ -21,6 +21,7 @@ import { FileTypeIcon } from './FileTypeIcon';
 import type {
   AgentMode,
   Attachment,
+  BasaltPackInfo,
   DictationLanguage,
   LocalModelInfo,
   ReasoningEffort,
@@ -47,6 +48,10 @@ interface ChatComposerProps {
   reasoningEffort: ReasoningEffort;
   onChangeReasoningEffort: (effort: ReasoningEffort) => void;
   localModels: LocalModelInfo[];
+  basaltPacks?: BasaltPackInfo[];
+  llmEngine?: string;
+  activeModelLabel?: string | null;
+  llmBaseUrl?: string | null;
   activatingModelPath: string | null;
   onActivateModel: (modelPath: string) => Promise<void>;
   onOpenModelManager: () => void;
@@ -89,6 +94,10 @@ export const ChatComposer = memo(function ChatComposer({
   reasoningEffort,
   onChangeReasoningEffort,
   localModels,
+  basaltPacks = [],
+  llmEngine = 'llama.cpp',
+  activeModelLabel = null,
+  llmBaseUrl = null,
   activatingModelPath,
   onActivateModel,
   onOpenModelManager,
@@ -694,24 +703,57 @@ export const ChatComposer = memo(function ChatComposer({
                 className="composer-model-btn"
                 onClick={() => setModelPopoverOpen((v) => !v)}
                 disabled={Boolean(activatingModelPath)}
-                title="Cambiar o instalar modelo GGUF local"
+                title={
+                  llmEngine === 'basalt'
+                    ? 'Motor activo: Basalt (NVFP4 + DFlash 2) — Clic para ver detalles o gestionar modelos'
+                    : 'Cambiar o instalar modelo GGUF local'
+                }
               >
                 {activatingModelPath ? (
                   <Loader2 size={12} className="spin" style={{ color: 'var(--accent)' }} />
                 ) : (
-                  <Cpu size={12} style={{ color: 'var(--accent)' }} />
+                  <Cpu size={12} style={{ color: llmEngine === 'basalt' ? 'var(--emerald)' : 'var(--accent)' }} />
                 )}
                 <span className="composer-model-label">
                   {activatingModelPath
                     ? 'Cargando...'
-                    : (localModels.find((m) => m.is_active)?.name ?? 'Modelo local')}
+                    : llmEngine === 'basalt'
+                      ? `Basalt · ${activeModelLabel || basaltPacks.find((p) => p.is_active)?.name || 'Qwen4-35B-A3B'}`
+                      : (localModels.find((m) => m.is_active)?.name ?? activeModelLabel ?? 'Modelo local')}
                 </span>
                 <ChevronDown size={11} />
               </button>
 
               {modelPopoverOpen && (
                 <div className="composer-model-popover" role="menu" aria-label="Seleccionar modelo">
-                  <div className="composer-model-pop-head">Modelos instalados</div>
+                  {llmEngine === 'basalt' ? (
+                    <>
+                      <div className="composer-model-pop-head">Motor activo: Basalt (Blackwell)</div>
+                      <div style={{ padding: '6px 10px', fontSize: '11.5px', color: 'var(--text-secondary)', lineHeight: 1.4 }}>
+                        <div style={{ fontWeight: 600, color: 'var(--text-primary)' }}>
+                          {basaltPacks.find((p) => p.is_active)?.name ?? activeModelLabel ?? 'Qwen4-35B-A3B-NVFP4'}
+                        </div>
+                        <div style={{ color: 'var(--text-muted)', fontSize: '11px' }}>
+                          NVFP4 · DFlash 2 · Visión dinámica
+                        </div>
+                        {llmBaseUrl && (
+                          <a
+                            href={llmBaseUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            style={{ display: 'inline-block', marginTop: '4px', fontSize: '11px', color: 'var(--accent)' }}
+                          >
+                            Abrir monitor Basalt ↗
+                          </a>
+                        )}
+                      </div>
+                      <div className="composer-model-pop-head" style={{ borderTop: '1px solid var(--border-subtle)', marginTop: '4px', paddingTop: '6px' }}>
+                        GGUF (requiere llama-server · tecla E)
+                      </div>
+                    </>
+                  ) : (
+                    <div className="composer-model-pop-head">Modelos instalados (llama-server)</div>
+                  )}
                   {localModels.length === 0 ? (
                     <div style={{ padding: '6px 10px', fontSize: '11.5px', color: 'var(--text-muted)' }}>
                       Sin modelos detectados en C:\models
@@ -722,7 +764,12 @@ export const ChatComposer = memo(function ChatComposer({
                         key={m.id}
                         type="button"
                         className={`composer-model-option ${m.is_active ? 'active' : ''}`}
-                        disabled={isRunning || Boolean(activatingModelPath)}
+                        disabled={isRunning || Boolean(activatingModelPath) || llmEngine === 'basalt'}
+                        title={
+                          llmEngine === 'basalt'
+                            ? 'Cambia a llama-server (tecla E en el Panel de Servicios) para activar GGUF'
+                            : undefined
+                        }
                         onClick={() => {
                           setModelPopoverOpen(false);
                           if (!m.is_active) void onActivateModel(m.path);

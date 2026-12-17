@@ -27,6 +27,7 @@ from .llm_client import LlamaClient
 from .model_manager import (
     CURATED_HF_CATALOG,
     ModelManager,
+    discover_basalt_packs,
     discover_local_models,
     inspect_hf_repo,
     search_hf_models,
@@ -191,12 +192,29 @@ def create_app(
 
     # --- Model Management (Local Discovery, HF Installer, Runtime Switch) ---
     @app.get("/api/models")
-    def list_models() -> dict[str, Any]:
+    async def list_models() -> dict[str, Any]:
         cur_profile = load_llama_profile(profile_path) if profile_path.exists() else app.state.settings.profile
+        health = await llama.health()
+        details = health.get("details") if isinstance(health.get("details"), dict) else {}
+        is_basalt = bool(health.get("online")) and str(details.get("service") or "").lower() == "basalt"
+        active_engine = "basalt" if is_basalt else "llama.cpp"
+        active_engine_model = str(details.get("model") or "") if is_basalt else None
+        local_gguf = discover_local_models(cfg.models_dir, cur_profile)
+        if is_basalt:
+            for item in local_gguf:
+                item["is_active"] = False
         return {
             "models_dir": str(cfg.models_dir),
             "catalog": CURATED_HF_CATALOG,
-            "local": discover_local_models(cfg.models_dir, cur_profile),
+            "local": local_gguf,
+            "basalt_packs": discover_basalt_packs(
+                cfg.models_dir,
+                is_basalt_running=is_basalt,
+                active_model_name=active_engine_model,
+            ),
+            "active_engine": active_engine,
+            "active_engine_model": active_engine_model,
+            "llm_base_url": app.state.settings.llama_base_url,
         }
 
     @app.get("/api/models/search")
@@ -246,6 +264,13 @@ def create_app(
     async def activate_model(body: ModelActivateIn) -> dict[str, Any]:
         if orchestrator.is_inference_busy:
             raise HTTPException(status_code=409, detail="Espera a que termine la ejecucion activa antes de cambiar de modelo.")
+        health = await llama.health()
+        details = health.get("details") if isinstance(health.get("details"), dict) else {}
+        if bool(health.get("online")) and str(details.get("service") or "").lower() == "basalt":
+            raise HTTPException(
+                status_code=409,
+                detail="Basalt esta activo actualmente. Los modelos GGUF pertenecen a llama-server; pulsa la tecla E en el Panel de Servicios para cambiar a llama.cpp antes de activar un GGUF.",
+            )
         try:
             res = await model_mgr.activate_model(
                 model_path=body.model_path,

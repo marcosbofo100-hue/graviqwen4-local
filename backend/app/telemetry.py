@@ -6,6 +6,7 @@ import asyncio
 import subprocess
 import threading
 import time
+from pathlib import Path
 from typing import Any
 
 import psutil
@@ -77,7 +78,7 @@ def _query_gpu_memory() -> tuple[int | None, int | None, int | None]:
 
 
 async def collect_telemetry(settings: Settings, llama_client: LlamaClient) -> TelemetryOut:
-    """Devuelve instantanea de hardware y estado de inferencia."""
+    """Devuelve instantanea de hardware y estado de inferencia (autodetecta Basalt vs llama.cpp)."""
     health, slots, gpu_mem = await asyncio.gather(
         llama_client.health(),
         llama_client.slots_status(),
@@ -86,11 +87,46 @@ async def collect_telemetry(settings: Settings, llama_client: LlamaClient) -> Te
     vm = psutil.virtual_memory()
     gb = 1024**3
     vram_used, vram_free, vram_total = gpu_mem
+    details = health.get("details") if isinstance(health.get("details"), dict) else {}
+    is_basalt = str(details.get("service") or "").lower() == "basalt"
+
+    if is_basalt:
+        basalt_model = str(details.get("model") or "Qwen4-35B-A3B")
+        basalt_ctx = int(details.get("max_context") or settings.ctx_size)
+        return TelemetryOut(
+            llama_server_online=bool(health["online"]),
+            llama_is_processing=bool(slots.get("is_processing", False)),
+            llama_base_url=settings.llama_base_url,
+            llm_engine="basalt",
+            llm_engine_label="Basalt",
+            active_model_label=basalt_model,
+            vision_mode="dynamic" if details.get("images") else "off",
+            drafter="DFlash 2",
+            vram_used_mib=vram_used,
+            vram_free_mib=vram_free,
+            vram_total_mib=vram_total,
+            ram_used_gb=round(vm.used / gb, 2),
+            ram_available_gb=round(vm.available / gb, 2),
+            ram_total_gb=round(vm.total / gb, 2),
+            ctx_size=basalt_ctx,
+            last_gen_tps=llama_client.last_gen_tps,
+            last_prompt_tps=llama_client.last_prompt_tps,
+            active_model=basalt_model,
+            n_cpu_moe=None,
+            mtp_enabled=None,
+        )
+
     model_path = settings.profile.get("model_path")
+    model_label = Path(model_path).stem if isinstance(model_path, str) and model_path else None
     return TelemetryOut(
         llama_server_online=bool(health["online"]),
         llama_is_processing=bool(slots.get("is_processing", False)),
         llama_base_url=settings.llama_base_url,
+        llm_engine="llama.cpp",
+        llm_engine_label="llama-server",
+        active_model_label=model_label,
+        vision_mode="on" if settings.profile.get("mmproj_path") else "off",
+        drafter="MTP" if settings.profile.get("mtp_enabled") else None,
         vram_used_mib=vram_used,
         vram_free_mib=vram_free,
         vram_total_mib=vram_total,

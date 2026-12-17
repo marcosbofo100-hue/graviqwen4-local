@@ -103,10 +103,26 @@ Este script automatiza la instalación de `ripgrep` (`winget`), la descarga de `
 ```
 
 ### 3. Arranque en 1 clic (`Lanzar_Qwen4_Local.bat`)
-Haz doble clic en [Lanzar_Qwen4_Local.bat](Lanzar_Qwen4_Local.bat). Se abrirá Windows Terminal con 3 pestañas (`GraviQwen 4 LLM`, `GraviQwen 4 Backend` y `GraviQwen 4 Frontend`) y lanzará automáticamente **`http://127.0.0.1:5173`**:
+Haz doble clic en [Lanzar_Qwen4_Local.bat](Lanzar_Qwen4_Local.bat). El **Panel de Supervisión** te pregunta qué motor LLM quieres usar (con sugerencia automática según tu GPU) y lanza los 3 servicios en una sola ventana con pestañas conmutables:
+- **Selector de motor inicial:** pulsa `1` para **Basalt** (RTX 50 / Blackwell) o `2` para **llama.cpp** (cualquier GPU/CPU); `Enter` acepta el recomendado. También puedes saltarte el menú: `Lanzar_Qwen4_Local.bat Basalt`, `Lanzar_Qwen4_Local.bat Llama`.
+- **Tecla `E` en el Panel:** cambia en caliente entre Basalt y llama.cpp sin reiniciar backend ni frontend.
 - `scripts/start_llama.ps1` autodetecta el mejor `.gguf` disponible en `C:\models` si la ruta de `config/llama_profile.json` no existe en tu máquina.
 - `scripts/start_frontend.ps1` instala `node_modules` automáticamente si faltan antes de iniciar Vite.
 - `scripts/start_backend.ps1` limpia instancias previas colgadas en el puerto `8000` y levanta FastAPI + WebSockets con `uv run`.
+- El navegador se abre solo en **`http://127.0.0.1:5173`** cuando el frontend responde.
+
+> ¿Prefieres el estilo antiguo con 3 pestañas de Windows Terminal? Ejecuta `Lanzar_Qwen4_Local.bat Legacy`.
+
+### 4. (Opcional) Motor Basalt para NVIDIA RTX 50 / Blackwell
+
+**Basalt** es un motor de inferencia nativo optimizado para GPU Blackwell (Tensor Cores NVFP4 + drafter especulativo DFlash 2 + visión dinámica), que en pruebas locales ofrece un rendimiento varias veces superior al de `llama.cpp` en la serie RTX 50. Es **completamente opcional**: sin Basalt instalado, el proyecto arranca con `llama.cpp` sin ningún cambio.
+
+Requisitos (a cuenta del usuario):
+1. **GPU NVIDIA serie RTX 50 (Blackwell)**.
+2. **`basalt.exe`** descargado de [jesdga95/basalt](https://github.com/jesdga95/basalt/releases) en `C:\basalt` (o define la variable de entorno `BASALT_DIR`).
+3. **Pack de modelo `.basalt`** (p. ej. `Qwen4-35B-A3B-NVFP4.basalt` desde [Hugging Face](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt)) en `C:\models\basalt`.
+
+Con Basalt activo, la UI lo detecta automáticamente: la barra de telemetría muestra `Basalt · DFlash 2`, el Gestor de Modelos lista los packs `.basalt` locales y el selector de GGUF se bloquea con un aviso hasta que vuelvas a `llama.cpp` (tecla `E` en el Panel).
 
 ---
 

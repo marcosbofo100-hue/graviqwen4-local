@@ -180,6 +180,63 @@ def discover_local_models(
     return out
 
 
+BASALT_QUANT_RE = re.compile(r"(NVFP4|MXFP8|STQ-[0-9.]+bpw(?:-\d+GB)?|EXL3|FP8)", re.IGNORECASE)
+
+
+def discover_basalt_packs(
+    models_dir: Path,
+    *,
+    is_basalt_running: bool = False,
+    active_model_name: str | None = None,
+) -> list[dict[str, Any]]:
+    """Lista los paquetes .basalt locales (NVFP4, MXFP8, STQ) en models_dir y subcarpetas."""
+    if not models_dir.exists() or not models_dir.is_dir():
+        return []
+
+    seen: set[str] = set()
+    out: list[dict[str, Any]] = []
+    active_norm = (active_model_name or "").strip().lower()
+
+    for bpath in sorted(models_dir.rglob("*.basalt")):
+        if not bpath.is_file():
+            continue
+        try:
+            key = str(bpath.resolve()).lower()
+        except OSError:
+            key = str(bpath).lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        fsize = bpath.stat().st_size
+        stem = bpath.stem
+        qm = BASALT_QUANT_RE.search(stem)
+        quant = qm.group(1).upper() if qm else "BASALT"
+        rel_dir = bpath.parent.relative_to(models_dir).as_posix()
+        is_active = bool(
+            is_basalt_running
+            and (
+                (active_norm and active_norm in stem.lower())
+                or (not active_norm and len(out) == 0)
+            )
+        )
+        out.append(
+            {
+                "id": uuid.uuid5(uuid.NAMESPACE_URL, key).hex[:12],
+                "name": stem,
+                "folder": rel_dir if rel_dir != "." else "",
+                "quant": quant,
+                "path": str(bpath),
+                "size_bytes": fsize,
+                "size_gb": round(fsize / (1024**3), 2),
+                "supports_vision": True,
+                "is_active": is_active,
+            }
+        )
+
+    out.sort(key=lambda x: (not x["is_active"], x["name"].lower()))
+    return out
+
+
 async def inspect_hf_repo(repo_id: str) -> dict[str, Any]:
     """Consulta archivos GGUF disponibles en un repositorio de Hugging Face."""
     clean_repo = repo_id.strip().strip("/")

@@ -41,6 +41,7 @@ import type {
   AgentMode,
   Artifact,
   Attachment,
+  BasaltPackInfo,
   CommandApproval,
   DecisionType,
   DiffProposal,
@@ -133,6 +134,7 @@ export function App() {
 
   const [modelsDir, setModelsDir] = useState('C:\\models');
   const [localModels, setLocalModels] = useState<LocalModelInfo[]>([]);
+  const [basaltPacks, setBasaltPacks] = useState<BasaltPackInfo[]>([]);
   const [modelCatalog, setModelCatalog] = useState<HfCatalogItem[]>([]);
   const [modelManagerOpen, setModelManagerOpen] = useState(false);
   const [modelManagerLoaded, setModelManagerLoaded] = useState(false);
@@ -324,6 +326,7 @@ export function App() {
       const res = await api.listModels();
       setModelsDir(res.models_dir);
       setLocalModels(res.local);
+      setBasaltPacks(res.basalt_packs ?? []);
       setModelCatalog(res.catalog);
     } catch {
       // Silenciar si el backend aun esta iniciando
@@ -2428,6 +2431,10 @@ export function App() {
               reasoningEffort={reasoningEffort}
               onChangeReasoningEffort={stableChangeReasoningEffort}
               localModels={localModels}
+              basaltPacks={basaltPacks}
+              llmEngine={telemetry?.llm_engine}
+              activeModelLabel={telemetry?.active_model_label}
+              llmBaseUrl={telemetry?.llama_base_url}
               activatingModelPath={activatingModelPath}
               onActivateModel={stableActivateModel}
               onOpenModelManager={stableOpenModelManager}
@@ -2488,6 +2495,10 @@ export function App() {
             isOpen={modelManagerOpen}
             modelsDir={modelsDir}
             localModels={localModels}
+            basaltPacks={basaltPacks}
+            activeEngine={telemetry?.llm_engine}
+            activeEngineModel={telemetry?.active_model_label}
+            llmBaseUrl={telemetry?.llama_base_url}
             catalog={modelCatalog}
             activatingPath={activatingModelPath}
             onClose={() => setModelManagerOpen(false)}

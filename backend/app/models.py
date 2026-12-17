@@ -273,6 +273,11 @@ class TelemetryOut(BaseModel):
     llama_server_online: bool
     llama_is_processing: bool = False
     llama_base_url: str
+    llm_engine: str = "llama.cpp"
+    llm_engine_label: str = "llama-server"
+    active_model_label: str | None = None
+    vision_mode: str | None = None
+    drafter: str | None = None
     vram_used_mib: int | None = None
     vram_free_mib: int | None = None
     vram_total_mib: int | None = None

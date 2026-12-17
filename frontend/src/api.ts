@@ -1,6 +1,7 @@
 import type {
   AgentMode,
   Attachment,
+  BasaltPackInfo,
   CommandApproval,
   DecisionType,
   DiffProposal,
@@ -71,7 +72,15 @@ export const api = {
   getTelemetry: () => request<Telemetry>('/api/telemetry'),
 
   listModels: () =>
-    request<{ models_dir: string; catalog: HfCatalogItem[]; local: LocalModelInfo[] }>('/api/models'),
+    request<{
+      models_dir: string;
+      catalog: HfCatalogItem[];
+      local: LocalModelInfo[];
+      basalt_packs?: BasaltPackInfo[];
+      active_engine?: string;
+      active_engine_model?: string | null;
+      llm_base_url?: string;
+    }>('/api/models'),
 
   searchHfModels: (query: string, limit?: number) => {
     const params = new URLSearchParams({ q: query });
