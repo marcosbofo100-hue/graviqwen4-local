@@ -900,3 +900,58 @@ def test_check_syntax_light_detects_undefined_python_names_without_false_positiv
     assert res["ok"] is True
     assert "syntax_warning" in res
     assert "ALLOWED" in res["syntax_warning"]
+
+
+def test_multilanguage_syntax_light_checks_py_imports_ts_css_ps1_html(tmp_path: Path) -> None:
+    """Valida deteccion ligera de imports locales Python rotos y errores sintacticos en TS/JSX, CSS, PS1 y HTML."""
+    from app.tools_diff import _check_syntax_light
+
+    pkg = tmp_path / "pkg"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "helper.py").write_text("VALID_CONST = 42\ndef run_ok():\n    return 1\n", encoding="utf-8")
+
+    # Python: import relativo valido vs simbolo inexistente vs modulo inexistente
+    assert _check_syntax_light("pkg/main.py", "from .helper import VALID_CONST\nx = VALID_CONST\n", tmp_path) is None
+    warn_sym = _check_syntax_light("pkg/main.py", "from .helper import MISSING_SYM\nx = MISSING_SYM\n", tmp_path)
+    assert warn_sym is not None and "MISSING_SYM" in warn_sym
+    warn_mod = _check_syntax_light("pkg/main.py", "from .ghost_mod import foo\nx = foo\n", tmp_path)
+    assert warn_mod is not None and ".ghost_mod" in warn_mod
+
+    # TypeScript / TSX: valido (con JSX, template literal y regex) vs llave sin cerrar vs template sin cerrar
+    valid_tsx = (
+        "export function Card({ name }: { name: string }) {\n"
+        "  const rx = /foo\\/[0-9]+/gi;\n"
+        "  const msg = `Hola ${name.toUpperCase()}`;\n"
+        "  return <div className='box'>{rx.test(msg) ? msg : 'ok'}</div>;\n"
+        "}\n"
+    )
+    assert _check_syntax_light("src/Card.tsx", valid_tsx) is None
+    bad_ts = "export function broken(x: number) {\n  if (x > 0) {\n    return x;\n}\n"
+    warn_ts = _check_syntax_light("src/broken.ts", bad_ts)
+    assert warn_ts is not None and "sin cerrar" in warn_ts
+    bad_tpl = "const s = `hola ${name;\n"
+    assert _check_syntax_light("src/tpl.ts", bad_tpl) is not None
+
+    # CSS: valido vs llave sin cerrar vs comentario sin cerrar
+    assert _check_syntax_light("styles.css", ".a { color: red; /* ok */ }\n") is None
+    assert _check_syntax_light("styles.css", ".a { color: red;\n") is not None
+    assert _check_syntax_light("styles.css", "/* sin cierre\n.a { color: red; }\n") is not None
+
+    # PowerShell: valido (con here-string y escape backtick) vs bloque/comentario sin cerrar
+    valid_ps1 = (
+        "<# bloque ok #>\n"
+        "$txt = @'\n"
+        "linea con { no importa dentro de here-string\n"
+        "'@\n"
+        "if ($true) { Write-Host \"hola `\"mundo`\"\" }\n"
+    )
+    assert _check_syntax_light("scripts/ok.ps1", valid_ps1) is None
+    assert _check_syntax_light("scripts/bad.ps1", "if ($true) {\n  Write-Host 'falta cierre'\n") is not None
+    assert _check_syntax_light("scripts/bad2.ps1", "<# sin cierre\nWrite-Host 'x'\n") is not None
+
+    # HTML: valido vs <script> sin cerrar vs comentario sin cerrar
+    assert _check_syntax_light("index.html", "<!doctype html><html><body><script>console.log(1)</script></body></html>") is None
+    assert _check_syntax_light("index.html", "<html><body><script>console.log(1)</body></html>") is not None
+    assert _check_syntax_light("index.html", "<html><!-- sin cierre <body></body></html>") is not None
+

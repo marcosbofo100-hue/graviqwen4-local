@@ -20,6 +20,55 @@ _DISCOVERY_TOOLS = {"list_dir", "find_files", "grep_search", "read_file", "file_
 _CONSULTATIVE_READONLY_TOOLS = frozenset(_DISCOVERY_TOOLS)
 _BROAD_DISCOVERY_TOOLS = {"list_dir", "find_files", "grep_search"}
 _PRODUCTIVE_ACTION_TOOLS = {"write_file", "edit_file", "delete_file", "run_subagent", "ask_question", "save_artifact"}
+_VERIFIABLE_CODE_EXTENSIONS = frozenset({
+    ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
+    ".ps1", ".psm1", ".go", ".rs", ".java", ".cs", ".c", ".cpp", ".h", ".hpp",
+})
+_VERIFICATION_CMD_RE = re.compile(
+    r"(?i)(?:\b(?:pytest|unittest|py_compile|compileall|mypy|ruff|flake8|vitest|jest|tsc|eslint|"
+    r"playwright|cargo\s+(?:test|check|build)|go\s+(?:test|vet|build)|dotnet\s+(?:test|build)|"
+    r"vite\s+build|node\s+--check|parsefile)\b|"
+    r"\b(?:npm|pnpm|yarn)\s+(?:run\s+)?(?:test|build|lint|typecheck|check)\b|"
+    r"\bpython(?:\.exe)?\s+(?:-m\s+|[^\s-]+\.py\b))"
+)
+
+
+def _is_verification_command(command: str) -> bool:
+    """Identifica comandos reales de pruebas, compilacion, lint o scripts de verificacion."""
+    return bool(command and _VERIFICATION_CMD_RE.search(command))
+
+
+def _detect_project_verification_hint(project_root: Path, edited_files: list[str]) -> str | None:
+    """Detecta si el proyecto tiene suite de tests o build aplicable a los archivos editados."""
+    if not edited_files or not project_root.exists():
+        return None
+    exts = {Path(p).suffix.lower() for p in edited_files}
+    hints: list[str] = []
+
+    if ".py" in exts:
+        has_py_suite = any(
+            (project_root / marker).exists()
+            for marker in ("tests", "backend/tests", "pytest.ini", "pyproject.toml", "setup.cfg", "tox.ini")
+        )
+        if has_py_suite:
+            hints.append("pytest (o compilacion/tests de los modulos Python modificados)")
+
+    if exts & {".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"}:
+        has_js_suite = any(
+            (project_root / marker).exists()
+            for marker in ("package.json", "frontend/package.json", "tsconfig.json", "frontend/tsconfig.json")
+        )
+        if has_js_suite:
+            hints.append("build/typecheck o tests del proyecto JS/TS (`npm run build` / `tsc --noEmit`)")
+
+    if ".rs" in exts and (project_root / "Cargo.toml").exists():
+        hints.append("`cargo check` / `cargo test`")
+    if ".go" in exts and (project_root / "go.mod").exists():
+        hints.append("`go test ./...`")
+    if (exts & {".ps1", ".psm1"}) and any((project_root / m).exists() for m in ("tests", "backend/tests")):
+        hints.append("validacion sintactica/pruebas de PowerShell")
+
+    return " y ".join(hints) if hints else None
 _SHELL_PIPE_DISPLAY_VERBS = {
     "select-object",
     "select",
@@ -534,7 +583,7 @@ def build_system_prefix(project_root: Path) -> str:
         "9. En tareas no triviales (3 o mas pasos), llama a `update_steps` al inicio de cada nueva peticion en paralelo con tus primeras herramientas (crea un checklist NUEVO solo para la peticion actual con el paso 1 en `in_progress`, NUNCA arrastres pasos `done` de peticiones previas). Dentro del mismo turno, conserva exactamente esos titulos al ir cambiando su `status` (solo agrega un paso si surge un bloqueo real nuevo) y marca todo `done` antes de tu respuesta final. En preguntas directas o de 1-2 pasos, omite `update_steps`.\n"
         "10. Si al analizar la peticion y el codigo real detectas discrepancias, reglas de negocio ambiguas o multiples arquitecturas/flujos validos (que no deban adivinarse), llama a `ask_question` con 1 a 4 preguntas y opciones concretas (marcando la recomendada con `(Recomendada)`) antes de editar. Si el usuario responde a una pregunta tuya con otra pregunta, pide tu recomendacion o expresa dudas en lugar de confirmar, NO edites ni ejecutes cambios: analiza su duda (usando solo lectura si necesitas comprobar datos), respondelo en el chat con analisis, opciones y recomendacion clara, y espera su confirmacion. Si todo es inequivoco o trivial, actua sin preguntar.\n"
         "11. Si `edit_file`/`write_file` devuelve `syntax_warning`, corrigelo de inmediato antes de seguir. Si necesitas analisis numerico o multimedia en Python (cv2, ffprobe, JSON), ejecuta UN solo script completo que imprima todas las metricas juntas en lugar de multiples llamadas cortas y no dejes scripts temporales `_tmp_*` sin borrar en el proyecto. Antes de cerrar tu respuesta final o ejecutar `git commit`, verifica sintaxis/tests en verde (`exit_code == 0`) y marca todos los pasos de `update_steps` como `done`; NUNCA hagas `git commit` si los tests fallaron o se colgaron por timeout.\n"
-        "12. En modo Ejecutar, `run_subagent(..., mode='readonly')` esta disponible SOLO para aislar investigacion extensa o diagnosticos pesados (multiples modulos o scripts largos) exigiendo rutas, lineas, simbolos y cifras exactas; para tareas directas sobre 1-3 archivos actua directo, y aplica siempre tu mismo todas las ediciones de codigo."
+        "12. En modo Ejecutar, `run_subagent` admite `mode='readonly'` (solo para aislar investigacion extensa o diagnosticos pesados exigiendo rutas, lineas, simbolos y cifras exactas) y `mode='review'` (auditoria adversarial independiente con contexto limpio sobre los diffs aplicados antes de cerrar cambios complejos o en 2+ archivos criticos); aplica siempre tu mismo todas las ediciones de codigo."
     )
     if rules_text:
         base += f"\n\nReglas del proyecto (AGENTS.md):\n{rules_text}"

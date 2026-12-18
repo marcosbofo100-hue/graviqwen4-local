@@ -17,9 +17,12 @@ from .agent_context import (
     _CONSULTATIVE_READONLY_TOOLS,
     _DISCOVERY_TOOLS,
     _PRODUCTIVE_ACTION_TOOLS,
+    _VERIFIABLE_CODE_EXTENSIONS,
+    _detect_project_verification_hint,
     _detect_redundant_shell_read_cmd,
     _estimate_payload_tokens,
     _fit_messages_to_context,
+    _is_verification_command,
     _resolve_auto_reasoning_effort,
     _sanitize_llama_effort,
     _truncate_middle,
@@ -37,6 +40,7 @@ from .tools import (
     ORCHESTRATOR_TOOLS_SCHEMA,
     PLAN_TOOLS_SCHEMA,
     SUBAGENT_EDIT_TOOLS_SCHEMA,
+    SUBAGENT_REVIEW_TOOLS_SCHEMA,
     TOOLS_SCHEMA,
     ToolExecutor,
     assistant_message_asked_question,
@@ -126,6 +130,31 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
             if acquired:
                 self._inference_lock.release()
 
+    def _build_session_diff_bundle(self, session_id: str, *, max_chars: int = 24000) -> tuple[str, list[str]]:
+        """Empaqueta los diffs aplicados de la sesion para la auditoria adversarial del subagente review."""
+        diffs = self.storage.list_diffs(session_id)
+        approved = [d for d in diffs if d.get("status") == "approved" and str(d.get("diff_text") or "").strip()]
+        if not approved:
+            return "", []
+        approved.reverse()
+        chunks: list[str] = []
+        files: list[str] = []
+        used = 0
+        for d in approved:
+            rp = str(d.get("rel_path") or "").strip()
+            if rp and rp not in files:
+                files.append(rp)
+            dt = str(d.get("diff_text") or "").strip()
+            block = f"### Archivo: {rp}\n```diff\n{dt}\n```"
+            if used + len(block) > max_chars:
+                rem = max_chars - used
+                if rem > 400:
+                    chunks.append(_truncate_middle(block, rem))
+                break
+            chunks.append(block)
+            used += len(block) + 2
+        return "\n\n".join(chunks), files
+
     async def _execute_subagent(
         self,
         *,
@@ -149,20 +178,33 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
             return {"ok": False, "error": "El parametro 'task' del subagente no puede estar vacio."}
 
         requested_mode = str(args.get("mode") or "readonly").lower()
-        sub_mode = "edit" if (requested_mode == "edit" and allow_edit_subagent) else "readonly"
-        if requested_mode == "edit" and not allow_edit_subagent:
-            return {
-                "ok": False,
-                "error": "En modo Ejecutar los subagentes solo admiten mode='readonly'. Investiga con readonly y aplica las ediciones tu mismo.",
-            }
+        if requested_mode == "review":
+            sub_mode = "review"
+        elif requested_mode == "edit":
+            if not allow_edit_subagent:
+                return {
+                    "ok": False,
+                    "error": (
+                        "En modo Ejecutar los subagentes solo admiten mode='readonly' o mode='review'. "
+                        "Investiga/audita con ellos y aplica las ediciones tu mismo."
+                    ),
+                }
+            sub_mode = "edit"
+        else:
+            sub_mode = "readonly"
         try:
             max_steps = max(3, min(20, int(args.get("max_steps") or 12)))
         except (TypeError, ValueError):
             max_steps = 12
 
-        sub_tools = SUBAGENT_EDIT_TOOLS_SCHEMA if sub_mode == "edit" else PLAN_TOOLS_SCHEMA
+        if sub_mode == "edit":
+            sub_tools = SUBAGENT_EDIT_TOOLS_SCHEMA
+        elif sub_mode == "review":
+            sub_tools = SUBAGENT_REVIEW_TOOLS_SCHEMA
+        else:
+            sub_tools = PLAN_TOOLS_SCHEMA
         sub_reasoning_effort = (
-            ("high" if sub_mode == "edit" else "low")
+            ("high" if sub_mode in ("edit", "review") else "low")
             if reasoning_effort == "auto"
             else _sanitize_llama_effort(reasoning_effort, fallback="high")
         )
@@ -185,12 +227,32 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
 
         # Reutilizar build_system_prefix(project_root) preserva reglas/AGENTS.md y favorece el KV Prefix Cache
         sub_sys = build_system_prefix(project_root)
-        sub_task_msg = (
-            f"[SUBAGENTE ESPECIALIZADO: {role} | modo={sub_mode}]\n"
-            "Trabaja de forma autonoma con lecturas paralelas y rigor tecnico. "
-            "Devuelve al final evidencia cruda verificada (rutas exactas, rangos de lineas, simbolos y resultados medidos).\n\n"
-            f"Objetivo:\n{task}"
-        )
+        reviewed_files: list[str] = []
+        if sub_mode == "review":
+            diff_bundle, reviewed_files = self._build_session_diff_bundle(session_id)
+            diff_section = (
+                f"\n\nDiffs aplicados en la sesion actual ({len(reviewed_files)} archivo(s)):\n{diff_bundle}"
+                if diff_bundle
+                else "\n\n(No hay diffs registrados aun en SQLite; inspecciona los archivos indicados con `read_file`/`grep_search`.)"
+            )
+            sub_task_msg = (
+                f"[SUBAGENTE REVISOR DE DIFF (AUDITORIA ADVERSARIAL): {role} | modo=review]\n"
+                "Eres un revisor de codigo independiente con contexto limpio. Tu UNICO objetivo es detectar defectos "
+                "reales y verificables: bugs logicos, firmas/kwargs incompatibles con sus llamadores, imports o simbolos "
+                "faltantes, regresiones, condiciones de carrera, manejo de errores roto o incumplimiento del objetivo. "
+                "Usa `read_file`, `grep_search` o `file_outline` para comprobar llamadores reales en el proyecto. "
+                "IGNORA estilo cosmetico o preferencias subjetivas.\n"
+                "Cierra siempre con un veredicto claro: `VEREDICTO: APROBADO` (si no hay defectos reales) o "
+                "`VEREDICTO: HALLAZGOS` seguido de una lista numerada con `[CRITICO|ALTO|MEDIO] archivo:linea — causa raiz y correccion concreta`.\n\n"
+                f"Objetivo a auditar:\n{task}{diff_section}"
+            )
+        else:
+            sub_task_msg = (
+                f"[SUBAGENTE ESPECIALIZADO: {role} | modo={sub_mode}]\n"
+                "Trabaja de forma autonoma con lecturas paralelas y rigor tecnico. "
+                "Devuelve al final evidencia cruda verificada (rutas exactas, rangos de lineas, simbolos y resultados medidos).\n\n"
+                f"Objetivo:\n{task}"
+            )
         sub_msgs: list[dict[str, Any]] = [
             {"role": "system", "content": sub_sys},
             {"role": "user", "content": sub_task_msg},
@@ -228,7 +290,7 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                                 if sub_mode == "edit"
                                 else min(8192, self.settings.max_output_tokens)
                             ),
-                            session_id=f"{session_id}:sub",
+                            session_id=f"{session_id}:review" if sub_mode == "review" else f"{session_id}:sub",
                         ):
                             if cancel_ev.is_set():
                                 break
@@ -329,7 +391,7 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                 "files_touched": sorted(files_touched),
             }
         )
-        return {
+        result_payload: dict[str, Any] = {
             "ok": True,
             "role": role,
             "mode": sub_mode,
@@ -337,6 +399,9 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
             "files_touched": sorted(files_touched),
             "summary": _truncate_middle(final_summary, 4000),
         }
+        if sub_mode == "review":
+            result_payload["reviewed_files"] = reviewed_files
+        return result_payload
 
     async def run_turn(
         self,
@@ -519,6 +584,13 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
             consecutive_cmd_failures = 0
             length_continuations = 0
             pending_length_continuation = False
+            all_edited_files_in_turn: list[str] = []
+            edited_code_files_since_verify: list[str] = []
+            unresolved_syntax_warnings: dict[str, str] = {}
+            verification_commands_passed: list[str] = []
+            diff_reviewed_in_turn = False
+            verification_gate_count = 0
+            pending_verification_note: str | None = None
             pure_readonly_tools = {"list_dir", "find_files", "grep_search", "read_file", "file_outline", "inspect_image", "update_steps"}
 
             def _tool_signature(name: str, args: dict[str, Any]) -> tuple[str, str]:
@@ -738,6 +810,9 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                         "Continua exactamente desde la ultima palabra sin repetir lo ya escrito.]"
                     )
                     pending_length_continuation = False
+                if pending_verification_note:
+                    extra_ephemeral_notes.append(pending_verification_note)
+                    pending_verification_note = None
 
                 iter_tools = active_tools
                 if consultative_pause_active:
@@ -975,15 +1050,86 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                         length_continuations += 1
                         pending_length_continuation = True
                         continue
+
+                    # Compuerta de Auto-Verificacion (max 1 intercepcion por turno, solo Ejecutar/Orquestador)
+                    if (
+                        req.mode in ("execute", "orchestrator")
+                        and not consultative_pause_active
+                        and not cancel_ev.is_set()
+                        and verification_gate_count < 1
+                        and iteration < self.settings.max_iterations - 1
+                    ):
+                        if unresolved_syntax_warnings:
+                            warn_lines = "\n".join(
+                                f"- {fp}: {msg}" for fp, msg in list(unresolved_syntax_warnings.items())[:5]
+                            )
+                            pending_verification_note = (
+                                "[COMPUERTA DE VERIFICACION — ERRORES SINTACTICOS SIN RESOLVER: "
+                                "Quedaron advertencias `syntax_warning` pendientes en tus ediciones:\n"
+                                f"{warn_lines}\n"
+                                "Corrige estos errores con `edit_file` y verifica antes de cerrar tu respuesta final.]"
+                            )
+                            verification_gate_count += 1
+                            await emit_event(
+                                {
+                                    "type": "verification_gate",
+                                    "reason": "syntax_warning",
+                                    "files": list(unresolved_syntax_warnings.keys()),
+                                }
+                            )
+                            continue
+
+                        if edited_code_files_since_verify and not assistant_message_asked_question(assistant_msg):
+                            verify_hint = _detect_project_verification_hint(
+                                project_root,
+                                edited_code_files_since_verify,
+                            )
+                            if verify_hint:
+                                files_str = ", ".join(edited_code_files_since_verify[:6])
+                                review_tip = (
+                                    " Si lo consideras util, puedes lanzar tambien `run_subagent(role='Revisor de Diff', mode='review', ...)`."
+                                    if len(edited_code_files_since_verify) >= 2 and not diff_reviewed_in_turn
+                                    else ""
+                                )
+                                pending_verification_note = (
+                                    f"[COMPUERTA DE VERIFICACION: Modificaste codigo ({files_str}) sin ejecutar "
+                                    f"verificacion posterior tras tu ultima edicion. Ejecuta ahora {verify_hint} "
+                                    f"con `run_command` para comprobar que todo compila y pasa en verde (si falla, "
+                                    f"corrigelo antes de cerrar; si no es posible ejecutarlo, explica el motivo exacto).{review_tip}]"
+                                )
+                                verification_gate_count += 1
+                                await emit_event(
+                                    {
+                                        "type": "verification_gate",
+                                        "reason": "unverified_edits",
+                                        "files": list(edited_code_files_since_verify),
+                                        "hint": verify_hint,
+                                    }
+                                )
+                                continue
+
+                    verification_summary = {
+                        "edited_files": list(all_edited_files_in_turn),
+                        "verified": bool(verification_commands_passed) and not edited_code_files_since_verify,
+                        "verification_commands": list(verification_commands_passed),
+                        "reviewed": diff_reviewed_in_turn,
+                        "unresolved_syntax_warnings": dict(unresolved_syntax_warnings),
+                    }
                     await emit_event(
                         {
                             "type": "run_finished",
                             "reason": "completed",
                             "iterations": iteration,
                             "usage": usage,
+                            "verification": verification_summary,
                         }
                     )
-                    return {"status": "completed", "message": final_assistant, "iterations": iteration}
+                    return {
+                        "status": "completed",
+                        "message": final_assistant,
+                        "iterations": iteration,
+                        "verification": verification_summary,
+                    }
 
                 prepared_calls: list[dict[str, Any]] = []
                 abort_threshold = 2
@@ -1147,6 +1293,47 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                         had_productive_action = True
                         if fn_name in ("write_file", "edit_file", "ask_question"):
                             consecutive_cmd_failures = 0
+                        if fn_name in ("write_file", "edit_file", "delete_file"):
+                            try:
+                                file_out = json.loads(str(item.get("preset_output") or "{}"))
+                            except Exception:
+                                file_out = {}
+                            if isinstance(file_out, dict) and file_out.get("ok") and file_out.get("applied"):
+                                rp = str(file_out.get("rel_path") or item.get("args", {}).get("path") or "").strip()
+                                if rp:
+                                    if fn_name == "delete_file":
+                                        unresolved_syntax_warnings.pop(rp, None)
+                                        if rp in edited_code_files_since_verify:
+                                            edited_code_files_since_verify.remove(rp)
+                                    else:
+                                        if rp not in all_edited_files_in_turn:
+                                            all_edited_files_in_turn.append(rp)
+                                        if Path(rp).suffix.lower() in _VERIFIABLE_CODE_EXTENSIONS:
+                                            if rp not in edited_code_files_since_verify:
+                                                edited_code_files_since_verify.append(rp)
+                                        sw = file_out.get("syntax_warning")
+                                        if sw:
+                                            unresolved_syntax_warnings[rp] = str(sw)
+                                        else:
+                                            unresolved_syntax_warnings.pop(rp, None)
+                        elif fn_name == "run_subagent":
+                            try:
+                                sub_out = json.loads(str(item.get("preset_output") or "{}"))
+                            except Exception:
+                                sub_out = {}
+                            if isinstance(sub_out, dict) and sub_out.get("ok"):
+                                if sub_out.get("mode") == "review":
+                                    diff_reviewed_in_turn = True
+                                elif sub_out.get("mode") == "edit":
+                                    for touched in sub_out.get("files_touched") or []:
+                                        rp = str(touched).strip()
+                                        if not rp:
+                                            continue
+                                        if rp not in all_edited_files_in_turn:
+                                            all_edited_files_in_turn.append(rp)
+                                        if Path(rp).suffix.lower() in _VERIFIABLE_CODE_EXTENSIONS:
+                                            if rp not in edited_code_files_since_verify:
+                                                edited_code_files_since_verify.append(rp)
                         if fn_name == "ask_question":
                             try:
                                 ask_out = json.loads(str(item.get("preset_output") or "{}"))
@@ -1171,6 +1358,10 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                             cmd_out = {}
                         if cmd_out.get("ok") is True:
                             consecutive_cmd_failures = 0
+                            cmd_str = str(item.get("args", {}).get("command") or "")
+                            if _is_verification_command(cmd_str):
+                                edited_code_files_since_verify.clear()
+                                verification_commands_passed.append(cmd_str[:120])
                         elif isinstance(cmd_out, dict) and "ok" in cmd_out:
                             consecutive_cmd_failures += 1
 

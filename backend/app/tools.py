@@ -334,6 +334,11 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
 
 READONLY_TOOL_NAMES = {"list_dir", "find_files", "grep_search", "read_file", "file_outline", "inspect_image", "save_artifact", "update_steps", "ask_question"}
 PLAN_TOOLS_SCHEMA = [t for t in TOOLS_SCHEMA if t["function"]["name"] in READONLY_TOOL_NAMES]
+SUBAGENT_REVIEW_TOOLS_SCHEMA = [
+    t
+    for t in TOOLS_SCHEMA
+    if t["function"]["name"] in ("list_dir", "find_files", "grep_search", "read_file", "file_outline", "inspect_image")
+]
 SUBAGENT_EDIT_TOOLS_SCHEMA = [
     t
     for t in TOOLS_SCHEMA
@@ -345,15 +350,17 @@ RUN_SUBAGENT_TOOL: dict[str, Any] = {
     "function": {
         "name": "run_subagent",
         "description": (
-            "Delega una sub-tarea pesada a un subagente con contexto limpio e independiente. "
-            "En modo Ejecutar usalo SOLO con mode='readonly' para aislar exploracion extensa o diagnosticos largos (p. ej. scripts de video/logs); aplica tu mismo las ediciones finales. En modo Orquestador tambien admite mode='edit'."
+            "Delega una sub-tarea pesada o auditoria a un subagente con contexto limpio e independiente. "
+            "Admite mode='readonly' (aislar exploracion extensa), mode='review' (auditoria adversarial independiente "
+            "de los diffs aplicados en la sesion para detectar bugs, firmas rotas o regresiones; disponible en Ejecutar "
+            "y Orquestador) y mode='edit' (solo en modo Orquestador)."
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "role": {
                     "type": "string",
-                    "description": "Rol corto del subagente, ej. 'Explorador Backend' o 'Diagnostico Multimedia'.",
+                    "description": "Rol corto del subagente, ej. 'Explorador Backend' o 'Revisor de Diff'.",
                 },
                 "task": {
                     "type": "string",
@@ -361,8 +368,8 @@ RUN_SUBAGENT_TOOL: dict[str, Any] = {
                 },
                 "mode": {
                     "type": "string",
-                    "enum": ["readonly", "edit"],
-                    "description": "Usa 'readonly' para investigar/diagnosticar (unico permitido en Ejecutar) o 'edit' (solo en Orquestador).",
+                    "enum": ["readonly", "edit", "review"],
+                    "description": "Usa 'readonly' para investigar, 'review' para auditar adversarialmente los diffs aplicados, o 'edit' (solo en Orquestador).",
                 },
                 "max_steps": {
                     "type": "integer",
@@ -801,7 +808,11 @@ class ToolExecutor:
             _unified_diff, rel_path, original_content, new_content, is_delete=is_delete
         )
         additions, deletions = _diff_line_stats(diff_text)
-        syntax_warning = None if is_delete else _check_syntax_light(rel_path, new_content)
+        syntax_warning = (
+            None
+            if is_delete
+            else _check_syntax_light(rel_path, new_content, project_root=self.project_root)
+        )
         if self.diff_policy == "auto":
             if is_delete:
                 await asyncio.to_thread(target_path.unlink, missing_ok=True)

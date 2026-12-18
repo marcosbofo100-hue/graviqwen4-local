@@ -3793,3 +3793,139 @@ def test_prune_tool_output_content_preserves_metadata_and_skips_media() -> None:
 
     media_payload = json.dumps({"ok": True, "attachment_id": "att_123", "note": "B" * 3000})
     assert _prune_tool_output_content(media_payload) == media_payload
+
+
+def test_verification_gate_intercepts_unresolved_syntax_warning_once(tmp_path: Path) -> None:
+    """Si el modelo intenta cerrar con un syntax_warning sin corregir, la compuerta lo intercepta una vez y le exige arreglarlo."""
+
+    def tc(cid: str, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "id": cid,
+            "type": "function",
+            "function": {"name": name, "arguments": json.dumps(args)},
+        }
+
+    fake = FakeLlamaClient(
+        [
+            # 1) Edita broken.py dejando un NameError (UNDEFINED_VAR)
+            [{"type": "done", "result": StreamResult(tool_calls=[tc("e1", "write_file", {"path": "broken.py", "content": "def f():\n    return UNDEFINED_VAR\n"})])}],
+            # 2) Intenta cerrar prematuramente ignorando syntax_warning -> Verification Gate intercepta
+            [{"type": "done", "result": StreamResult(content="Listo, quedo resuelto.")}],
+            # 3) Tras la intercepcion, corrige el archivo
+            [{"type": "done", "result": StreamResult(tool_calls=[tc("e2", "edit_file", {"path": "broken.py", "target": "return UNDEFINED_VAR", "replacement": "return 42"})])}],
+            # 4) Cierra en limpio
+            [{"type": "done", "result": StreamResult(content="Corregido y validado sin errores sintacticos.")}],
+        ]
+    )
+    ws, app = make_test_app(tmp_path, fake)
+    with TestClient(app) as client:
+        proj = client.post("/api/projects", json={"root_path": str(ws)}).json()
+        sess = client.post(f"/api/projects/{proj['id']}/sessions", json={"mode": "execute"}).json()
+        resp = client.post(
+            f"/api/sessions/{sess['id']}/messages",
+            json={"content": "Crea broken.py"},
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["message"]["content"] == "Corregido y validado sin errores sintacticos."
+        assert body["verification"]["unresolved_syntax_warnings"] == {}
+        assert (ws / "broken.py").read_text(encoding="utf-8").strip().endswith("return 42")
+
+        # La llamada 3 (idx 2) recibio la nota efimera de la Compuerta de Verificacion
+        gate_msg = str(fake.calls[2]["messages"][-1].get("content") or "")
+        assert "COMPUERTA DE VERIFICACION" in gate_msg
+        assert "broken.py" in gate_msg
+
+
+def test_verification_gate_intercepts_unverified_edits_in_project_with_tests_once(tmp_path: Path) -> None:
+    """En proyectos con carpeta tests/, editar codigo e intentar cerrar sin verificar dispara la compuerta exactamente una vez."""
+
+    def tc(cid: str, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "id": cid,
+            "type": "function",
+            "function": {"name": name, "arguments": json.dumps(args)},
+        }
+
+    fake = FakeLlamaClient(
+        [
+            [{"type": "done", "result": StreamResult(tool_calls=[tc("e1", "edit_file", {"path": "calc.py", "target": "return a - b", "replacement": "return a + b"})])}],
+            # Intenta cerrar sin correr pruebas -> la compuerta intercepta 1 sola vez
+            [{"type": "done", "result": StreamResult(content="Cambio aplicado en calc.py.")}],
+            # Tras el aviso, aunque no corra comando adicional, no debe entrar en bucle infinito
+            [{"type": "done", "result": StreamResult(content="No hay entorno pytest activo aqui; cambio verificado manualmente.")}],
+        ]
+    )
+    ws, app = make_test_app(tmp_path, fake)
+    (ws / "tests").mkdir()
+    (ws / "calc.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+
+    with TestClient(app) as client:
+        proj = client.post("/api/projects", json={"root_path": str(ws)}).json()
+        sess = client.post(f"/api/projects/{proj['id']}/sessions", json={"mode": "execute"}).json()
+        resp = client.post(
+            f"/api/sessions/{sess['id']}/messages",
+            json={"content": "Corrige la suma en calc.py"},
+        )
+        assert resp.status_code == 200
+        assert len(fake.calls) == 3
+        gate_msg = str(fake.calls[2]["messages"][-1].get("content") or "")
+        assert "COMPUERTA DE VERIFICACION" in gate_msg
+        assert "calc.py" in gate_msg
+        assert "pytest" in gate_msg
+
+
+def test_adversarial_diff_reviewer_subagent_in_execute_mode_receives_diffs_and_high_effort(
+    tmp_path: Path,
+) -> None:
+    """run_subagent(mode='review') funciona en modo Ejecutar, inyecta los diffs reales, usa effort='high' y solo tools de lectura."""
+
+    def tc(cid: str, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "id": cid,
+            "type": "function",
+            "function": {"name": name, "arguments": json.dumps(args)},
+        }
+
+    fake = FakeLlamaClient(
+        [
+            # 1) Agente principal edita service.py
+            [{"type": "done", "result": StreamResult(tool_calls=[tc("e1", "edit_file", {"path": "service.py", "target": "return x", "replacement": "return x * 2"})])}],
+            # 2) Agente principal lanza subagente revisor adversarial
+            [{"type": "done", "result": StreamResult(tool_calls=[tc("r1", "run_subagent", {"role": "Revisor de Diff", "mode": "review", "task": "Audita el cambio en service.py"})])}],
+            # 3) Respuesta del subagente review (en contexto limpio con los diffs inyectados)
+            [{"type": "done", "result": StreamResult(content="VEREDICTO: APROBADO\nSin defectos reales detectados.")}],
+            # 4) Respuesta final del agente principal
+            [{"type": "done", "result": StreamResult(content="Cambio aplicado y auditado con veredicto APROBADO.")}],
+        ]
+    )
+    ws, app = make_test_app(tmp_path, fake)
+    (ws / "service.py").write_text("def double(x: int) -> int:\n    return x\n", encoding="utf-8")
+
+    with TestClient(app) as client:
+        proj = client.post("/api/projects", json={"root_path": str(ws)}).json()
+        sess = client.post(f"/api/projects/{proj['id']}/sessions", json={"mode": "execute"}).json()
+        resp = client.post(
+            f"/api/sessions/{sess['id']}/messages",
+            json={"content": "Duplica el retorno en service.py y auditalo", "reasoning_effort": "auto"},
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["message"]["content"] == "Cambio aplicado y auditado con veredicto APROBADO."
+        assert body["verification"]["reviewed"] is True
+
+        # Llamada 3 (idx 2) es la del subagente review
+        review_call = fake.calls[2]
+        assert review_call["reasoning_effort"] == "high"
+        assert review_call["session_id"] == f"{sess['id']}:review"
+        review_tool_names = {t["function"]["name"] for t in (review_call["tools"] or [])}
+        assert "edit_file" not in review_tool_names
+        assert "write_file" not in review_tool_names
+        assert "ask_question" not in review_tool_names
+        assert "read_file" in review_tool_names
+
+        review_prompt = str(review_call["messages"][1].get("content") or "")
+        assert "SUBAGENTE REVISOR DE DIFF" in review_prompt
+        assert "service.py" in review_prompt
+        assert "return x * 2" in review_prompt
+

@@ -280,8 +280,531 @@ def _find_undefined_python_names(tree: ast.Module) -> list[tuple[str, int]]:
     return sorted(found.items(), key=lambda x: x[1])
 
 
-def _check_syntax_light(rel_path: str, content: str) -> str | None:
-    """Validacion ligera (<10 ms) de sintaxis y nombres no definidos para .py y .json tras editar."""
+def _collect_top_level_python_exports(tree: ast.Module) -> set[str] | None:
+    """Recolecta simbolos definidos/exportados a nivel de modulo; None si es dinamico (import *, __getattr__)."""
+    exports: set[str] = set()
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if stmt.name == "__getattr__":
+                return None
+            exports.add(stmt.name)
+        elif isinstance(stmt, ast.Import):
+            for alias in stmt.names:
+                exports.add(alias.asname or alias.name.split(".")[0])
+        elif isinstance(stmt, ast.ImportFrom):
+            for alias in stmt.names:
+                if alias.name == "*":
+                    return None
+                exports.add(alias.asname or alias.name)
+        elif isinstance(stmt, ast.Assign):
+            for tgt in stmt.targets:
+                names: set[str] = set()
+                _collect_target_names(tgt, names)
+                for n in names:
+                    exports.add(n)
+                    if n == "__all__" and isinstance(stmt.value, (ast.List, ast.Tuple, ast.Set)):
+                        for elt in stmt.value.elts:
+                            if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                                exports.add(elt.value)
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            exports.add(stmt.target.id)
+        elif isinstance(stmt, (ast.If, ast.Try)):
+            # Recolectar definiciones condicionales a nivel de modulo (p. ej. try/except ImportError)
+            for sub in ast.walk(stmt):
+                if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    exports.add(sub.name)
+                elif isinstance(sub, ast.Import):
+                    for alias in sub.names:
+                        exports.add(alias.asname or alias.name.split(".")[0])
+                elif isinstance(sub, ast.ImportFrom):
+                    for alias in sub.names:
+                        if alias.name == "*":
+                            return None
+                        exports.add(alias.asname or alias.name)
+                elif isinstance(sub, ast.Assign):
+                    for tgt in sub.targets:
+                        _collect_target_names(tgt, exports)
+                elif isinstance(sub, ast.AnnAssign) and isinstance(sub.target, ast.Name):
+                    exports.add(sub.target.id)
+    return exports
+
+
+def _check_broken_local_python_imports(
+    tree: ast.Module,
+    rel_path: str,
+    project_root: Path | None,
+) -> str | None:
+    """Detecta imports relativos rotos o simbolos inexistentes en modulos locales del proyecto."""
+    if project_root is None:
+        return None
+    try:
+        file_dir = (project_root / rel_path).resolve().parent
+    except OSError:
+        return None
+    if not file_dir.exists():
+        return None
+
+    missing_mods: list[str] = []
+    missing_syms: list[str] = []
+    parsed_cache: dict[Path, set[str] | None] = {}
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.ImportFrom) or not node.level:
+            continue
+        base = file_dir
+        for _ in range(node.level - 1):
+            base = base.parent
+        if not base.exists():
+            continue
+
+        if node.module:
+            parts = node.module.split(".")
+            cand_py = base.joinpath(*parts).with_suffix(".py")
+            cand_pkg = base.joinpath(*parts) / "__init__.py"
+            target_file = cand_py if cand_py.is_file() else (cand_pkg if cand_pkg.is_file() else None)
+            if target_file is None:
+                dots = "." * node.level
+                missing_mods.append(f"`{dots}{node.module}` (L{node.lineno})")
+                continue
+        else:
+            cand_pkg = base / "__init__.py"
+            target_file = cand_pkg if cand_pkg.is_file() else None
+
+        if target_file is None:
+            continue
+        if target_file not in parsed_cache:
+            try:
+                src = _read_text_raw(target_file)
+                mod_tree = ast.parse(src, filename=str(target_file))
+                parsed_cache[target_file] = _collect_top_level_python_exports(mod_tree)
+            except (OSError, SyntaxError):
+                parsed_cache[target_file] = None
+        exports = parsed_cache[target_file]
+        if exports is None:
+            continue
+        for alias in node.names:
+            if alias.name == "*":
+                continue
+            if alias.name in exports:
+                continue
+            if target_file.name == "__init__.py":
+                sub_py = target_file.parent / f"{alias.name}.py"
+                sub_pkg = target_file.parent / alias.name / "__init__.py"
+                if sub_py.is_file() or sub_pkg.is_file():
+                    continue
+            mod_label = ("." * node.level) + (node.module or "")
+            missing_syms.append(f"`{alias.name}` de `{mod_label}` (L{node.lineno})")
+
+    parts_msg: list[str] = []
+    if missing_mods:
+        parts_msg.append(f"modulos relativos no encontrados: {', '.join(missing_mods[:5])}")
+    if missing_syms:
+        parts_msg.append(f"simbolos no exportados: {', '.join(missing_syms[:6])}")
+    if parts_msg:
+        return (
+            f"Imports locales rotos en '{rel_path}': {'; '.join(parts_msg)}. "
+            "Verifica las rutas o nombres exportados antes de continuar."
+        )
+    return None
+
+
+def _check_js_ts_syntax_light(rel_path: str, content: str) -> str | None:
+    """Valida balance lexico de delimitadores, comentarios y template literals en JS/TS/JSX/TSX."""
+    n = len(content)
+    i = 0
+    line = 1
+    in_line_comment = False
+    in_block_comment = False
+    block_start_line = 1
+    in_str: str | None = None
+    str_start_line = 1
+    # Stack de contexto: '{', '(', '[', '${' (expresion dentro de template) o '`' (template activo)
+    stack: list[tuple[str, int]] = []
+    in_template = False
+    last_sig_ch = ""
+
+    open_to_close = {"{": "}", "(": ")", "[": "]", "${": "}"}
+    close_to_open = {"}": "{", ")": "(", "]": "["}
+    regex_prev_chars = set("([{:;,=!&|?+-*%^~")
+
+    while i < n:
+        ch = content[i]
+        nxt = content[i + 1] if i + 1 < n else ""
+
+        if ch == "\n":
+            if in_str is not None:
+                return f"Cadena {in_str} sin cerrar en '{rel_path}' (L{str_start_line})."
+            in_line_comment = False
+            line += 1
+            i += 1
+            continue
+
+        if in_line_comment:
+            i += 1
+            continue
+
+        if in_block_comment:
+            if ch == "*" and nxt == "/":
+                in_block_comment = False
+                i += 2
+            else:
+                i += 1
+            continue
+
+        if in_str is not None:
+            if ch == "\\":
+                if nxt == "\n":
+                    line += 1
+                i += 2
+                continue
+            if ch == in_str:
+                in_str = None
+                last_sig_ch = '"'
+            i += 1
+            continue
+
+        if in_template:
+            if ch == "\\":
+                if nxt == "\n":
+                    line += 1
+                i += 2
+                continue
+            if ch == "`":
+                if stack and stack[-1][0] == "`":
+                    stack.pop()
+                in_template = False
+                last_sig_ch = "`"
+                i += 1
+                continue
+            if ch == "$" and nxt == "{":
+                stack.append(("${", line))
+                in_template = False
+                last_sig_ch = "{"
+                i += 2
+                continue
+            i += 1
+            continue
+
+        # Codigo normal
+        if ch == "/" and nxt == "/":
+            in_line_comment = True
+            i += 2
+            continue
+        if ch == "/" and nxt == "*":
+            in_block_comment = True
+            block_start_line = line
+            i += 2
+            continue
+        if ch == "/" and (not last_sig_ch or last_sig_ch in regex_prev_chars):
+            # Intentar consumir regex literal en la misma linea (conservador para no romper </div>)
+            j = i + 1
+            in_char_class = False
+            found_end = -1
+            while j < n and content[j] != "\n":
+                c2 = content[j]
+                if c2 == "\\":
+                    j += 2
+                    continue
+                if c2 == "[":
+                    in_char_class = True
+                elif c2 == "]":
+                    in_char_class = False
+                elif c2 == "/" and not in_char_class:
+                    found_end = j
+                    break
+                j += 1
+            if found_end != -1:
+                i = found_end + 1
+                while i < n and content[i].isalpha():
+                    i += 1
+                last_sig_ch = "/"
+                continue
+
+        if ch in ("'", '"'):
+            in_str = ch
+            str_start_line = line
+            i += 1
+            continue
+        if ch == "`":
+            stack.append(("`", line))
+            in_template = True
+            i += 1
+            continue
+
+        if ch in ("{", "(", "["):
+            stack.append((ch, line))
+            last_sig_ch = ch
+            i += 1
+            continue
+        if ch in ("}", ")", "]"):
+            if not stack:
+                return f"Delimitador '{ch}' sin apertura en '{rel_path}' (L{line})."
+            top_tok, top_line = stack[-1]
+            if ch == "}" and top_tok == "${":
+                stack.pop()
+                in_template = True
+                last_sig_ch = "}"
+                i += 1
+                continue
+            expected_open = close_to_open[ch]
+            if top_tok != expected_open:
+                exp_close = open_to_close.get(top_tok, top_tok)
+                return (
+                    f"Delimitador desbalanceado en '{rel_path}' (L{line}): "
+                    f"se encontro '{ch}' pero se esperaba '{exp_close}' (abierto en L{top_line})."
+                )
+            stack.pop()
+            last_sig_ch = ch
+            i += 1
+            continue
+
+        if not ch.isspace():
+            last_sig_ch = ch
+        i += 1
+
+    if in_block_comment:
+        return f"Comentario de bloque /* sin cerrar en '{rel_path}' (abierto en L{block_start_line})."
+    if in_str is not None:
+        return f"Cadena {in_str} sin cerrar en '{rel_path}' (abierta en L{str_start_line})."
+    if stack:
+        top_tok, top_line = stack[-1]
+        if top_tok == "`":
+            return f"Template literal (`) sin cerrar en '{rel_path}' (abierto en L{top_line})."
+        return f"Delimitador '{top_tok}' sin cerrar en '{rel_path}' (abierto en L{top_line})."
+    return None
+
+
+def _check_css_syntax_light(rel_path: str, content: str) -> str | None:
+    """Valida balance de llaves, parentesis, comentarios y cadenas en CSS/SCSS."""
+    n = len(content)
+    i = 0
+    line = 1
+    in_block_comment = False
+    block_start = 1
+    in_str: str | None = None
+    str_start = 1
+    stack: list[tuple[str, int]] = []
+    close_to_open = {"}": "{", ")": "("}
+    open_to_close = {"{": "}", "(": ")"}
+
+    while i < n:
+        ch = content[i]
+        nxt = content[i + 1] if i + 1 < n else ""
+        if ch == "\n":
+            line += 1
+            i += 1
+            continue
+        if in_block_comment:
+            if ch == "*" and nxt == "/":
+                in_block_comment = False
+                i += 2
+            else:
+                i += 1
+            continue
+        if in_str is not None:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == in_str:
+                in_str = None
+            i += 1
+            continue
+        if ch == "/" and nxt == "*":
+            in_block_comment = True
+            block_start = line
+            i += 2
+            continue
+        if ch == "/" and nxt == "/" and rel_path.lower().endswith(".scss"):
+            nl = content.find("\n", i + 2)
+            if nl == -1:
+                break
+            line += 1
+            i = nl + 1
+            continue
+        if ch in ("'", '"'):
+            in_str = ch
+            str_start = line
+            i += 1
+            continue
+        if ch in ("{", "("):
+            stack.append((ch, line))
+            i += 1
+            continue
+        if ch in ("}", ")"):
+            if not stack:
+                return f"Delimitador CSS '{ch}' sin apertura en '{rel_path}' (L{line})."
+            top_tok, top_line = stack[-1]
+            if top_tok != close_to_open[ch]:
+                return (
+                    f"Delimitador CSS desbalanceado en '{rel_path}' (L{line}): "
+                    f"se encontro '{ch}' pero se esperaba '{open_to_close[top_tok]}' (abierto en L{top_line})."
+                )
+            stack.pop()
+            i += 1
+            continue
+        i += 1
+
+    if in_block_comment:
+        return f"Comentario CSS /* sin cerrar en '{rel_path}' (abierto en L{block_start})."
+    if in_str is not None:
+        return f"Cadena CSS {in_str} sin cerrar en '{rel_path}' (abierta en L{str_start})."
+    if stack:
+        top_tok, top_line = stack[-1]
+        return f"Delimitador CSS '{top_tok}' sin cerrar en '{rel_path}' (abierto en L{top_line})."
+    return None
+
+
+def _check_ps1_syntax_light(rel_path: str, content: str) -> str | None:
+    """Valida balance de bloques, comentarios <# #>, here-strings y cadenas en PowerShell (.ps1/.psm1)."""
+    n = len(content)
+    i = 0
+    line = 1
+    in_line_comment = False
+    in_block_comment = False
+    block_start = 1
+    in_here: str | None = None  # "'" o '"'
+    here_start = 1
+    in_str: str | None = None
+    str_start = 1
+    stack: list[tuple[str, int]] = []
+    close_to_open = {"}": "{", ")": "(", "]": "["}
+    open_to_close = {"{": "}", "(": ")", "[": "]"}
+
+    while i < n:
+        ch = content[i]
+        nxt = content[i + 1] if i + 1 < n else ""
+
+        if in_here is not None:
+            # Cierre de here-string: inicio de linea con '@ o "@
+            at_bol = i == 0 or content[i - 1] == "\n"
+            if at_bol and ch == in_here and nxt == "@":
+                in_here = None
+                i += 2
+                continue
+            if ch == "\n":
+                line += 1
+            i += 1
+            continue
+
+        if ch == "\n":
+            in_line_comment = False
+            line += 1
+            i += 1
+            continue
+
+        if in_line_comment:
+            i += 1
+            continue
+
+        if in_block_comment:
+            if ch == "#" and nxt == ">":
+                in_block_comment = False
+                i += 2
+            else:
+                i += 1
+            continue
+
+        if in_str is not None:
+            if in_str == '"' and ch == "`":
+                if nxt == "\n":
+                    line += 1
+                i += 2
+                continue
+            if ch == in_str:
+                if nxt == in_str:
+                    i += 2
+                    continue
+                in_str = None
+            i += 1
+            continue
+
+        if ch == "<" and nxt == "#":
+            in_block_comment = True
+            block_start = line
+            i += 2
+            continue
+        if ch == "#":
+            in_line_comment = True
+            i += 1
+            continue
+        if ch == "@" and nxt in ("'", '"'):
+            # Here-string valido si le sigue fin de linea (con posibles espacios)
+            j = i + 2
+            while j < n and content[j] in (" ", "\t", "\r"):
+                j += 1
+            if j < n and content[j] == "\n":
+                in_here = nxt
+                here_start = line
+                line += 1
+                i = j + 1
+                continue
+        if ch in ("'", '"'):
+            in_str = ch
+            str_start = line
+            i += 1
+            continue
+        if ch in ("{", "(", "["):
+            stack.append((ch, line))
+            i += 1
+            continue
+        if ch in ("}", ")", "]"):
+            if not stack:
+                return f"Delimitador PowerShell '{ch}' sin apertura en '{rel_path}' (L{line})."
+            top_tok, top_line = stack[-1]
+            if top_tok != close_to_open[ch]:
+                return (
+                    f"Delimitador PowerShell desbalanceado en '{rel_path}' (L{line}): "
+                    f"se encontro '{ch}' pero se esperaba '{open_to_close[top_tok]}' (abierto en L{top_line})."
+                )
+            stack.pop()
+            i += 1
+            continue
+        i += 1
+
+    if in_block_comment:
+        return f"Comentario PowerShell <# sin cerrar en '{rel_path}' (abierto en L{block_start})."
+    if in_here is not None:
+        return f"Here-string PowerShell @{in_here} sin cerrar en '{rel_path}' (abierto en L{here_start})."
+    if in_str is not None:
+        return f"Cadena PowerShell {in_str} sin cerrar en '{rel_path}' (abierta en L{str_start})."
+    if stack:
+        top_tok, top_line = stack[-1]
+        return f"Delimitador PowerShell '{top_tok}' sin cerrar en '{rel_path}' (abierto en L{top_line})."
+    return None
+
+
+def _check_html_syntax_light(rel_path: str, content: str) -> str | None:
+    """Valida comentarios HTML y cierre de bloques criticos <script> y <style>."""
+    # Comprobar comentarios HTML sin cerrar
+    pos = 0
+    while True:
+        start = content.find("<!--", pos)
+        if start == -1:
+            break
+        end = content.find("-->", start + 4)
+        if end == -1:
+            ln = content.count("\n", 0, start) + 1
+            return f"Comentario HTML <!-- sin cerrar en '{rel_path}' (abierto en L{ln})."
+        pos = end + 3
+
+    cleaned = re.sub(r"<!--.*?-->", "", content, flags=re.DOTALL)
+    for tag in ("script", "style"):
+        opens = len(re.findall(rf"<{tag}\b[^>]*?(?<!/)>", cleaned, flags=re.IGNORECASE))
+        closes = len(re.findall(rf"</{tag}\s*>", cleaned, flags=re.IGNORECASE))
+        if opens != closes:
+            return (
+                f"Etiquetas <{tag}> desbalanceadas en '{rel_path}': "
+                f"{opens} apertura(s) vs {closes} cierre(s)."
+            )
+    return None
+
+
+def _check_syntax_light(
+    rel_path: str,
+    content: str,
+    project_root: Path | None = None,
+) -> str | None:
+    """Validacion ligera (<20 ms) de sintaxis y nombres/imports para .py, .json, .ts/.tsx/.js/.jsx, .css, .ps1 y .html."""
     lower = rel_path.lower()
     if lower.endswith(".py"):
         try:
@@ -296,11 +819,21 @@ def _check_syntax_light(rel_path: str, content: str) -> str | None:
                 f"Posibles nombres sin definir (NameError) en '{rel_path}': {sample}{extra}. "
                 "Verifica imports o definiciones faltantes antes de continuar."
             )
-    elif lower.endswith(".json"):
+        return _check_broken_local_python_imports(tree, rel_path, project_root)
+    if lower.endswith(".json"):
         try:
             json.loads(content)
         except json.JSONDecodeError as exc:
             return f"JSON invalido en L{exc.lineno}:C{exc.colno}: {exc.msg}"
+        return None
+    if lower.endswith((".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")):
+        return _check_js_ts_syntax_light(rel_path, content)
+    if lower.endswith((".css", ".scss")):
+        return _check_css_syntax_light(rel_path, content)
+    if lower.endswith((".ps1", ".psm1")):
+        return _check_ps1_syntax_light(rel_path, content)
+    if lower.endswith((".html", ".htm")):
+        return _check_html_syntax_light(rel_path, content)
     return None
 
 
