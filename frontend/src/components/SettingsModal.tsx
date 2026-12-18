@@ -1,5 +1,31 @@
-import { FileJson, Palette, Settings, X } from 'lucide-react';
-import type { CommandPolicy, DictationLanguage, ThemeName, UiSettings, WhisperModelName } from '../types';
+import { useEffect, useState } from 'react';
+import {
+  Check,
+  Copy,
+  FileJson,
+  Mic,
+  Palette,
+  Settings,
+  Shield,
+  ShieldCheck,
+  Sparkles,
+  Terminal,
+  Trash2,
+  Volume2,
+  X,
+  Zap,
+} from 'lucide-react';
+import { copyTextToClipboard } from './MarkdownView';
+import type {
+  AgentMode,
+  CommandPolicy,
+  DictationLanguage,
+  QualityProfile,
+  ReasoningEffort,
+  ThemeName,
+  UiSettings,
+  WhisperModelName,
+} from '../types';
 
 interface SettingsModalProps {
   open: boolean;
@@ -9,7 +35,14 @@ interface SettingsModalProps {
   onClose: () => void;
 }
 
-const THEMES: Array<{ id: ThemeName; name: string; desc: string; swatches: [string, string, string] }> = [
+type SettingsTabId = 'agent' | 'security' | 'appearance' | 'media';
+
+const THEMES: Array<{
+  id: ThemeName;
+  name: string;
+  desc: string;
+  swatches: [string, string, string];
+}> = [
   {
     id: 'antigravity',
     name: 'Antigravity',
@@ -19,22 +52,45 @@ const THEMES: Array<{ id: ThemeName; name: string; desc: string; swatches: [stri
   {
     id: 'midnight',
     name: 'Azul Noche',
-    desc: 'Azul marino profundo',
+    desc: 'Azul marino profundo de alto confort',
     swatches: ['#0b1120', '#0f172a', '#60a5fa'],
   },
   {
     id: 'monokai',
     name: 'Monokai Carbon',
-    desc: 'Carbono calido de alto contraste',
+    desc: 'Carbono cálido de alto contraste',
     swatches: ['#19181a', '#221f22', '#ffd866'],
   },
   {
     id: 'light',
     name: 'Claro',
-    desc: 'Superficie luminosa para dia',
+    desc: 'Superficie luminosa para día',
     swatches: ['#f1f5f9', '#ffffff', '#2563eb'],
   },
 ];
+
+function SettingSwitch({
+  checked,
+  onChange,
+  label,
+}: {
+  checked: boolean;
+  onChange: (next: boolean) => void;
+  label: string;
+}) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      aria-label={label}
+      className={`settings-switch ${checked ? 'is-on' : ''}`}
+      onClick={() => onChange(!checked)}
+    >
+      <span className="settings-switch-thumb" />
+    </button>
+  );
+}
 
 export function SettingsModal({
   open,
@@ -43,238 +99,508 @@ export function SettingsModal({
   onUpdateSettings,
   onClose,
 }: SettingsModalProps) {
+  const [activeTab, setActiveTab] = useState<SettingsTabId>('agent');
+  const [savedNotice, setSavedNotice] = useState(false);
+  const [copiedPath, setCopiedPath] = useState(false);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, onClose]);
+
   if (!open) return null;
 
+  const activeQuality: QualityProfile = settings.quality_profile ?? 'max_quality';
+  const prefixes = settings.allowed_command_prefixes ?? [];
+
+  async function applyUpdate(updates: Partial<UiSettings>) {
+    await onUpdateSettings(updates);
+    setSavedNotice(true);
+    window.setTimeout(() => setSavedNotice(false), 1600);
+  }
+
+  const navItems: Array<{
+    id: SettingsTabId;
+    label: string;
+    icon: typeof Shield;
+    badge?: string | number;
+  }> = [
+    {
+      id: 'agent',
+      label: 'Agente y Calidad',
+      icon: Sparkles,
+      badge: activeQuality === 'max_quality' ? 'Máx' : undefined,
+    },
+    {
+      id: 'security',
+      label: 'Seguridad y Comandos',
+      icon: Terminal,
+      badge: prefixes.length > 0 ? prefixes.length : undefined,
+    },
+    { id: 'appearance', label: 'Apariencia y Sonido', icon: Palette },
+    { id: 'media', label: 'Multimedia y Voz', icon: Mic },
+  ];
+
   return (
-    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Configuracion">
-      <div className="modal-card" style={{ maxWidth: '600px', maxHeight: '88vh', overflowY: 'auto' }}>
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-          <h2 style={{ margin: 0, fontSize: '16px', display: 'flex', alignItems: 'center', gap: '8px' }}>
-            <Settings size={17} style={{ color: 'var(--accent)' }} />
-            <span>Configuracion de GraviQwen 4</span>
-          </h2>
-          <button type="button" className="btn-secondary" onClick={onClose} aria-label="Cerrar">
-            <X size={14} />
-          </button>
-        </div>
-
-        <div className="settings-json-banner">
-          <FileJson size={14} style={{ color: 'var(--emerald)', flexShrink: 0 }} />
-          <div style={{ minWidth: 0 }}>
-            <div style={{ fontSize: '11.5px', color: 'var(--text-secondary)' }}>
-              Guardado automaticamente en JSON:
+    <div
+      className="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Configuración general"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div className="modal-card settings-modal-shell">
+        <div className="settings-modal-header">
+          <div className="settings-modal-title-group">
+            <span className="settings-modal-icon">
+              <Settings size={16} />
+            </span>
+            <div>
+              <h2 className="settings-modal-title">Configuración general</h2>
+              <p className="settings-modal-subtitle">
+                Preferencias persistentes del agente, calidad de resolución e interfaz local
+              </p>
             </div>
-            <div
-              style={{
-                fontFamily: 'var(--font-mono)',
-                fontSize: '11.5px',
-                color: 'var(--text-primary)',
-                wordBreak: 'break-all',
-              }}
+          </div>
+          <div className="settings-modal-header-right">
+            <span className={`settings-saved-pill ${savedNotice ? 'is-visible' : ''}`}>
+              <Check size={12} />
+              <span>Guardado</span>
+            </span>
+            <button
+              type="button"
+              className="btn-icon-subtle settings-close-btn"
+              onClick={onClose}
+              aria-label="Cerrar configuración"
+              title="Cerrar (Esc)"
             >
-              {settingsPath || 'config/ui_settings.json'}
-            </div>
+              <X size={16} />
+            </button>
           </div>
         </div>
 
-        <div className="settings-section">
-          <div className="settings-section-title">
-            <Palette size={13} />
-            <span>Tema visual</span>
-          </div>
-          <div className="theme-grid">
-            {THEMES.map((t) => {
-              const active = settings.theme === t.id;
+        <div className="settings-modal-body">
+          <nav className="settings-sidebar" aria-label="Secciones de configuración">
+            {navItems.map((item) => {
+              const Icon = item.icon;
+              const isActive = activeTab === item.id;
               return (
                 <button
-                  key={t.id}
+                  key={item.id}
                   type="button"
-                  className={`theme-card ${active ? 'active' : ''}`}
-                  onClick={() => void onUpdateSettings({ theme: t.id })}
+                  className={`settings-nav-item ${isActive ? 'active' : ''}`}
+                  onClick={() => setActiveTab(item.id)}
                 >
-                  <div className="theme-swatches">
-                    {t.swatches.map((hex, i) => (
-                      <span key={i} className="theme-swatch" style={{ background: hex }} />
-                    ))}
-                  </div>
-                  <div style={{ textAlign: 'left', minWidth: 0 }}>
-                    <div style={{ fontWeight: 600, fontSize: '12.5px', color: 'var(--text-primary)' }}>
-                      {t.name}
-                    </div>
-                    <div style={{ fontSize: '11px', color: 'var(--text-muted)' }}>{t.desc}</div>
-                  </div>
+                  <Icon size={14} className="settings-nav-icon" />
+                  <span className="settings-nav-label">{item.label}</span>
+                  {item.badge !== undefined && (
+                    <span className="settings-nav-badge">{item.badge}</span>
+                  )}
                 </button>
               );
             })}
-          </div>
-        </div>
+          </nav>
 
-        <div className="settings-section">
-          <div className="settings-section-title">Comportamiento del Agente</div>
-          <div className="settings-rows">
-            <label className="settings-row">
-              <div>
-                <div className="settings-row-label">Politica de cambios en archivos</div>
-                <div className="settings-row-desc">
-                  Estilo Antigravity aplica ediciones directo y permite Aceptar/Rechazar todo despues; solo los comandos piden confirmacion previa.
+          <div className="settings-content">
+            {activeTab === 'agent' && (
+              <div className="settings-panel">
+                <div className="settings-panel-head">
+                  <h3>Perfil de calidad y razonamiento</h3>
+                  <p>
+                    Controla el rigor con el que Qwen4 resuelve, verifica y audita tus cambios de
+                    código.
+                  </p>
                 </div>
-              </div>
-              <select
-                className="select-compact"
-                value={settings.diff_policy}
-                onChange={(e) =>
-                  void onUpdateSettings({ diff_policy: e.target.value as 'ask' | 'auto' })
-                }
-              >
-                <option value="auto">Aplicar y revisar todo (Antigravity)</option>
-                <option value="ask">Preguntar antes de editar</option>
-              </select>
-            </label>
 
-            <label className="settings-row">
-              <div>
-                <div className="settings-row-label">Politica de aprobacion de comandos</div>
-                <div className="settings-row-desc">
-                  Todo lo de dentro del proyecto se auto-ejecuta; solo pregunta para destructivos no versionados con git, cambios globales del sistema (servicios, registro) o rutas externas.
+                <div className="settings-quality-grid" role="radiogroup" aria-label="Perfil de calidad">
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={activeQuality === 'max_quality'}
+                    className={`settings-quality-card is-max-card ${
+                      activeQuality === 'max_quality' ? 'active' : ''
+                    }`}
+                    onClick={() => void applyUpdate({ quality_profile: 'max_quality' })}
+                  >
+                    <div className="settings-quality-card-top">
+                      <span className="settings-quality-title">
+                        <ShieldCheck size={15} />
+                        <span>Máxima calidad</span>
+                      </span>
+                      <span className="settings-quality-badge recommended">Recomendado</span>
+                    </div>
+                    <p className="settings-quality-desc">
+                      Ideal con Basalt (~300 tok/s). Prioriza resultados sin bugs aunque sume ~5–10 s
+                      al editar código.
+                    </p>
+                    <ul className="settings-quality-list">
+                      <li>Razonamiento High automático en modo Auto</li>
+                      <li>Compuerta de verificación (tests / build) antes de cerrar</li>
+                      <li>Auditoría adversarial automática de diffs en contexto limpio</li>
+                    </ul>
+                  </button>
+
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={activeQuality === 'standard'}
+                    className={`settings-quality-card ${
+                      activeQuality === 'standard' ? 'active' : ''
+                    }`}
+                    onClick={() => void applyUpdate({ quality_profile: 'standard' })}
+                  >
+                    <div className="settings-quality-card-top">
+                      <span className="settings-quality-title">
+                        <Zap size={15} />
+                        <span>Estándar</span>
+                      </span>
+                      <span className="settings-quality-badge">Más ágil</span>
+                    </div>
+                    <p className="settings-quality-desc">
+                      Recomendado para micro-ajustes rápidos o cuando usas llama-server a menor
+                      velocidad.
+                    </p>
+                    <ul className="settings-quality-list">
+                      <li>Auto alterna entre Low (rápido) y High (complejo)</li>
+                      <li>Mantiene validación sintáctica y compuerta de tests</li>
+                      <li>Auditoría adversarial solo cuando se invoque manualmente</li>
+                    </ul>
+                  </button>
                 </div>
-              </div>
-              <select
-                className="select-compact"
-                value={settings.command_policy ?? 'smart'}
-                onChange={(e) => {
-                  const next = e.target.value as CommandPolicy;
-                  void onUpdateSettings({
-                    command_policy: next,
-                    auto_approve_readonly_cmds: true,
-                  });
-                }}
-              >
-                <option value="smart">Inteligente (Estilo Antigravity)</option>
-                <option value="strict">Estricto (solo lectura basica)</option>
-                <option value="workspace_auto">Auto en proyecto (solo destructivos/externos)</option>
-              </select>
-            </label>
 
-            {(settings.allowed_command_prefixes?.length ?? 0) > 0 && (
-              <div className="settings-row" style={{ flexDirection: 'column', alignItems: 'stretch', gap: '6px' }}>
-                <div className="settings-row-label">Prefijos de comandos permitidos siempre</div>
-                <div className="allowed-prefixes-list">
-                  {settings.allowed_command_prefixes.map((pref) => (
-                    <span key={pref} className="allowed-prefix-chip">
-                      <code>{pref}</code>
-                      <button
-                        type="button"
-                        className="btn-icon-subtle"
-                        title={`Revocar permiso para "${pref}"`}
-                        onClick={() =>
-                          void onUpdateSettings({
-                            allowed_command_prefixes: settings.allowed_command_prefixes.filter(
-                              (item) => item !== pref,
-                            ),
-                          })
-                        }
-                      >
-                        <X size={11} />
-                      </button>
-                    </span>
-                  ))}
+                <div className="settings-rows">
+                  <div className="settings-row">
+                    <div className="settings-row-info">
+                      <div className="settings-row-label">Modo de trabajo predeterminado</div>
+                      <div className="settings-row-desc">
+                        Define si nuevas sesiones inician en Ejecución directa, Orquestador con
+                        subagentes o Planificación solo lectura.
+                      </div>
+                    </div>
+                    <select
+                      className="select-compact settings-select"
+                      value={settings.mode}
+                      onChange={(e) => void applyUpdate({ mode: e.target.value as AgentMode })}
+                    >
+                      <option value="execute">Ejecutar (directo)</option>
+                      <option value="orchestrator">Orquestador (subagentes)</option>
+                      <option value="plan">Plan (solo lectura)</option>
+                    </select>
+                  </div>
+
+                  <div className="settings-row">
+                    <div className="settings-row-info">
+                      <div className="settings-row-label">Nivel de pensamiento por defecto</div>
+                      <div className="settings-row-desc">
+                        En Auto el sistema mantiene afinidad KV-cache; con Máxima calidad activo,
+                        Auto eleva a High automáticamente.
+                      </div>
+                    </div>
+                    <select
+                      className="select-compact settings-select"
+                      value={settings.reasoning_effort}
+                      onChange={(e) =>
+                        void applyUpdate({ reasoning_effort: e.target.value as ReasoningEffort })
+                      }
+                    >
+                      <option value="auto">Auto (inteligente)</option>
+                      <option value="high">High (profundo)</option>
+                      <option value="xhigh">XHigh (máximo)</option>
+                      <option value="low">Low (ligero)</option>
+                      <option value="off">Off (sin razonamiento)</option>
+                    </select>
+                  </div>
                 </div>
               </div>
             )}
 
-            <label className="settings-row">
-              <div>
-                <div className="settings-row-label">Avisos sonoros</div>
-                <div className="settings-row-desc">
-                  Reproduce un tono sutil cuando el agente termina o requiere aprobacion.
+            {activeTab === 'security' && (
+              <div className="settings-panel">
+                <div className="settings-panel-head">
+                  <h3>Seguridad, archivos y terminal</h3>
+                  <p>
+                    Configura cuándo el agente puede aplicar diffs o ejecutar comandos en PowerShell
+                    sin confirmación manual.
+                  </p>
+                </div>
+
+                <div className="settings-rows">
+                  <div className="settings-row">
+                    <div className="settings-row-info">
+                      <div className="settings-row-label">Política de cambios en archivos</div>
+                      <div className="settings-row-desc">
+                        Estilo Antigravity aplica ediciones directo y permite Aceptar/Rechazar todo
+                        después con respaldo reversible.
+                      </div>
+                    </div>
+                    <select
+                      className="select-compact settings-select"
+                      value={settings.diff_policy}
+                      onChange={(e) =>
+                        void applyUpdate({ diff_policy: e.target.value as 'ask' | 'auto' })
+                      }
+                    >
+                      <option value="auto">Aplicar y revisar todo (Antigravity)</option>
+                      <option value="ask">Preguntar antes de editar</option>
+                    </select>
+                  </div>
+
+                  <div className="settings-row">
+                    <div className="settings-row-info">
+                      <div className="settings-row-label">Política de aprobación de comandos</div>
+                      <div className="settings-row-desc">
+                        Auto-ejecuta inspección y tests dentro del proyecto; pide confirmación en
+                        acciones destructivas, externas o cambios del sistema.
+                      </div>
+                    </div>
+                    <select
+                      className="select-compact settings-select"
+                      value={settings.command_policy ?? 'smart'}
+                      onChange={(e) => {
+                        const next = e.target.value as CommandPolicy;
+                        void applyUpdate({
+                          command_policy: next,
+                          auto_approve_readonly_cmds: true,
+                        });
+                      }}
+                    >
+                      <option value="smart">Inteligente (Estilo Antigravity)</option>
+                      <option value="strict">Estricto (solo lectura básica)</option>
+                      <option value="workspace_auto">Auto en proyecto (solo destructivos/externos)</option>
+                    </select>
+                  </div>
+
+                  <div className="settings-row settings-row-col">
+                    <div className="settings-row-col-head">
+                      <div>
+                        <div className="settings-row-label">
+                          Prefijos de comandos permitidos siempre ({prefixes.length})
+                        </div>
+                        <div className="settings-row-desc">
+                          Comandos aprobados permanentemente desde las tarjetas de autorización.
+                        </div>
+                      </div>
+                      {prefixes.length > 1 && (
+                        <button
+                          type="button"
+                          className="settings-clear-btn"
+                          onClick={() => void applyUpdate({ allowed_command_prefixes: [] })}
+                          title="Revocar todos los prefijos guardados"
+                        >
+                          <Trash2 size={12} />
+                          <span>Limpiar todos</span>
+                        </button>
+                      )}
+                    </div>
+                    {prefixes.length === 0 ? (
+                      <div className="settings-empty-inline">
+                        No hay prefijos personalizados guardados todavía.
+                      </div>
+                    ) : (
+                      <div className="allowed-prefixes-list">
+                        {prefixes.map((pref) => (
+                          <span key={pref} className="allowed-prefix-chip">
+                            <code>{pref}</code>
+                            <button
+                              type="button"
+                              className="btn-icon-subtle"
+                              title={`Revocar permiso para "${pref}"`}
+                              onClick={() =>
+                                void applyUpdate({
+                                  allowed_command_prefixes: prefixes.filter(
+                                    (item) => item !== pref,
+                                  ),
+                                })
+                              }
+                            >
+                              <X size={11} />
+                            </button>
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
                 </div>
               </div>
-              <input
-                type="checkbox"
-                checked={settings.sound_enabled}
-                onChange={(e) => void onUpdateSettings({ sound_enabled: e.target.checked })}
-              />
-            </label>
+            )}
+
+            {activeTab === 'appearance' && (
+              <div className="settings-panel">
+                <div className="settings-panel-head">
+                  <h3>Tema visual y retroalimentación</h3>
+                  <p>Personaliza la paleta del IDE y los avisos discretos al completar turnos.</p>
+                </div>
+
+                <div className="theme-grid">
+                  {THEMES.map((t) => {
+                    const active = settings.theme === t.id;
+                    return (
+                      <button
+                        key={t.id}
+                        type="button"
+                        className={`theme-card ${active ? 'active' : ''}`}
+                        onClick={() => void applyUpdate({ theme: t.id })}
+                      >
+                        <div className="theme-swatches">
+                          {t.swatches.map((hex, i) => (
+                            <span key={i} className="theme-swatch" style={{ background: hex }} />
+                          ))}
+                        </div>
+                        <div className="theme-card-meta">
+                          <div className="theme-card-name">
+                            <span>{t.name}</span>
+                            {active && <Check size={13} className="theme-card-check" />}
+                          </div>
+                          <div className="theme-card-desc">{t.desc}</div>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="settings-rows">
+                  <div className="settings-row">
+                    <div className="settings-row-info">
+                      <div className="settings-row-label settings-label-with-icon">
+                        <Volume2 size={13} />
+                        <span>Avisos sonoros</span>
+                      </div>
+                      <div className="settings-row-desc">
+                        Reproduce un tono sutil cuando el agente termina un turno o requiere tu
+                        aprobación.
+                      </div>
+                    </div>
+                    <SettingSwitch
+                      checked={settings.sound_enabled}
+                      label="Activar avisos sonoros"
+                      onChange={(next) => void applyUpdate({ sound_enabled: next })}
+                    />
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {activeTab === 'media' && (
+              <div className="settings-panel">
+                <div className="settings-panel-head">
+                  <h3>Visión, imágenes y dictado local</h3>
+                  <p>
+                    Ajusta la resolución enviada al modelo multimodal y el motor Whisper en CPU para
+                    dictado por voz.
+                  </p>
+                </div>
+
+                <div className="settings-rows">
+                  <div className="settings-row">
+                    <div className="settings-row-info">
+                      <div className="settings-row-label">Resolución original en imágenes</div>
+                      <div className="settings-row-desc">
+                        Desactiva el redimensionado automático a 1280 px (mayor nitidez, pero
+                        consume más tokens de visión).
+                      </div>
+                    </div>
+                    <SettingSwitch
+                      checked={settings.keep_original_image}
+                      label="Mantener resolución original en imágenes"
+                      onChange={(next) => void applyUpdate({ keep_original_image: next })}
+                    />
+                  </div>
+
+                  <div className="settings-row">
+                    <div className="settings-row-info">
+                      <div className="settings-row-label">Idioma principal de dictado</div>
+                      <div className="settings-row-desc">
+                        Usado por faster-whisper en local al transcribir tu micrófono.
+                      </div>
+                    </div>
+                    <select
+                      className="select-compact settings-select"
+                      value={settings.dictation_language}
+                      onChange={(e) =>
+                        void applyUpdate({
+                          dictation_language: e.target.value as DictationLanguage,
+                        })
+                      }
+                    >
+                      <option value="es">Español (es)</option>
+                      <option value="en">Inglés (en)</option>
+                      <option value="auto">Detección automática</option>
+                    </select>
+                  </div>
+
+                  <div className="settings-row">
+                    <div className="settings-row-info">
+                      <div className="settings-row-label">Modelo local de voz (Whisper)</div>
+                      <div className="settings-row-desc">
+                        Mayor tamaño mejora precisión literal en español y términos técnicos a costa
+                        de más RAM.
+                      </div>
+                    </div>
+                    <select
+                      className="select-compact settings-select"
+                      value={settings.whisper_model}
+                      onChange={(e) =>
+                        void applyUpdate({
+                          whisper_model: e.target.value as WhisperModelName,
+                        })
+                      }
+                    >
+                      <option value="small">small (rápido, ~400 MB)</option>
+                      <option value="medium">medium (preciso, ~1 GB)</option>
+                      <option value="large-v3-turbo">large-v3-turbo (máxima calidad, ~1.6 GB)</option>
+                    </select>
+                  </div>
+
+                  <div className="settings-row">
+                    <div className="settings-row-info">
+                      <div className="settings-row-label">Pulir dictado con Qwen4</div>
+                      <div className="settings-row-desc">
+                        Al detener el micrófono, Qwen4 corrige puntuación, muletillas y nombres
+                        técnicos automáticamente.
+                      </div>
+                    </div>
+                    <SettingSwitch
+                      checked={settings.auto_refine_voice}
+                      label="Pulir dictado con Qwen4"
+                      onChange={(next) => void applyUpdate({ auto_refine_voice: next })}
+                    />
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
         </div>
 
-        <div className="settings-section">
-          <div className="settings-section-title">Multimedia y Dictado de Voz</div>
-          <div className="settings-rows">
-            <label className="settings-row">
-              <div>
-                <div className="settings-row-label">Resolucion original en imagenes</div>
-                <div className="settings-row-desc">
-                  Desactiva el redimensionado automatico a 1280 px (consume mas tokens de vision).
-                </div>
-              </div>
-              <input
-                type="checkbox"
-                checked={settings.keep_original_image}
-                onChange={(e) =>
-                  void onUpdateSettings({ keep_original_image: e.target.checked })
+        <div className="settings-modal-footer">
+          <div className="settings-footer-path">
+            <FileJson size={13} style={{ color: 'var(--emerald)', flexShrink: 0 }} />
+            <code title={settingsPath || 'config/ui_settings.json'}>
+              {settingsPath || 'config/ui_settings.json'}
+            </code>
+            <button
+              type="button"
+              className="btn-icon-subtle"
+              title="Copiar ruta del archivo de configuración"
+              onClick={async () => {
+                const ok = await copyTextToClipboard(settingsPath || 'config/ui_settings.json');
+                if (ok) {
+                  setCopiedPath(true);
+                  window.setTimeout(() => setCopiedPath(false), 1500);
                 }
-              />
-            </label>
-
-            <label className="settings-row">
-              <div>
-                <div className="settings-row-label">Idioma principal de dictado</div>
-                <div className="settings-row-desc">
-                  Usado por faster-whisper en local al transcribir tu microfono.
-                </div>
-              </div>
-              <select
-                className="select-compact"
-                value={settings.dictation_language}
-                onChange={(e) =>
-                  void onUpdateSettings({
-                    dictation_language: e.target.value as DictationLanguage,
-                  })
-                }
-              >
-                <option value="es">Espanol (es)</option>
-                <option value="en">Ingles (en)</option>
-                <option value="auto">Deteccion automatica</option>
-              </select>
-            </label>
-
-            <label className="settings-row">
-              <div>
-                <div className="settings-row-label">Modelo local de voz (Whisper)</div>
-                <div className="settings-row-desc">
-                  Mayor tamano mejora precision literal en espanol/codigo a costa de mas RAM y tiempo.
-                </div>
-              </div>
-              <select
-                className="select-compact"
-                value={settings.whisper_model}
-                onChange={(e) =>
-                  void onUpdateSettings({
-                    whisper_model: e.target.value as WhisperModelName,
-                  })
-                }
-              >
-                <option value="small">small (rapido, ~400 MB)</option>
-                <option value="medium">medium (preciso, ~1 GB)</option>
-                <option value="large-v3-turbo">large-v3-turbo (maxima calidad, ~1.6 GB)</option>
-              </select>
-            </label>
-
-            <label className="settings-row">
-              <div>
-                <div className="settings-row-label">Pulir dictado con Qwen4</div>
-                <div className="settings-row-desc">
-                  Al detener el microfono, Qwen4 corrige puntuacion, muletillas y nombres tecnicos.
-                </div>
-              </div>
-              <input
-                type="checkbox"
-                checked={settings.auto_refine_voice}
-                onChange={(e) => void onUpdateSettings({ auto_refine_voice: e.target.checked })}
-              />
-            </label>
+              }}
+            >
+              {copiedPath ? <Check size={12} style={{ color: 'var(--emerald)' }} /> : <Copy size={12} />}
+            </button>
           </div>
+          <button type="button" className="btn-secondary settings-done-btn" onClick={onClose}>
+            Listo
+          </button>
         </div>
       </div>
     </div>

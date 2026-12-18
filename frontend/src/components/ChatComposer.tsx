@@ -97,7 +97,7 @@ export const ChatComposer = memo(function ChatComposer({
   onChangeMode,
   reasoningEffort,
   onChangeReasoningEffort,
-  qualityProfile = 'standard',
+  qualityProfile = 'max_quality',
   onChangeQualityProfile,
   localModels,
   basaltPacks = [],

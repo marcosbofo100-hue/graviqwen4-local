@@ -860,7 +860,7 @@ export const ChatPane = memo(function ChatPane({
   onHandoffSession,
   handoffBusy = false,
   lastVerificationSummary = null,
-  qualityProfile = 'standard',
+  qualityProfile = 'max_quality',
   onChangeQualityProfile,
   mode,
   onChangeMode,

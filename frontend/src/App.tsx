@@ -74,7 +74,7 @@ const DEFAULT_UI_SETTINGS: UiSettings = {
   theme: 'antigravity',
   mode: 'execute',
   reasoning_effort: 'auto',
-  quality_profile: 'standard',
+  quality_profile: 'max_quality',
   diff_policy: 'auto',
   auto_approve_readonly_cmds: true,
   command_policy: 'smart',
@@ -120,7 +120,7 @@ export function App() {
 
   const [mode, setMode] = useState<AgentMode>('execute');
   const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffort>('auto');
-  const [qualityProfile, setQualityProfile] = useState<QualityProfile>('standard');
+  const [qualityProfile, setQualityProfile] = useState<QualityProfile>('max_quality');
   const [handoffBusy, setHandoffBusy] = useState(false);
   const [lastVerificationBySession, setLastVerificationBySession] = useState<
     Record<string, TurnVerificationSummary>
@@ -311,6 +311,9 @@ export function App() {
 
   const persistUiSettings = useCallback(async (updates: Partial<UiSettings>) => {
     setUiSettings((prev) => ({ ...prev, ...updates }));
+    if (updates.mode) setMode(updates.mode);
+    if (updates.reasoning_effort) setReasoningEffort(updates.reasoning_effort);
+    if (updates.quality_profile) setQualityProfile(updates.quality_profile);
     try {
       const res = await api.updateSettings(updates);
       setUiSettings(res.settings);
