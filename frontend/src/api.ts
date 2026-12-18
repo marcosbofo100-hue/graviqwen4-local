@@ -2,6 +2,7 @@ import type {
   AgentMode,
   Attachment,
   BasaltPackInfo,
+  BasaltUpdateJob,
   CommandApproval,
   DecisionType,
   DiffProposal,
@@ -85,6 +86,18 @@ export const api = {
 
   getSystemUpdates: (force = false) =>
     request<UpdatesRadarPayload>(`/api/system/updates?force=${force ? 'true' : 'false'}`),
+
+  startBasaltUpdate: () =>
+    request<{ ok: boolean; job: BasaltUpdateJob }>('/api/system/basalt/update', { method: 'POST' }),
+
+  getBasaltUpdateStatus: () =>
+    request<{ job: BasaltUpdateJob | null }>('/api/system/basalt/update'),
+
+  cancelBasaltUpdate: (jobId: string) =>
+    request<{ ok: boolean }>(`/api/system/basalt/update/${jobId}/cancel`, { method: 'POST' }),
+
+  deleteBasaltPrevious: (jobId: string) =>
+    request<{ ok: boolean; deleted: string }>(`/api/system/basalt/update/${jobId}/delete-previous`, { method: 'POST' }),
 
   listModels: () =>
     request<{

@@ -24,6 +24,7 @@ from ..models import (
     ModelInstallIn,
     UiSettingsIn,
 )
+from ..basalt_updater import BasaltUpdater
 from ..telemetry import collect_telemetry
 from ..updates_radar import get_updates_radar
 from .deps import AppState
@@ -300,6 +301,41 @@ def register(app: FastAPI, st: AppState) -> None:
             models_dir=cfg.models_dir,
             force=force,
         )
+
+    # --- Actualizacion de Basalt desde GitHub Releases ---
+    basalt_updater = BasaltUpdater(repo_root=cfg.repo_root)
+
+    @app.get("/api/system/basalt/update")
+    def basalt_update_status() -> dict[str, Any]:
+        """Ultimo job de actualizacion de Basalt (en curso o ya terminado)."""
+        job = basalt_updater.last_job
+        return {"job": job.to_dict() if job else None}
+
+    @app.post("/api/system/basalt/update")
+    async def basalt_update_start() -> dict[str, Any]:
+        """Descarga e instala el ultimo release de Basalt desde GitHub."""
+        try:
+            job = basalt_updater.start_update()
+            return {"ok": True, "job": job.to_dict()}
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post("/api/system/basalt/update/{job_id}/cancel")
+    def basalt_update_cancel(job_id: str) -> dict[str, Any]:
+        if not basalt_updater.cancel_update(job_id):
+            raise HTTPException(status_code=404, detail="Job de actualizacion no encontrado")
+        return {"ok": True}
+
+    @app.post("/api/system/basalt/update/{job_id}/delete-previous")
+    def basalt_update_delete_previous(job_id: str) -> dict[str, Any]:
+        """Borra la carpeta de la version anterior de Basalt (decision del usuario)."""
+        try:
+            deleted = basalt_updater.delete_previous(job_id)
+            return {"ok": True, "deleted": deleted}
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/system/cleanup")
     def cleanup_system(vacuum: bool = True) -> dict[str, Any]:

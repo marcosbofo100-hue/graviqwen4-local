@@ -14,9 +14,11 @@ import {
   X,
   Zap,
 } from 'lucide-react';
+import type { LucideIcon } from 'lucide-react';
 import { api } from '../api';
 import type {
   BasaltPackInfo,
+  BasaltUpdateJob,
   HfCatalogItem,
   HfInspectResult,
   HfSearchResult,
@@ -71,6 +73,90 @@ export function ModelManagerModal({
   const [radar, setRadar] = useState<UpdatesRadarPayload | null>(null);
   const [radarLoading, setRadarLoading] = useState(false);
   const [radarOnlyCompatible, setRadarOnlyCompatible] = useState(true);
+  const [basaltUpdateJob, setBasaltUpdateJob] = useState<BasaltUpdateJob | null>(null);
+  const [basaltUpdateStarting, setBasaltUpdateStarting] = useState(false);
+
+  const basaltUpdateActive =
+    !!basaltUpdateJob && ['queued', 'downloading', 'extracting'].includes(basaltUpdateJob.status);
+
+  type ManagerTab = 'motor' | 'actualizaciones' | 'gguf' | 'buscar';
+  const [tab, setTab] = useState<ManagerTab>('motor');
+  const tabs: { id: ManagerTab; label: string; icon: LucideIcon; badge?: string | number }[] = [
+    { id: 'motor', label: 'Motor activo', icon: Zap, badge: isBasaltActive ? 'Activo' : undefined },
+    { id: 'actualizaciones', label: 'Actualizaciones', icon: Sparkles, badge: radar?.summary.has_alert ? '!' : undefined },
+    { id: 'gguf', label: 'Modelos GGUF', icon: HardDrive, badge: localModels.length || undefined },
+    { id: 'buscar', label: 'Buscar en HF', icon: Search },
+  ];
+
+  // Cierra con Escape, igual que el modal de configuracion.
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isOpen, onClose]);
+
+  // Recupera un job de actualizacion de Basalt ya en curso al abrir el modal.
+  useEffect(() => {
+    if (!isOpen) return;
+    void api
+      .getBasaltUpdateStatus()
+      .then((res) => setBasaltUpdateJob(res.job))
+      .catch(() => undefined);
+  }, [isOpen]);
+
+  // Sondeo del progreso mientras el job este activo.
+  useEffect(() => {
+    if (!basaltUpdateActive || !basaltUpdateJob) return;
+    const timer = setInterval(() => {
+      void api
+        .getBasaltUpdateStatus()
+        .then((res) => {
+          if (res.job) setBasaltUpdateJob(res.job);
+        })
+        .catch(() => undefined);
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [basaltUpdateActive, basaltUpdateJob?.job_id]);
+
+  const [basaltPrevDeleting, setBasaltPrevDeleting] = useState(false);
+
+  async function deleteBasaltPrevious() {
+    if (!basaltUpdateJob) return;
+    setBasaltPrevDeleting(true);
+    try {
+      await api.deleteBasaltPrevious(basaltUpdateJob.job_id);
+      setBasaltUpdateJob((prev) => (prev ? { ...prev, previous_dir: null } : prev));
+    } catch (err) {
+      onReportError(err instanceof Error ? err.message : 'No se pudo borrar la version anterior de Basalt.');
+    } finally {
+      setBasaltPrevDeleting(false);
+    }
+  }
+
+  async function cancelBasaltUpdate() {
+    if (!basaltUpdateJob) return;
+    try {
+      await api.cancelBasaltUpdate(basaltUpdateJob.job_id);
+      setBasaltUpdateJob((prev) => (prev ? { ...prev, status: 'cancelled' } : prev));
+    } catch (err) {
+      onReportError(err instanceof Error ? err.message : 'No se pudo cancelar la actualizacion de Basalt.');
+    }
+  }
+
+  async function startBasaltUpdate() {
+    setBasaltUpdateStarting(true);
+    try {
+      const res = await api.startBasaltUpdate();
+      setBasaltUpdateJob(res.job);
+    } catch (err) {
+      onReportError(err instanceof Error ? err.message : 'No se pudo iniciar la actualizacion de Basalt.');
+    } finally {
+      setBasaltUpdateStarting(false);
+    }
+  }
 
   async function loadRadar(force = false) {
     setRadarLoading(true);
@@ -189,18 +275,47 @@ export function ModelManagerModal({
 
   return (
     <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Gestor de modelos locales">
-      <div className="modal-card" style={{ maxWidth: '680px', maxHeight: '86vh', display: 'flex', flexDirection: 'column' }}>
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '12px' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-            <Cpu size={17} style={{ color: 'var(--accent)' }} />
-            <h3 style={{ margin: 0, fontSize: '15px' }}>Motores y modelos locales</h3>
+      <div className="modal-card settings-modal-shell">
+        <div className="settings-modal-header">
+          <div className="settings-modal-title-group">
+            <span className="settings-modal-icon">
+              <Cpu size={16} />
+            </span>
+            <div>
+              <h3 className="settings-modal-title">Motores y modelos locales</h3>
+              <p className="settings-modal-subtitle">Basalt · llama-server · Hugging Face</p>
+            </div>
           </div>
-          <button type="button" className="btn-icon-subtle" onClick={onClose} aria-label="Cerrar">
-            <X size={16} />
-          </button>
+          <div className="settings-modal-header-right">
+            <button type="button" className="btn-icon-subtle settings-close-btn" onClick={onClose} aria-label="Cerrar">
+              <X size={16} />
+            </button>
+          </div>
         </div>
 
-        <div style={{ overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '14px', paddingRight: '2px' }}>
+        <div className="settings-modal-body">
+          <aside className="settings-sidebar">
+            {tabs.map((t) => (
+              <button
+                key={t.id}
+                type="button"
+                className={`settings-nav-item ${tab === t.id ? 'active' : ''}`}
+                onClick={() => setTab(t.id)}
+              >
+                <t.icon size={14} className="settings-nav-icon" />
+                <span className="settings-nav-label">{t.label}</span>
+                {t.badge != null && <span className="settings-nav-badge">{t.badge}</span>}
+              </button>
+            ))}
+          </aside>
+
+          <main className="settings-content">
+            {tab === 'motor' && (
+              <div className="settings-panel">
+                <div className="settings-panel-head">
+                  <h3>Motor activo</h3>
+                  <p>Motor LLM en ejecucion y paquetes .basalt detectados en disco.</p>
+                </div>
           <div className="settings-json-banner" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
               {isBasaltActive ? (
@@ -288,13 +403,16 @@ export function ModelManagerModal({
             </div>
           )}
 
-          <div className="settings-section">
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap', marginBottom: '6px' }}>
-              <div className="settings-section-title" style={{ marginBottom: 0, display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
-                <Sparkles size={13} style={{ color: 'var(--amber)' }} />
-                <span>Radar de actualizaciones (Basalt y nuevos modelos)</span>
               </div>
-              <div style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
+            )}
+
+            {tab === 'actualizaciones' && (
+              <div className="settings-panel">
+                <div className="settings-panel-head">
+                  <h3>Radar de actualizaciones</h3>
+                  <p>Ultimo release de Basalt en GitHub y nuevos modelos compatibles con tu hardware.</p>
+                </div>
+                <div style={{ display: 'flex', justifyContent: 'flex-end', alignItems: 'center', gap: '8px' }}>
                 <label style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', fontSize: '11px', color: 'var(--text-muted)', cursor: 'pointer' }}>
                   <input
                     type="checkbox"
@@ -313,8 +431,7 @@ export function ModelManagerModal({
                   {radarLoading ? <Loader2 size={11} className="spin" /> : <RefreshCw size={11} />}
                   <span>Buscar ahora</span>
                 </button>
-              </div>
-            </div>
+                </div>
 
             {!radar && radarLoading && (
               <p style={{ margin: 0, fontSize: '11.5px', color: 'var(--text-muted)' }}>
@@ -354,6 +471,18 @@ export function ModelManagerModal({
                     </div>
                   </div>
                   <div className="model-item-actions">
+                    {radar.basalt.update_available && !basaltUpdateJob && (
+                      <button
+                        type="button"
+                        className="btn-primary"
+                        disabled={basaltUpdateStarting}
+                        onClick={() => void startBasaltUpdate()}
+                        style={{ padding: '3px 8px', fontSize: '11px', display: 'inline-flex', alignItems: 'center', gap: '4px' }}
+                      >
+                        {basaltUpdateStarting ? <Loader2 size={11} className="spin" /> : <Download size={11} />}
+                        <span>Descargar e instalar</span>
+                      </button>
+                    )}
                     <a
                       href={radar.basalt.release_url}
                       target="_blank"
@@ -366,6 +495,110 @@ export function ModelManagerModal({
                     </a>
                   </div>
                 </div>
+
+                {basaltUpdateJob && (
+                  <div
+                    className="model-item-card"
+                    style={{
+                      padding: '8px 10px',
+                      borderColor:
+                        basaltUpdateJob.status === 'failed'
+                          ? 'var(--red, #ef4444)'
+                          : basaltUpdateJob.status === 'completed'
+                            ? 'var(--green, #22c55e)'
+                            : 'var(--amber)',
+                    }}
+                  >
+                    <div className="model-item-main">
+                      <div className="model-item-title-row">
+                        <span className="model-item-name" style={{ fontSize: '12px' }}>
+                          {basaltUpdateJob.status === 'completed'
+                            ? `Basalt ${basaltUpdateJob.version} instalado en ${basaltUpdateJob.dest_dir}`
+                            : basaltUpdateJob.status === 'failed'
+                              ? 'La actualizacion de Basalt ha fallado'
+                              : `Actualizando Basalt a ${basaltUpdateJob.version || '...'}...`}
+                        </span>
+                        {basaltUpdateActive && (
+                          <button
+                            type="button"
+                            className="btn-secondary"
+                            onClick={() => void cancelBasaltUpdate()}
+                            style={{ padding: '2px 6px', fontSize: '10.5px', display: 'inline-flex', alignItems: 'center', gap: '3px' }}
+                          >
+                            <X size={10} />
+                            <span>Cancelar</span>
+                          </button>
+                        )}
+                        {!basaltUpdateActive && (
+                          <button
+                            type="button"
+                            className="btn-secondary"
+                            onClick={() => setBasaltUpdateJob(null)}
+                            style={{ padding: '2px 6px', fontSize: '10.5px', display: 'inline-flex', alignItems: 'center', gap: '3px' }}
+                          >
+                            <X size={10} />
+                            <span>Cerrar</span>
+                          </button>
+                        )}
+                      </div>
+                      {basaltUpdateActive && (
+                        <>
+                          <div className="model-item-sub">
+                            {basaltUpdateJob.status === 'extracting'
+                              ? 'Extrayendo archivos...'
+                              : `${basaltUpdateJob.percent.toFixed(1)}% · ${basaltUpdateJob.speed_mbps.toFixed(1)} MB/s · ${basaltUpdateJob.asset_name}`}
+                          </div>
+                          <div style={{ height: '4px', background: 'rgba(255,255,255,0.08)', borderRadius: '2px', marginTop: '4px', overflow: 'hidden' }}>
+                            <div
+                              style={{
+                                height: '100%',
+                                width: basaltUpdateJob.status === 'extracting' ? '100%' : `${basaltUpdateJob.percent}%`,
+                                background: 'var(--amber)',
+                                transition: 'width 0.3s ease',
+                              }}
+                            />
+                          </div>
+                        </>
+                      )}
+                      {basaltUpdateJob.status === 'completed' && (
+                        <div className="model-item-sub" style={{ color: 'var(--green, #22c55e)' }}>
+                          Reinicia el motor LLM (tecla E en el Panel de Servicios) para usar la nueva version.
+                        </div>
+                      )}
+                      {basaltUpdateJob.status === 'completed' && basaltUpdateJob.previous_dir && (
+                        <div className="model-item-sub" style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', marginTop: '4px' }}>
+                          <span>
+                            ¿Borrar la version anterior ({basaltUpdateJob.previous_dir.split(/[\\/]/).filter(Boolean).pop() || basaltUpdateJob.previous_dir})?
+                          </span>
+                          <button
+                            type="button"
+                            className="btn-secondary"
+                            disabled={basaltPrevDeleting}
+                            onClick={() => void deleteBasaltPrevious()}
+                            style={{ padding: '2px 6px', fontSize: '10.5px', display: 'inline-flex', alignItems: 'center', gap: '3px', borderColor: 'var(--red, #ef4444)', color: 'var(--red, #ef4444)' }}
+                          >
+                            {basaltPrevDeleting ? <Loader2 size={10} className="spin" /> : <Trash2 size={10} />}
+                            <span>Borrar</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-secondary"
+                            disabled={basaltPrevDeleting}
+                            onClick={() => setBasaltUpdateJob((prev) => (prev ? { ...prev, previous_dir: null } : prev))}
+                            style={{ padding: '2px 6px', fontSize: '10.5px', display: 'inline-flex', alignItems: 'center', gap: '3px' }}
+                          >
+                            <span>Conservar</span>
+                          </button>
+                        </div>
+                      )}
+                      {basaltUpdateJob.status === 'failed' && (
+                        <div className="model-item-sub" style={{ color: 'var(--red, #ef4444)' }}>
+                          {basaltUpdateJob.error || 'Error desconocido'}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
 
                 {radar.qwen_upstream.length > 0 && (
                   <div
@@ -461,13 +694,16 @@ export function ModelManagerModal({
                 )}
               </div>
             )}
-          </div>
-
-          <div className="settings-section">
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap', marginBottom: '6px' }}>
-              <div className="settings-section-title" style={{ marginBottom: 0 }}>
-                Modelos GGUF — llama-server ({localModels.length})
               </div>
+            )}
+
+            {tab === 'gguf' && (
+              <div className="settings-panel">
+                <div className="settings-panel-head">
+                  <h3>Modelos GGUF — llama-server ({localModels.length})</h3>
+                  <p>Modelos .gguf locales para llama-server: activalos o eliminalos del disco.</p>
+                </div>
+                <div style={{ display: 'flex', justifyContent: 'flex-end', alignItems: 'center', gap: '8px' }}>
               {!isBasaltActive && (
                 <label
                   style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '11.5px', color: 'var(--text-muted)', cursor: 'pointer' }}
@@ -579,7 +815,6 @@ export function ModelManagerModal({
                 })}
               </div>
             )}
-          </div>
 
           {installJob && (
             <div className="model-progress-card">
@@ -617,6 +852,15 @@ export function ModelManagerModal({
               </div>
             </div>
           )}
+              </div>
+            )}
+
+            {tab === 'buscar' && (
+              <div className="settings-panel">
+                <div className="settings-panel-head">
+                  <h3>Buscar e instalar desde Hugging Face</h3>
+                  <p>Busca repositorios GGUF o elige uno del catalogo recomendado.</p>
+                </div>
 
           <div className="settings-section">
             <div className="settings-section-title">Buscar en Hugging Face (GGUF)</div>
@@ -779,6 +1023,9 @@ export function ModelManagerModal({
               </div>
             )}
           </div>
+              </div>
+            )}
+          </main>
         </div>
       </div>
     </div>

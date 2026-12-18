@@ -286,6 +286,21 @@ export interface RadarModelItem {
   installed: boolean;
 }
 
+export interface BasaltUpdateJob {
+  job_id: string;
+  version: string;
+  release_name: string;
+  asset_name: string;
+  dest_dir: string;
+  total_bytes: number;
+  bytes_downloaded: number;
+  percent: number;
+  status: 'queued' | 'downloading' | 'extracting' | 'completed' | 'failed' | 'cancelled';
+  speed_mbps: number;
+  error: string | null;
+  previous_dir: string | null;
+}
+
 export interface UpdatesRadarPayload {
   checked_at: number;
   from_cache: boolean;
