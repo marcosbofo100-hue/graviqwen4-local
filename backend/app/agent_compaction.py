@@ -19,6 +19,65 @@ from .llm_client import ContextSizeExceededError
 class CompactionMixin:
     """Compactacion de contexto y finalizacion de turnos interrumpidos."""
 
+    async def _resolve_effective_ctx_size(self) -> int:
+        """Resuelve la ventana de contexto real del motor activo (Basalt/llama.cpp) con fallback a settings."""
+        fallback = int(self.settings.ctx_size)
+        getter = getattr(self.llama, "get_runtime_ctx_size", None)
+        if callable(getter):
+            try:
+                val = int(await getter(fallback))
+                if val >= 2048:
+                    return val
+            except Exception:
+                pass
+        health_fn = getattr(self.llama, "health", None)
+        if callable(health_fn):
+            try:
+                h = await health_fn()
+                details = h.get("details") if isinstance(h, dict) and isinstance(h.get("details"), dict) else {}
+                raw_ctx = details.get("max_context") or details.get("n_ctx")
+                if raw_ctx is not None and int(raw_ctx) >= 2048:
+                    return int(raw_ctx)
+            except Exception:
+                pass
+        return fallback
+
+    def _resolve_compaction_threshold(self, effective_ctx_size: int) -> int:
+        """Calcula el disparador optimo de compactacion Nivel 2 (ratio acotado por compaction_max_tokens)."""
+        ratio_limit = int(self.settings.compaction_threshold * effective_ctx_size)
+        cap = int(getattr(self.settings, "compaction_max_tokens", 0) or 0)
+        if cap > 0:
+            return min(ratio_limit, cap)
+        return ratio_limit
+
+    @staticmethod
+    def _compute_level1_prune_rowid(
+        history: list[dict[str, Any]],
+        *,
+        keep_recent_tools: int = 6,
+        current_prune_rowid: int = 0,
+        min_chars: int = 2200,
+    ) -> tuple[int, int]:
+        """Determina un corte estable (_rowid) para podar salidas antiguas de tools sin romper KV Cache."""
+        tool_msgs = [m for m in history if m.get("role") == "tool" and int(m.get("_rowid") or 0) > 0]
+        if len(tool_msgs) <= keep_recent_tools:
+            return current_prune_rowid, 0
+        cutoff_rowid = int(tool_msgs[-keep_recent_tools].get("_rowid") or 0)
+        if cutoff_rowid <= current_prune_rowid:
+            return current_prune_rowid, 0
+
+        bulky_count = 0
+        for m in tool_msgs[:-keep_recent_tools]:
+            rid = int(m.get("_rowid") or 0)
+            if rid < current_prune_rowid:
+                continue
+            raw = m.get("content") or ""
+            if isinstance(raw, str) and len(raw) > min_chars and '"attachment_id"' not in raw:
+                bulky_count += 1
+        if bulky_count <= 0:
+            return current_prune_rowid, 0
+        return cutoff_rowid, bulky_count
+
     def _estimate_session_prompt_tokens(
         self,
         *,
@@ -44,8 +103,10 @@ class CompactionMixin:
         force: bool = False,
         keep_recent: int | None = None,
         cancel_ev: asyncio.Event | None = None,
+        effective_ctx_size: int | None = None,
     ) -> dict[str, Any]:
-        threshold = int(self.settings.compaction_threshold * self.settings.ctx_size)
+        eff_ctx = int(effective_ctx_size or self.settings.ctx_size)
+        threshold = self._resolve_compaction_threshold(eff_ctx)
         if not force and last_prompt_tokens < threshold:
             return session
 
@@ -80,7 +141,7 @@ class CompactionMixin:
         transcript_lines: list[str] = []
         prev_summary = (session.get("compacted_summary") or "").strip()
         if prev_summary:
-            transcript_lines.append(f"RESUMEN PREVIO:\n{prev_summary[:2000]}\n\nNUEVOS MENSAJES:")
+            transcript_lines.append(f"RESUMEN PREVIO:\n{prev_summary[:4000]}\n\nNUEVOS MENSAJES:")
         older_att_ids = [aid for m in older for aid in (m.get("attachments") or []) if aid]
         older_att_meta = self.storage.get_attachments_metadata(older_att_ids) if older_att_ids else {}
         for m in older:
@@ -109,17 +170,22 @@ class CompactionMixin:
             transcript_lines.append(f"CHECKLIST ACTIVO DEL TURNO (update_steps):\n{checklist_block}")
 
         header = (
-            "Resume de forma tecnica y estructurada el progreso previo de esta sesion de ingenieria SIN perder detalles verificados. "
-            "Incluye secciones claras para: (1) Archivos leidos/modificados con rutas y rangos de lineas, "
+            "Resume de forma tecnica, concisa y estructurada (vinetas compactas, sin pegar bloques largos de codigo) "
+            "el progreso previo de esta sesion de ingenieria SIN perder detalles verificados. "
+            "Incluye 4 secciones claras: (1) Archivos leidos/modificados con rutas y rangos de lineas, "
             "(2) Hallazgos tecnicos, errores observados y metricas exactas, (3) Decisiones y restricciones vigentes, "
             "(4) Checklist de pendientes:\n\n"
         )
-        max_summary_chars = max(2500, int(self.settings.ctx_size * 1.6))
+        max_summary_chars = max(2500, int(min(eff_ctx, 98304) * 1.6))
         joined = "\n".join(transcript_lines)
         if len(header) + len(joined) > max_summary_chars:
             avail = max(400, max_summary_chars - len(header) - 80)
             joined = "...[inicio omitido por tamano]...\n" + joined[-avail:]
         summary_prompt = header + joined
+
+        summary_max_tokens = int(getattr(self.settings, "compaction_summary_max_tokens", 4096) or 4096)
+        if eff_ctx >= 4096:
+            summary_max_tokens = min(summary_max_tokens, max(1024, eff_ctx // 4))
 
         summary_text = ""
         try:
@@ -129,7 +195,8 @@ class CompactionMixin:
                     tools=None,
                     reasoning_effort="off",
                     temperature=0.1,
-                    max_tokens=2048,
+                    max_tokens=summary_max_tokens,
+                    session_id=f"{session['id']}:compact",
                 ):
                     if ev["type"] == "done":
                         summary_text = ev["result"].content.strip()
@@ -207,6 +274,7 @@ class CompactionMixin:
                     reasoning_effort="off",
                     temperature=0.1,
                     max_tokens=1024,
+                    session_id=session_id,
                 ):
                     if ev["type"] == "content_delta":
                         await emit_event(ev)

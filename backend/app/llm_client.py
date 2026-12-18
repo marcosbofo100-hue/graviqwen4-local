@@ -127,6 +127,8 @@ class LlamaClient:
         self.api_key = (api_key if api_key is not None else os.environ.get("QWEN4_LLM_API_KEY", "")).strip()
         self.last_gen_tps: float | None = None
         self.last_prompt_tps: float | None = None
+        self._runtime_ctx_size: int | None = None
+        self._runtime_ctx_ts: float = 0.0
         self._client: httpx.AsyncClient | None = None
         self._client_loop: asyncio.AbstractEventLoop | None = None
 
@@ -166,10 +168,39 @@ class LlamaClient:
                 data = {}
             if r.status_code != 200:
                 return {"online": False, "status_code": r.status_code, "details": data}
+            raw_ctx = data.get("max_context") or data.get("n_ctx")
+            if raw_ctx is not None:
+                try:
+                    parsed_ctx = int(raw_ctx)
+                    if parsed_ctx >= 2048:
+                        self._runtime_ctx_size = parsed_ctx
+                        self._runtime_ctx_ts = time.monotonic()
+                except (TypeError, ValueError):
+                    pass
             online = bool(data.get("loaded", True))
             return {"online": online, "status_code": r.status_code, "details": data}
         except httpx.HTTPError:
             return {"online": False, "details": {}}
+
+    def observe_runtime_ctx_size(self, ctx_size: int | None) -> None:
+        """Registra un limite real de contexto observado en respuestas o errores del motor LLM."""
+        if ctx_size is None:
+            return
+        try:
+            parsed = int(ctx_size)
+        except (TypeError, ValueError):
+            return
+        if parsed >= 2048:
+            self._runtime_ctx_size = parsed
+            self._runtime_ctx_ts = time.monotonic()
+
+    async def get_runtime_ctx_size(self, fallback: int, *, ttl_s: float = 30.0) -> int:
+        """Devuelve el limite de contexto real del motor activo (Basalt/llama.cpp) con cache TTL."""
+        now = time.monotonic()
+        if self._runtime_ctx_size is not None and (now - self._runtime_ctx_ts) < ttl_s:
+            return self._runtime_ctx_size
+        await self.health()
+        return self._runtime_ctx_size if self._runtime_ctx_size is not None else int(fallback)
 
     async def slots_status(self) -> dict[str, Any]:
         client = self._get_client()

@@ -12,6 +12,7 @@ from .agent_context import (
     _append_text_note,
     _build_project_context_pack,
     _format_editor_context_note,
+    _prune_tool_output_content,
     build_system_prefix,
 )
 from .models import EditorContextIn
@@ -183,6 +184,7 @@ class MessageBuildingMixin:
         editor_context: EditorContextIn | None = None,
         attachment_cache: dict[str, dict[str, Any] | None] | None = None,
         is_scratch: bool = False,
+        prune_tools_before_rowid: int = 0,
     ) -> list[dict[str, Any]]:
         messages: list[dict[str, Any]] = [{"role": "system", "content": build_system_prefix(project_root)}]
         turn_note = self._build_turn_context_note(
@@ -345,6 +347,15 @@ class MessageBuildingMixin:
                     include_media=(idx in keep_tool_media_indices),
                     attachment_cache=attachment_cache,
                 )
+                msg_rowid = int(msg.get("_rowid") or 0)
+                if (
+                    prune_tools_before_rowid > 0
+                    and msg_rowid > 0
+                    and msg_rowid < prune_tools_before_rowid
+                    and idx not in keep_tool_media_indices
+                    and isinstance(tool_content, str)
+                ):
+                    tool_content = _prune_tool_output_content(tool_content)
                 messages.append(
                     {
                         "role": "tool",

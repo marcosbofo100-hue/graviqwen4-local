@@ -108,3 +108,32 @@ def test_stream_result_defaults_are_independent():
     assert b.tool_calls == []  # no se comparte la lista entre instancias
     assert a.content == ""
     assert a.finish_reason is None
+
+
+def test_runtime_ctx_size_caching_and_observe():
+    import asyncio
+    from app.llm_client import LlamaClient
+
+    client = LlamaClient("http://127.0.0.1:8080")
+    calls = 0
+
+    async def fake_health():
+        nonlocal calls
+        calls += 1
+        client.observe_runtime_ctx_size(131072)
+        return {"online": True, "details": {"service": "basalt", "max_context": 131072}}
+
+    client.health = fake_health  # type: ignore[method-assign]
+
+    async def _run():
+        first = await client.get_runtime_ctx_size(65536, ttl_s=60.0)
+        second = await client.get_runtime_ctx_size(65536, ttl_s=60.0)
+        client.observe_runtime_ctx_size(98304)
+        third = await client.get_runtime_ctx_size(65536, ttl_s=60.0)
+        return first, second, third
+
+    first, second, third = asyncio.run(_run())
+    assert first == 131072
+    assert second == 131072
+    assert third == 98304
+    assert calls == 1  # segunda y tercera lectura vienen de cache sin golpear /health

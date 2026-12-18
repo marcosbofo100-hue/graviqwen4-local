@@ -136,6 +136,8 @@ class Settings:
     command_timeout_s: int
     profile: dict[str, Any]
     max_output_tokens: int = 16384
+    compaction_max_tokens: int = 81920
+    compaction_summary_max_tokens: int = 4096
     whisper_model: str = "small"
     whisper_device: str = "cpu"
     whisper_compute_type: str = "int8"
@@ -178,6 +180,8 @@ class Settings:
             command_timeout_s=int(os.environ.get("QWEN4_COMMAND_TIMEOUT_S", "60")),
             profile=profile,
             max_output_tokens=int(os.environ.get("QWEN4_MAX_OUTPUT_TOKENS", "16384")),
+            compaction_max_tokens=int(os.environ.get("QWEN4_COMPACTION_MAX_TOKENS", "81920")),
+            compaction_summary_max_tokens=int(os.environ.get("QWEN4_COMPACTION_SUMMARY_MAX_TOKENS", "4096")),
             whisper_model=os.environ.get("QWEN4_WHISPER_MODEL", "small"),
             whisper_device=os.environ.get("QWEN4_WHISPER_DEVICE", "cpu"),
             whisper_compute_type=os.environ.get("QWEN4_WHISPER_COMPUTE_TYPE", "int8"),

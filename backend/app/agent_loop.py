@@ -540,6 +540,10 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
             attachment_cache: dict[str, dict[str, Any] | None] = {}
             turn_base_effort: str | None = None
             escalated_turn_effort = False
+            effective_ctx_size = await self._resolve_effective_ctx_size()
+            compaction_trigger = self._resolve_compaction_threshold(effective_ctx_size)
+            soft_prune_trigger = int(0.70 * compaction_trigger)
+            prune_tools_before_rowid = 0
 
             for iteration in range(1, self.settings.max_iterations + 1):
                 if cancel_ev.is_set():
@@ -554,9 +558,11 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                         last_prompt_tokens=last_prompt_tokens,
                         emit_event=emit_event,
                         cancel_ev=cancel_ev,
+                        effective_ctx_size=effective_ctx_size,
                     )
                     if int(session.get("compacted_before_rowid") or 0) != prev_rowid:
                         last_prompt_tokens = 0
+                        prune_tools_before_rowid = 0
                         recent_tool_counts.clear()
                         last_tool_sig = None
                         repeat_count = 0
@@ -573,11 +579,12 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                     editor_context=req.editor_context,
                     attachment_cache=attachment_cache,
                     is_scratch=bool(project.get("is_scratch")),
+                    prune_tools_before_rowid=prune_tools_before_rowid,
                 )
 
                 est_tokens = 0
                 req_max_tokens = self.settings.max_output_tokens
-                if self.settings.ctx_size >= 2048:
+                if effective_ctx_size >= 2048:
                     est_tokens = self._estimate_session_prompt_tokens(
                         history=history,
                         llm_messages=llm_messages,
@@ -585,7 +592,37 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                         last_usage_history_len=last_usage_history_len,
                         tools=active_tools,
                     )
-                    preflight_limit = min(int(0.88 * self.settings.ctx_size), self.settings.ctx_size - 2048)
+                    # Nivel 1: poda ligera sin LLM de salidas viejas extensas de tools antes de compactar.
+                    # Congela `prune_tools_before_rowid` para conservar el KV Prefix Cache en pasos siguientes.
+                    if effective_ctx_size >= 4096 and est_tokens >= soft_prune_trigger:
+                        new_prune_rowid, pruned_cnt = self._compute_level1_prune_rowid(
+                            history,
+                            keep_recent_tools=6,
+                            current_prune_rowid=prune_tools_before_rowid,
+                        )
+                        if pruned_cnt > 0 and new_prune_rowid > prune_tools_before_rowid:
+                            prune_tools_before_rowid = new_prune_rowid
+                            llm_messages = self._build_llm_messages(
+                                project_root=project_root,
+                                session=session,
+                                history=history,
+                                mode=req.mode,
+                                editor_context=req.editor_context,
+                                attachment_cache=attachment_cache,
+                                is_scratch=bool(project.get("is_scratch")),
+                                prune_tools_before_rowid=prune_tools_before_rowid,
+                            )
+                            last_prompt_tokens = 0
+                            est_tokens = _estimate_payload_tokens(llm_messages, active_tools)
+                            await emit_event(
+                                {
+                                    "type": "context_pruned",
+                                    "pruned_tools": pruned_cnt,
+                                    "est_tokens_after": est_tokens,
+                                }
+                            )
+
+                    preflight_limit = min(int(0.88 * effective_ctx_size), effective_ctx_size - 2048)
                     if est_tokens >= preflight_limit:
                         prev_rowid = int(session.get("compacted_before_rowid") or 0)
                         session = await self._maybe_compact(
@@ -594,9 +631,11 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                             emit_event=emit_event,
                             force=True,
                             cancel_ev=cancel_ev,
+                            effective_ctx_size=effective_ctx_size,
                         )
                         if int(session.get("compacted_before_rowid") or 0) != prev_rowid:
                             last_prompt_tokens = 0
+                            prune_tools_before_rowid = 0
                             recent_tool_counts.clear()
                             last_tool_sig = None
                             repeat_count = 0
@@ -611,6 +650,7 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                             mode=req.mode,
                             attachment_cache=attachment_cache,
                             is_scratch=bool(project.get("is_scratch")),
+                            prune_tools_before_rowid=prune_tools_before_rowid,
                         )
                         est_tokens = self._estimate_session_prompt_tokens(
                             history=history,
@@ -622,12 +662,12 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                         if est_tokens >= preflight_limit:
                             llm_messages = _fit_messages_to_context(
                                 llm_messages,
-                                aggressive=(est_tokens >= self.settings.ctx_size - 1024),
+                                aggressive=(est_tokens >= effective_ctx_size - 1024),
                             )
                             est_tokens = _estimate_payload_tokens(llm_messages, active_tools)
 
                     if est_tokens > 0:
-                        available_out = max(512, self.settings.ctx_size - est_tokens - 128)
+                        available_out = max(512, effective_ctx_size - est_tokens - 128)
                         req_max_tokens = min(req_max_tokens, available_out)
 
                 if turn_base_effort is None:
@@ -811,7 +851,14 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                         await _flush_deltas()
                         if attempt >= 2:
                             raise
-                        ctx_exceeded_toks = exc.prompt_tokens or self.settings.ctx_size
+                        if exc.ctx_size and exc.ctx_size >= 2048:
+                            observer = getattr(self.llama, "observe_runtime_ctx_size", None)
+                            if callable(observer):
+                                observer(exc.ctx_size)
+                            effective_ctx_size = min(effective_ctx_size, int(exc.ctx_size))
+                            compaction_trigger = self._resolve_compaction_threshold(effective_ctx_size)
+                            soft_prune_trigger = int(0.70 * compaction_trigger)
+                        ctx_exceeded_toks = exc.prompt_tokens or effective_ctx_size
 
                     if ctx_exceeded_toks is not None:
                         session = await self._maybe_compact(
@@ -821,8 +868,10 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                             force=True,
                             keep_recent=4 if attempt == 0 else 2,
                             cancel_ev=cancel_ev,
+                            effective_ctx_size=effective_ctx_size,
                         )
                         last_prompt_tokens = 0
+                        prune_tools_before_rowid = 0
                         history = self.storage.list_recent_llm_messages(
                             session_id,
                             int(session.get("compacted_before_rowid") or 0),
@@ -836,7 +885,7 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                             is_scratch=bool(project.get("is_scratch")),
                         )
                         active_payload = _fit_messages_to_context(rebuilt, aggressive=(attempt >= 1))
-                        if self.settings.ctx_size >= 2048:
+                        if effective_ctx_size >= 2048:
                             req_max_tokens = min(req_max_tokens, 2048 if attempt == 0 else 1024)
 
                 if cancel_ev.is_set():
@@ -858,19 +907,52 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                     add_prompt_tokens=prompt_toks,
                     add_completion_tokens=comp_toks,
                 )
-                if prompt_toks >= int(self.settings.compaction_threshold * self.settings.ctx_size):
-                    prev_rowid = int(session.get("compacted_before_rowid") or 0)
-                    session = await self._maybe_compact(
-                        session=session,
-                        last_prompt_tokens=prompt_toks,
-                        emit_event=emit_event,
-                        cancel_ev=cancel_ev,
-                    )
-                    if int(session.get("compacted_before_rowid") or 0) != prev_rowid:
-                        last_prompt_tokens = 0
-                        recent_tool_counts.clear()
-                        last_tool_sig = None
-                        repeat_count = 0
+                if prompt_toks >= compaction_trigger:
+                    handled_by_level1 = False
+                    if effective_ctx_size >= 4096:
+                        new_prune_rowid, pruned_cnt = self._compute_level1_prune_rowid(
+                            history,
+                            keep_recent_tools=6,
+                            current_prune_rowid=prune_tools_before_rowid,
+                        )
+                        if pruned_cnt > 0 and new_prune_rowid > prune_tools_before_rowid:
+                            prune_tools_before_rowid = new_prune_rowid
+                            pruned_msgs = self._build_llm_messages(
+                                project_root=project_root,
+                                session=session,
+                                history=history,
+                                mode=req.mode,
+                                editor_context=req.editor_context,
+                                attachment_cache=attachment_cache,
+                                is_scratch=bool(project.get("is_scratch")),
+                                prune_tools_before_rowid=prune_tools_before_rowid,
+                            )
+                            pruned_est = _estimate_payload_tokens(pruned_msgs, active_tools)
+                            await emit_event(
+                                {
+                                    "type": "context_pruned",
+                                    "pruned_tools": pruned_cnt,
+                                    "est_tokens_after": pruned_est,
+                                }
+                            )
+                            if pruned_est < compaction_trigger:
+                                last_prompt_tokens = 0
+                                handled_by_level1 = True
+                    if not handled_by_level1:
+                        prev_rowid = int(session.get("compacted_before_rowid") or 0)
+                        session = await self._maybe_compact(
+                            session=session,
+                            last_prompt_tokens=prompt_toks,
+                            emit_event=emit_event,
+                            cancel_ev=cancel_ev,
+                            effective_ctx_size=effective_ctx_size,
+                        )
+                        if int(session.get("compacted_before_rowid") or 0) != prev_rowid:
+                            last_prompt_tokens = 0
+                            prune_tools_before_rowid = 0
+                            recent_tool_counts.clear()
+                            last_tool_sig = None
+                            repeat_count = 0
 
                 assistant_msg = self.storage.add_message(
                     session_id,

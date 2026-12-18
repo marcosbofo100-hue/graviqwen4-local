@@ -41,6 +41,8 @@ class FakeLlamaClient:
                 "tools": tools,
                 "reasoning_effort": reasoning_effort,
                 "temperature": temperature,
+                "max_tokens": max_tokens,
+                "session_id": session_id,
             }
         )
         events = self.script.pop(0)
@@ -3619,3 +3621,175 @@ def test_telemetry_and_models_autodetect_basalt_and_protect_gguf_activate(tmp_pa
         act = client.post("/api/models/activate", json={"model_path": str(gguf_file)})
         assert act.status_code == 409
         assert "Basalt" in act.json()["detail"]
+
+
+def test_dynamic_basalt_131k_context_prevents_premature_compaction_and_uses_4096_summary(
+    tmp_path: Path,
+) -> None:
+    """Con Basalt en 131072 (aunque settings.ctx_size=65536), 52k no compacta ni recorta salida; 82k compacta con 4096 y session_id aislado."""
+
+    class Basalt131kFakeLlama(FakeLlamaClient):
+        async def health(self) -> dict[str, Any]:
+            return {
+                "online": True,
+                "details": {
+                    "status": "ok",
+                    "service": "basalt",
+                    "model": "Qwen4-35B-A3B",
+                    "max_context": 131072,
+                    "images": True,
+                    "loaded": True,
+                },
+            }
+
+    def tc(cid: str, path: str) -> dict[str, Any]:
+        return {
+            "id": cid,
+            "type": "function",
+            "function": {"name": "read_file", "arguments": json.dumps({"path": path})},
+        }
+
+    fake = Basalt131kFakeLlama(
+        [
+            # 4 llamadas de tool previas para tener >8 mensajes en el historial
+            [{"type": "done", "result": StreamResult(tool_calls=[tc("b1", "f1.py")], usage={"prompt_tokens": 18000, "completion_tokens": 20})}],
+            [{"type": "done", "result": StreamResult(tool_calls=[tc("b2", "f2.py")], usage={"prompt_tokens": 35000, "completion_tokens": 20})}],
+            # 52,000 supera el viejo 0.75*65536=49152, pero NO debe compactar ni recortar max_tokens con Basalt 131k
+            [{"type": "done", "result": StreamResult(tool_calls=[tc("b3", "f3.py")], usage={"prompt_tokens": 52000, "completion_tokens": 20})}],
+            [{"type": "done", "result": StreamResult(tool_calls=[tc("b4", "f4.py")], usage={"prompt_tokens": 68000, "completion_tokens": 20})}],
+            # Al alcanzar 82,000 (>= compaction_max_tokens=81920), si debe compactar con max_tokens=4096 y session_id dedicado
+            [{"type": "done", "result": StreamResult(tool_calls=[tc("b5", "f5.py")], usage={"prompt_tokens": 82000, "completion_tokens": 20})}],
+            [{"type": "done", "result": StreamResult(content="Resumen estructurado 131k completo.", usage={"prompt_tokens": 1200, "completion_tokens": 400})}],
+            [{"type": "done", "result": StreamResult(content="Tarea terminada con Basalt 131k.", usage={"prompt_tokens": 16000, "completion_tokens": 30})}],
+        ]
+    )
+
+    ws, app = make_test_app(tmp_path, fake, ctx_size=65536)
+    for idx in range(1, 6):
+        (ws / f"f{idx}.py").write_text(f"x = {idx}\n", encoding="utf-8")
+
+    with TestClient(app) as client:
+        proj = client.post("/api/projects", json={"root_path": str(ws)}).json()
+        sess = client.post(f"/api/projects/{proj['id']}/sessions", json={}).json()
+        resp = client.post(
+            f"/api/sessions/{sess['id']}/messages",
+            json={"content": "Revisa a.py en profundidad"},
+        )
+        assert resp.status_code == 200
+        assert resp.json()["message"]["content"] == "Tarea terminada con Basalt 131k."
+
+        # Llamadas 3 y 4 (tras 52k y 68k) deben conservar max_tokens completo (16384), sin recorte prematuro
+        assert fake.calls[3]["max_tokens"] == 16384
+        assert fake.calls[4]["max_tokens"] == 16384
+
+        # Llamada 5 es la compactacion Nivel 2: max_tokens=4096 y session_id aislado "<sid>:compact"
+        compact_call = fake.calls[5]
+        assert compact_call["reasoning_effort"] == "off"
+        assert compact_call["max_tokens"] == 4096
+        assert compact_call["session_id"] == f"{sess['id']}:compact"
+
+        detail = client.get(f"/api/sessions/{sess['id']}").json()
+        assert detail["session"]["compacted_summary"] == "Resumen estructurado 131k completo."
+
+
+def test_level1_pruning_trims_old_bulky_tool_outputs_without_llm_call_and_preserves_prefix(
+    tmp_path: Path,
+) -> None:
+    """Cuando el contexto supera 70% del umbral de compactacion con >6 tools, poda salidas viejas sin llamar al LLM y congela el prefijo."""
+
+    def tc(cid: str, path: str) -> dict[str, Any]:
+        return {
+            "id": cid,
+            "type": "function",
+            "function": {"name": "read_file", "arguments": json.dumps({"path": path, "start_line": 1, "end_line": 200})},
+        }
+
+    # ctx_size=32768 -> compaction_trigger=24576 -> soft_prune_trigger=17203
+    # 7 lecturas previas (las 2 primeras son grandes > 2200 chars), luego iter 8 supera soft_prune_trigger
+    script: list[list[dict[str, Any]]] = [
+        [{"type": "done", "result": StreamResult(tool_calls=[tc("t1", "big1.py")], usage={"prompt_tokens": 5000, "completion_tokens": 10})}],
+        [{"type": "done", "result": StreamResult(tool_calls=[tc("t2", "big2.py")], usage={"prompt_tokens": 9000, "completion_tokens": 10})}],
+        [{"type": "done", "result": StreamResult(tool_calls=[tc("t3", "s3.py")], usage={"prompt_tokens": 11000, "completion_tokens": 10})}],
+        [{"type": "done", "result": StreamResult(tool_calls=[tc("t4", "s4.py")], usage={"prompt_tokens": 12000, "completion_tokens": 10})}],
+        [{"type": "done", "result": StreamResult(tool_calls=[tc("t5", "s5.py")], usage={"prompt_tokens": 13000, "completion_tokens": 10})}],
+        [{"type": "done", "result": StreamResult(tool_calls=[tc("t6", "s6.py")], usage={"prompt_tokens": 14000, "completion_tokens": 10})}],
+        [{"type": "done", "result": StreamResult(tool_calls=[tc("t7", "s7.py")], usage={"prompt_tokens": 15000, "completion_tokens": 10})}],
+        # Reporta 18,000 (> 17,203) y dispara poda Nivel 1 en la siguiente iteracion (sin compactacion LLM)
+        [{"type": "done", "result": StreamResult(tool_calls=[tc("t8", "s8.py")], usage={"prompt_tokens": 18000, "completion_tokens": 10})}],
+        # Iteracion 9 (ya con t1 y t2 podados) pide una lectura mas para verificar estabilidad del prefijo
+        [{"type": "done", "result": StreamResult(tool_calls=[tc("t9", "s9.py")], usage={"prompt_tokens": 14000, "completion_tokens": 10})}],
+        [{"type": "done", "result": StreamResult(content="Completado con poda Nivel 1 sin compactacion LLM.", usage={"prompt_tokens": 14500, "completion_tokens": 15})}],
+    ]
+    fake = FakeLlamaClient(script)
+    ws, app = make_test_app(tmp_path, fake, ctx_size=32768)
+    big_text = "\n".join(f"linea_{i} = 'contenido_extenso_para_poda_{i}_0123456789abcdef'" for i in range(120))
+    (ws / "big1.py").write_text(big_text, encoding="utf-8")
+    (ws / "big2.py").write_text(big_text, encoding="utf-8")
+    for idx in range(3, 10):
+        (ws / f"s{idx}.py").write_text(f"val = {idx}\n", encoding="utf-8")
+
+    with TestClient(app) as client:
+        proj = client.post("/api/projects", json={"root_path": str(ws)}).json()
+        sess = client.post(f"/api/projects/{proj['id']}/sessions", json={}).json()
+        resp = client.post(
+            f"/api/sessions/{sess['id']}/messages",
+            json={"content": "Inspecciona los archivos big1..s9"},
+        )
+        assert resp.status_code == 200
+        assert resp.json()["message"]["content"] == "Completado con poda Nivel 1 sin compactacion LLM."
+
+        # No hubo compactacion Nivel 2 (0 llamadas extra al LLM)
+        detail = client.get(f"/api/sessions/{sess['id']}").json()
+        assert not detail["session"].get("compacted_summary")
+        assert len(fake.calls) == 10
+
+        # En la llamada 9 (idx 8), t1 y t2 deben llegar podados en JSON valido conservando metadatos
+        call9_tools = {m.get("tool_call_id"): m.get("content") for m in fake.calls[8]["messages"] if m.get("role") == "tool"}
+        t1_payload = json.loads(call9_tools["t1"])
+        t2_payload = json.loads(call9_tools["t2"])
+        assert t1_payload.get("_pruned") is True
+        assert t1_payload.get("path") == "big1.py"
+        assert t2_payload.get("_pruned") is True
+        assert len(call9_tools["t1"]) < 1500
+
+        # Los 6 mas recientes (t3..t8) no fueron podados
+        for tid in ("t3", "t4", "t5", "t6", "t7", "t8"):
+            parsed = json.loads(call9_tools[tid])
+            assert "_pruned" not in parsed
+
+        # Estabilidad KV Cache: el contenido enviado de t1 y t2 en llamada 10 es identico al de llamada 9
+        call10_tools = {m.get("tool_call_id"): m.get("content") for m in fake.calls[9]["messages"] if m.get("role") == "tool"}
+        assert call10_tools["t1"] == call9_tools["t1"]
+        assert call10_tools["t2"] == call9_tools["t2"]
+
+        # En SQLite la salida original de t1 permanece intacta para inspeccion en la UI
+        db_t1 = next(m for m in detail["messages"] if m.get("tool_call_id") == "t1")
+        assert len(db_t1["content"]) > 4000
+        assert "_pruned" not in db_t1["content"]
+
+
+def test_prune_tool_output_content_preserves_metadata_and_skips_media() -> None:
+    """_prune_tool_output_content conserva metadatos clave, recorta campos grandes y nunca toca adjuntos visuales."""
+    from app.agent_context import _prune_tool_output_content
+
+    big_read = json.dumps(
+        {
+            "ok": True,
+            "path": "src/app.py",
+            "start_line": 1,
+            "end_line": 200,
+            "total_lines": 500,
+            "content": "A" * 5000,
+        }
+    )
+    pruned = _prune_tool_output_content(big_read)
+    parsed = json.loads(pruned)
+    assert parsed["ok"] is True
+    assert parsed["path"] == "src/app.py"
+    assert parsed["start_line"] == 1
+    assert parsed["end_line"] == 200
+    assert parsed["_pruned"] is True
+    assert len(pruned) < 1200
+
+    media_payload = json.dumps({"ok": True, "attachment_id": "att_123", "note": "B" * 3000})
+    assert _prune_tool_output_content(media_payload) == media_payload

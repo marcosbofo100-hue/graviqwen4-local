@@ -330,6 +330,95 @@ def _truncate_middle(text: str, max_chars: int) -> str:
     return text[:head] + marker + text[-tail:]
 
 
+_PRUNE_KEEP_META_KEYS = (
+    "ok",
+    "path",
+    "start_line",
+    "end_line",
+    "total_lines",
+    "truncated",
+    "command",
+    "exit_code",
+    "returncode",
+    "cwd",
+    "count",
+    "matches_count",
+    "total_matches",
+    "files_count",
+    "outline_count",
+    "error",
+    "status",
+    "diff_summary",
+    "bytes",
+    "lines",
+)
+_PRUNE_BULKY_STR_KEYS = ("content", "stdout", "stderr", "output", "text", "diff", "raw")
+_PRUNE_BULKY_LIST_KEYS = ("matches", "files", "entries", "items", "symbols", "results")
+
+
+def _prune_tool_output_content(
+    raw_content: str,
+    *,
+    min_chars: int = 2200,
+    preview_chars: int = 420,
+) -> str:
+    """Poda ligera Nivel 1 de salidas antiguas y extensas de herramientas sin llamar al LLM.
+
+    Conserva metadatos clave (ruta, rango de lineas, exit_code, error) y una vista previa
+    compacta para mantener el hilo tecnico y prolongar el uso util del KV Prefix Cache.
+    """
+    if not raw_content or len(raw_content) <= min_chars:
+        return raw_content
+    if '"attachment_id"' in raw_content:
+        return raw_content
+
+    try:
+        parsed = json.loads(raw_content)
+    except (json.JSONDecodeError, TypeError, ValueError):
+        return _truncate_middle(raw_content, preview_chars * 2)
+
+    if not isinstance(parsed, dict):
+        return _truncate_middle(raw_content, preview_chars * 2)
+
+    pruned: dict[str, Any] = {}
+    changed = False
+    for key in _PRUNE_KEEP_META_KEYS:
+        if key in parsed:
+            pruned[key] = parsed[key]
+
+    for key, val in parsed.items():
+        if key in pruned:
+            continue
+        if key in _PRUNE_BULKY_STR_KEYS and isinstance(val, str) and len(val) > preview_chars:
+            pruned[key] = _truncate_middle(val, preview_chars)
+            changed = True
+        elif key in _PRUNE_BULKY_LIST_KEYS and isinstance(val, list) and len(val) > 5:
+            preview_items = val[:5]
+            pruned[key] = preview_items
+            pruned[f"_{key}_omitted"] = len(val) - 5
+            changed = True
+        else:
+            serialized = json.dumps(val, ensure_ascii=False)
+            if len(serialized) > preview_chars:
+                if isinstance(val, str):
+                    pruned[key] = _truncate_middle(val, preview_chars)
+                else:
+                    pruned[key] = _truncate_middle(serialized, preview_chars)
+                changed = True
+            else:
+                pruned[key] = val
+
+    if not changed:
+        return raw_content
+
+    pruned["_pruned"] = True
+    pruned["_prune_note"] = (
+        "Salida antigua podada para conservar contexto; llama de nuevo a la herramienta si necesitas el detalle completo."
+    )
+    compact = json.dumps(pruned, ensure_ascii=False)
+    return compact if len(compact) < len(raw_content) else raw_content
+
+
 def _fit_messages_to_context(
     messages: list[dict[str, Any]],
     *,
