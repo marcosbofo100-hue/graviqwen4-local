@@ -44,6 +44,7 @@ import type {
   LocalModelInfo,
   Message,
   PendingUserQuestion,
+  QualityProfile,
   QuestionSubmitPayload,
   ReasoningEffort,
   ReviewDecision,
@@ -51,6 +52,7 @@ import type {
   StreamingToolDraft,
   SubagentStatus,
   TaskStepItem,
+  TurnVerificationSummary,
 } from '../types';
 
 interface ChatPaneProps {
@@ -62,6 +64,11 @@ interface ChatPaneProps {
   sessionId?: string | null;
   sessionTitle: string | null;
   onCreateSession: () => void;
+  onHandoffSession?: () => Promise<void> | void;
+  handoffBusy?: boolean;
+  lastVerificationSummary?: TurnVerificationSummary | null;
+  qualityProfile?: QualityProfile;
+  onChangeQualityProfile?: (profile: QualityProfile) => void;
   mode: AgentMode;
   onChangeMode: (mode: AgentMode) => void;
   messages: Message[];
@@ -850,6 +857,11 @@ export const ChatPane = memo(function ChatPane({
   sessionId = null,
   sessionTitle,
   onCreateSession,
+  onHandoffSession,
+  handoffBusy = false,
+  lastVerificationSummary = null,
+  qualityProfile = 'standard',
+  onChangeQualityProfile,
   mode,
   onChangeMode,
   messages,
@@ -1177,16 +1189,30 @@ export const ChatPane = memo(function ChatPane({
         <span className="chat-pane-title" title={sessionTitle ?? 'Chat'}>
           {sessionTitle ?? 'Asistente GraviQwen 4'}
         </span>
-        <button
-          type="button"
-          className="btn-icon-subtle"
-          onClick={onCreateSession}
-          disabled={!hasProject}
-          title="Nueva conversacion"
-          aria-label="Nueva conversacion"
-        >
-          <Plus size={14} />
-        </button>
+        <div className="chat-pane-header-actions">
+          {onHandoffSession && hasSession && visibleMessages.length >= 2 && (
+            <button
+              type="button"
+              className="chat-handoff-btn"
+              onClick={() => void onHandoffSession()}
+              disabled={isRunning || Boolean(handoffBusy)}
+              title="Genera un relevo limpio con decisiones, archivos y pendientes y abre una sesion nueva con contexto fresco"
+            >
+              <Sparkles size={12} />
+              <span>{handoffBusy ? 'Preparando...' : 'Sesión fresca'}</span>
+            </button>
+          )}
+          <button
+            type="button"
+            className="btn-icon-subtle"
+            onClick={onCreateSession}
+            disabled={!hasProject}
+            title="Nueva conversacion"
+            aria-label="Nueva conversacion"
+          >
+            <Plus size={14} />
+          </button>
+        </div>
       </div>
 
       <div ref={scrollContainerRef} className="chat-messages" onScroll={handleChatScroll}>
@@ -1545,6 +1571,41 @@ export const ChatPane = memo(function ChatPane({
                                 </span>
                               )}
                             </div>
+                            {isLatestBlock &&
+                              !isRunning &&
+                              lastVerificationSummary &&
+                              lastVerificationSummary.edited_files.length > 0 && (
+                                <div className="turn-verification-strip" role="status">
+                                  {Object.keys(lastVerificationSummary.unresolved_syntax_warnings ?? {}).length > 0 ? (
+                                    <span className="verify-pill is-warn">
+                                      <AlertTriangle size={11} />
+                                      <span>
+                                        Advertencias sintácticas sin resolver (
+                                        {Object.keys(lastVerificationSummary.unresolved_syntax_warnings ?? {}).length})
+                                      </span>
+                                    </span>
+                                  ) : lastVerificationSummary.verified ? (
+                                    <span className="verify-pill is-ok">
+                                      <CheckCircle2 size={11} />
+                                      <span>
+                                        Verificado ({lastVerificationSummary.verification_commands.length}{' '}
+                                        {lastVerificationSummary.verification_commands.length === 1 ? 'prueba' : 'pruebas'})
+                                      </span>
+                                    </span>
+                                  ) : (
+                                    <span className="verify-pill is-neutral">
+                                      <AlertTriangle size={11} />
+                                      <span>Sin pruebas ejecutadas tras editar</span>
+                                    </span>
+                                  )}
+                                  {lastVerificationSummary.reviewed && (
+                                    <span className="verify-pill is-ok">
+                                      <Shield size={11} />
+                                      <span>Diff auditado</span>
+                                    </span>
+                                  )}
+                                </div>
+                              )}
                           </>
                         )}
 
@@ -1706,6 +1767,8 @@ export const ChatPane = memo(function ChatPane({
         onChangeMode={onChangeMode}
         reasoningEffort={reasoningEffort}
         onChangeReasoningEffort={onChangeReasoningEffort}
+        qualityProfile={qualityProfile}
+        onChangeQualityProfile={onChangeQualityProfile}
         localModels={localModels}
         basaltPacks={basaltPacks}
         llmEngine={llmEngine}

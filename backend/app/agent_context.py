@@ -16,7 +16,7 @@ from .models import EditorContextIn
 from .tools import extract_file_outline_sync
 from .workspace import WorkspaceSecurityError, list_all_files, read_project_rules, resolve_safe_path
 
-_DISCOVERY_TOOLS = {"list_dir", "find_files", "grep_search", "read_file", "file_outline", "inspect_image", "search_memory"}
+_DISCOVERY_TOOLS = {"list_dir", "find_files", "grep_search", "read_file", "file_outline", "inspect_image", "render_preview", "search_memory"}
 _CONSULTATIVE_READONLY_TOOLS = frozenset(_DISCOVERY_TOOLS)
 _BROAD_DISCOVERY_TOOLS = {"list_dir", "find_files", "grep_search"}
 _PRODUCTIVE_ACTION_TOOLS = {"write_file", "edit_file", "delete_file", "run_subagent", "ask_question", "save_artifact", "remember_fact"}
@@ -364,7 +364,8 @@ def _estimate_payload_tokens(
 ) -> int:
     total = sum(_estimate_message_tokens(m) for m in messages)
     if tools:
-        total += (len(json.dumps(tools, ensure_ascii=False)) + 2) // 3
+        # Los esquemas JSON de herramientas se tokenizan mas compacto (~4 chars/token en BPE)
+        total += (len(json.dumps(tools, ensure_ascii=False, separators=(",", ":"))) + 3) // 4
     return total
 
 

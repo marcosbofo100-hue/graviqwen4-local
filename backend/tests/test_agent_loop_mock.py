@@ -4008,3 +4008,81 @@ def test_persistent_project_memory_persists_across_sessions_and_preserves_kv_cac
         assert "Memoria verificada del proyecto" not in s2_t2_last_user
 
 
+def test_max_quality_profile_runs_automatic_adversarial_diff_review_and_fixes_findings(
+    tmp_path: Path,
+) -> None:
+    """En quality_profile='max_quality', sube auto a high y ejecuta automaticamente el revisor de diff; si hay HALLAZGOS, obliga a corregir antes de cerrar."""
+
+    def tc(cid: str, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "id": cid,
+            "type": "function",
+            "function": {"name": name, "arguments": json.dumps(args)},
+        }
+
+    fake = FakeLlamaClient(
+        [
+            # 1) Edita math_ops.py con bug (division sin validar 0)
+            [{"type": "done", "result": StreamResult(tool_calls=[tc("e1", "edit_file", {"path": "math_ops.py", "target": "return a / b", "replacement": "return a / b  # ok"})])}],
+            # 2) Intenta cerrar -> max_quality dispara automaticamente el subagente revisor
+            [{"type": "done", "result": StreamResult(content="Listo.")}],
+            # 3) Subagente revisor detecta HALLAZGOS
+            [{"type": "done", "result": StreamResult(content="VEREDICTO: HALLAZGOS\n1. [ALTO] math_ops.py:2 — Falta validar b == 0.")}],
+            # 4) Agente principal recibe los hallazgos y corrige el archivo
+            [{"type": "done", "result": StreamResult(tool_calls=[tc("e2", "edit_file", {"path": "math_ops.py", "target": "return a / b  # ok", "replacement": "return 0.0 if b == 0 else a / b"})])}],
+            # 5) Cierra con el fix aplicado
+            [{"type": "done", "result": StreamResult(content="Corregida validacion de division por cero tras auditoria.")}],
+        ]
+    )
+    ws, app = make_test_app(tmp_path, fake)
+    (ws / "math_ops.py").write_text("def div(a: float, b: float) -> float:\n    return a / b\n", encoding="utf-8")
+
+    with TestClient(app) as client:
+        proj = client.post("/api/projects", json={"root_path": str(ws)}).json()
+        sess = client.post(f"/api/projects/{proj['id']}/sessions", json={"mode": "execute"}).json()
+        resp = client.post(
+            f"/api/sessions/{sess['id']}/messages",
+            json={"content": "Ajusta div", "reasoning_effort": "auto", "quality_profile": "max_quality"},
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert "division por cero" in body["message"]["content"]
+        assert body["verification"]["reviewed"] is True
+        assert body["verification"]["quality_profile"] == "max_quality"
+        # Primera llamada subio a high por max_quality aunque el mensaje era corto
+        assert fake.calls[0]["reasoning_effort"] == "high"
+        # Llamada 3 (idx 2) fue el revisor automatico
+        assert fake.calls[2]["session_id"] == f"{sess['id']}:review"
+        assert "0.0 if b == 0" in (ws / "math_ops.py").read_text(encoding="utf-8")
+
+
+def test_session_handoff_creates_fresh_session_with_clean_summary(tmp_path: Path) -> None:
+    """POST /api/sessions/{id}/handoff genera un relevo limpio y abre una sesion nueva sin mensajes viejos."""
+    fake = FakeLlamaClient(
+        [
+            [{"type": "done", "result": StreamResult(content="Implementamos modulo auth en auth.py.")}],
+            # Llamada del generador de handoff
+            [{"type": "done", "result": StreamResult(content="1. Objetivo: auth listo.\n2. Archivos: auth.py.\n3. Pendiente: tests.")}],
+        ]
+    )
+    ws, app = make_test_app(tmp_path, fake)
+    with TestClient(app) as client:
+        proj = client.post("/api/projects", json={"root_path": str(ws)}).json()
+        s1 = client.post(f"/api/projects/{proj['id']}/sessions", json={"title": "Auth", "mode": "execute"}).json()
+        r1 = client.post(f"/api/sessions/{s1['id']}/messages", json={"content": "Revisa auth"})
+        assert r1.status_code == 200
+
+        hf = client.post(f"/api/sessions/{s1['id']}/handoff")
+        assert hf.status_code == 200
+        data = hf.json()
+        fresh = data["session"]
+        assert fresh["id"] != s1["id"]
+        assert "(fresca)" in fresh["title"]
+        assert "auth.py" in (fresh.get("compacted_summary") or "")
+
+        detail = client.get(f"/api/sessions/{fresh['id']}").json()
+        assert detail["messages"] == []
+        assert detail["session"]["compacted_summary"] == data["handoff_summary"]
+
+
+

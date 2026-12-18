@@ -42,6 +42,7 @@ from .tools_diff import (
 )
 from .gpu_yield import GpuYieldManager, detect_command_needs_gpu, detect_cuda_oom_in_output
 from .tools_exec import BACKEND_VENV_DIR, _clean_child_env, execute_powershell_command
+from .tools_preview import render_preview_sync
 from .tools_prompts import assistant_message_asked_question, detect_consultative_question
 from .workspace import IGNORED_DIRS, WorkspaceSecurityError, resolve_safe_path
 
@@ -363,14 +364,31 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "render_preview",
+            "description": "Renderiza un HTML local o URL localhost en navegador headless y devuelve su captura visual + errores de consola/red.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target": {"type": "string", "description": "Ruta relativa de archivo HTML o URL http://localhost/127.0.0.1."},
+                    "viewport": {"type": "string", "description": "Resolucion WxH (defecto '1440x900', ej. '390x844' movil)."},
+                    "full_page": {"type": "boolean", "description": "Capturar pagina completa (defecto true)."},
+                    "wait_ms": {"type": "integer", "description": "Espera tras carga en ms (300-5000, defecto 1200)."},
+                },
+                "required": ["target"],
+            },
+        },
+    },
 ]
 
-READONLY_TOOL_NAMES = {"list_dir", "find_files", "grep_search", "read_file", "file_outline", "inspect_image", "save_artifact", "update_steps", "ask_question", "search_memory", "remember_fact"}
+READONLY_TOOL_NAMES = {"list_dir", "find_files", "grep_search", "read_file", "file_outline", "inspect_image", "render_preview", "save_artifact", "update_steps", "ask_question", "search_memory", "remember_fact"}
 PLAN_TOOLS_SCHEMA = [t for t in TOOLS_SCHEMA if t["function"]["name"] in READONLY_TOOL_NAMES]
 SUBAGENT_REVIEW_TOOLS_SCHEMA = [
     t
     for t in TOOLS_SCHEMA
-    if t["function"]["name"] in ("list_dir", "find_files", "grep_search", "read_file", "file_outline", "inspect_image", "search_memory")
+    if t["function"]["name"] in ("list_dir", "find_files", "grep_search", "read_file", "file_outline", "inspect_image", "render_preview", "search_memory")
 ]
 SUBAGENT_EDIT_TOOLS_SCHEMA = [
     t
@@ -486,6 +504,7 @@ class ToolExecutor:
             "run_subagent": self._run_subagent,
             "remember_fact": self._remember_fact,
             "search_memory": self._search_memory,
+            "render_preview": self._render_preview,
         }
         handler = handlers.get(name)
         if not handler:
@@ -1470,3 +1489,22 @@ class ToolExecutor:
                 for m in items
             ],
         }
+
+    async def _render_preview(self, args: dict[str, Any]) -> dict[str, Any]:
+        target = str(args.get("target") or "").strip()
+        viewport = str(args.get("viewport") or "1440x900").strip()
+        full_page = bool(args.get("full_page", True))
+        try:
+            wait_ms = max(300, min(5000, int(args.get("wait_ms") or 1200)))
+        except (TypeError, ValueError):
+            wait_ms = 1200
+        return await asyncio.to_thread(
+            render_preview_sync,
+            project_root=self.project_root,
+            storage=self.storage,
+            project_id=self.project_id,
+            target=target,
+            viewport=viewport,
+            full_page=full_page,
+            wait_ms=wait_ms,
+        )

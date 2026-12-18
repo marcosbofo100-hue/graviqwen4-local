@@ -596,8 +596,9 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
             verification_commands_passed: list[str] = []
             diff_reviewed_in_turn = False
             verification_gate_count = 0
+            max_quality_review_count = 0
             pending_verification_note: str | None = None
-            pure_readonly_tools = {"list_dir", "find_files", "grep_search", "read_file", "file_outline", "inspect_image", "update_steps", "search_memory"}
+            pure_readonly_tools = {"list_dir", "find_files", "grep_search", "read_file", "file_outline", "inspect_image", "render_preview", "update_steps", "search_memory"}
 
             def _tool_signature(name: str, args: dict[str, Any]) -> tuple[str, str]:
                 """Firma estable de una llamada de herramienta.
@@ -756,6 +757,8 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                         attachments_count=len(req.attachments),
                         history=history,
                     )
+                    if req.quality_profile == "max_quality" and req.reasoning_effort == "auto":
+                        turn_base_effort = "high"
                     if consultative_pause_active and req.reasoning_effort == "auto":
                         turn_base_effort = "high"
                 iter_reasoning_effort = (
@@ -1114,11 +1117,67 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                                 )
                                 continue
 
+                    # Perfil "Maxima Calidad": auditoria adversarial automatica del diff antes de cerrar
+                    if (
+                        req.quality_profile == "max_quality"
+                        and req.mode in ("execute", "orchestrator")
+                        and not consultative_pause_active
+                        and not cancel_ev.is_set()
+                        and all_edited_files_in_turn
+                        and not diff_reviewed_in_turn
+                        and max_quality_review_count < 1
+                        and iteration < self.settings.max_iterations - 1
+                        and not assistant_message_asked_question(assistant_msg)
+                    ):
+                        max_quality_review_count += 1
+                        review_res = await self._execute_subagent(
+                            session_id=session_id,
+                            project_id=project["id"],
+                            project_root=project_root,
+                            diff_policy=req.diff_policy,
+                            auto_approve_readonly_cmds=req.auto_approve_readonly_cmds,
+                            command_policy=effective_cmd_policy,
+                            allowed_prefixes_provider=_allowed_prefixes_cb,
+                            reasoning_effort="high",
+                            allow_edit_subagent=False,
+                            emit_event=emit_event,
+                            cancel_ev=cancel_ev,
+                            args={
+                                "role": "Revisor de Diff (Maxima Calidad)",
+                                "mode": "review",
+                                "max_steps": 8,
+                                "task": (
+                                    f"Audita los cambios realizados para la peticion del usuario: {(req.content or '')[:400]}"
+                                ),
+                            },
+                        )
+                        diff_reviewed_in_turn = bool(review_res.get("ok"))
+                        review_summary = str(review_res.get("summary") or "").strip()
+                        has_findings = (
+                            "VEREDICTO: HALLAZGOS" in review_summary.upper()
+                            and "VEREDICTO: APROBADO" not in review_summary.upper()
+                        )
+                        if has_findings:
+                            pending_verification_note = (
+                                "[AUDITORIA ADVERSARIAL (PERFIL MAXIMA CALIDAD) — HALLAZGOS DETECTADOS:\n"
+                                f"{_truncate_middle(review_summary, 2800)}\n"
+                                "Analiza estos hallazgos reales, corrige los defectos validos y verifica antes de cerrar tu respuesta final.]"
+                            )
+                            await emit_event(
+                                {
+                                    "type": "verification_gate",
+                                    "reason": "adversarial_review_findings",
+                                    "files": list(all_edited_files_in_turn),
+                                }
+                            )
+                            continue
+
                     verification_summary = {
                         "edited_files": list(all_edited_files_in_turn),
                         "verified": bool(verification_commands_passed) and not edited_code_files_since_verify,
                         "verification_commands": list(verification_commands_passed),
                         "reviewed": diff_reviewed_in_turn,
+                        "quality_profile": req.quality_profile,
                         "unresolved_syntax_warnings": dict(unresolved_syntax_warnings),
                     }
                     await emit_event(

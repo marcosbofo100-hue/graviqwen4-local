@@ -108,6 +108,7 @@ def register(app: FastAPI, st: AppState) -> None:
                         content=str(msg.get("content", "")),
                         mode=msg.get("mode", "execute"),
                         reasoning_effort=msg.get("reasoning_effort", "auto"),
+                        quality_profile=msg.get("quality_profile", "standard"),
                         diff_policy=msg.get("diff_policy", "auto"),
                         auto_approve_readonly_cmds=bool(msg.get("auto_approve_readonly_cmds", True)),
                         command_policy=msg.get("command_policy"),

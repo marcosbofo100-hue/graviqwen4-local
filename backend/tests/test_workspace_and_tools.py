@@ -1047,3 +1047,48 @@ def test_file_outline_includes_exact_python_and_ts_signatures(tmp_path: Path) ->
     assert "includeDiffs: boolean = false" in ts_out["outline"]
 
 
+def test_render_preview_target_validation_and_attachment_creation(tmp_path: Path, monkeypatch) -> None:
+    """render_preview bloquea URLs externas, acepta HTML local/localhost y guarda captura como adjunto visual."""
+    from io import BytesIO
+    from PIL import Image
+    from app import tools_preview
+    from app.workspace import WorkspaceSecurityError
+
+    _ws, st, proj, _sess, _ap, _events, _ex = make_executor(tmp_path)
+    (tmp_path / "landing.html").write_text("<html><body><h1>Hola</h1></body></html>", encoding="utf-8")
+
+    # Bloqueo de dominios externos
+    try:
+        tools_preview._resolve_preview_target(tmp_path, "https://example.com")
+        assert False, "Debio bloquear URL externa"
+    except WorkspaceSecurityError:
+        pass
+
+    # Localhost permitido
+    url, label = tools_preview._resolve_preview_target(tmp_path, "http://127.0.0.1:5173/")
+    assert url == "http://127.0.0.1:5173/" and label == "http://127.0.0.1:5173/"
+
+    # Captura simulada -> verifica procesamiento multimodal y guardado como attachment_id
+    def fake_pw_capture(url: str, out_png: Path, **kwargs):
+        buf = BytesIO()
+        Image.new("RGB", (640, 480), color=(30, 60, 120)).save(buf, format="PNG")
+        out_png.write_bytes(buf.getvalue())
+        return {"engine": "playwright", "doc_height": 480, "console_errors": ["[error] boom"], "failed_requests": []}
+
+    monkeypatch.setattr(tools_preview, "_capture_with_playwright", fake_pw_capture)
+    res = tools_preview.render_preview_sync(
+        project_root=tmp_path,
+        storage=st,
+        project_id=proj["id"],
+        target="landing.html",
+        viewport="1280x720",
+    )
+    assert res["ok"] is True
+    assert res["attachment_id"]
+    assert res["engine"] == "playwright"
+    assert res["viewport"] == "1280x720"
+    assert res["console_errors"] == ["[error] boom"]
+    assert st.get_attachment(res["attachment_id"]) is not None
+
+
+

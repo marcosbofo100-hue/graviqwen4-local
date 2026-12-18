@@ -226,6 +226,88 @@ class CompactionMixin:
         await emit_event({"type": "context_compacted", "summary": summary_text, "prompt_tokens_before": last_prompt_tokens})
         return session
 
+    async def generate_session_handoff(self, session_id: str) -> str:
+        """Genera un resumen limpio de relevo (handoff) para abrir una sesion fresca sin arrastrar ruido."""
+        session = self.storage.get_session(session_id)
+        if not session:
+            raise KeyError(f"Sesion no encontrada: {session_id}")
+        history = self.storage.list_messages(session_id)
+        prev_summary = (session.get("compacted_summary") or "").strip()
+        prev_rowid = int(session.get("compacted_before_rowid") or 0)
+        recent = (
+            [m for m in history if int(m.get("_rowid") or 0) >= prev_rowid]
+            if prev_rowid > 0
+            else history
+        )
+        lines: list[str] = []
+        if prev_summary:
+            lines.append(f"RESUMEN PREVIO:\n{prev_summary[:4000]}\n")
+        for m in recent[-30:]:
+            role = str(m.get("role") or "")
+            if role not in ("user", "assistant"):
+                continue
+            txt = _truncate_middle((m.get("content") or "").strip(), 1800)
+            if txt:
+                lines.append(f"{role.upper()}: {txt}")
+
+        diffs = self.storage.list_diffs(session_id)
+        touched = list(dict.fromkeys(str(d.get("rel_path") or "") for d in diffs if d.get("status") == "approved" and d.get("rel_path")))
+        if touched:
+            lines.append(f"\nARCHIVOS MODIFICADOS EN LA SESION: {', '.join(touched[:25])}")
+
+        active_steps = [
+            f"{idx}. [{s.get('status', 'pending')}] {s.get('title', '')}"
+            for idx, s in enumerate(session.get("steps") or [], start=1)
+            if isinstance(s, dict) and str(s.get("title") or "").strip()
+        ]
+        if active_steps:
+            lines.append("\nCHECKLIST ACTUAL:\n" + "\n".join(active_steps))
+
+        if not lines:
+            return "Sesion iniciada como continuacion limpia."
+
+        prompt = (
+            "Redacta un relevo tecnico (handoff) limpio, conciso y estructurado en espanol para continuar "
+            "este trabajo en una SESION NUEVA con contexto fresco. Incluye 4 secciones breves:\n"
+            "1. Objetivo y estado actual\n"
+            "2. Archivos tocados y hallazgos verificados (rutas exactas)\n"
+            "3. Decisiones y restricciones vigentes del usuario\n"
+            "4. Proximos pasos pendientes\n\n"
+            + "\n".join(lines)[:48000]
+        )
+
+        handoff_text = ""
+        try:
+            async with self._inference_turn():
+                async for ev in self.llama.stream_chat(
+                    messages=[{"role": "user", "content": prompt}],
+                    tools=None,
+                    reasoning_effort="off",
+                    temperature=0.1,
+                    max_tokens=2048,
+                    session_id=f"{session_id}:handoff",
+                ):
+                    if ev["type"] == "done":
+                        handoff_text = ev["result"].content.strip()
+        except Exception:
+            handoff_text = ""
+
+        if handoff_text:
+            return handoff_text
+
+        # Fallback determinista si el motor LLM esta desconectado o ocupado
+        fallback = []
+        if prev_summary:
+            fallback.append(prev_summary[:2500])
+        if touched:
+            fallback.append(f"Archivos modificados: {', '.join(touched[:20])}")
+        if active_steps:
+            fallback.append("Checklist:\n" + "\n".join(active_steps))
+        for m in recent[-4:]:
+            if m.get("role") in ("user", "assistant") and (m.get("content") or "").strip():
+                fallback.append(f"- {m['role'].upper()}: {(m['content'] or '').strip()[:300]}")
+        return "\n\n".join(fallback).strip() or "Continuacion en sesion fresca."
+
     async def _finalize_interrupted_turn(
         self,
         *,

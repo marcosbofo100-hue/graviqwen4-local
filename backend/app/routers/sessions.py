@@ -86,6 +86,33 @@ def register(app: FastAPI, st: AppState) -> None:
                 lines.append("")
         return {"session_id": session_id, "title": sess["title"], "markdown": "\n".join(lines)}
 
+    @app.post("/api/sessions/{session_id}/handoff")
+    async def handoff_to_fresh_session(session_id: str) -> dict[str, Any]:
+        """Crea una sesion nueva con contexto limpio y un relevo estructurado de la sesion actual."""
+        sess = storage.get_session(session_id)
+        if not sess:
+            raise HTTPException(status_code=404, detail="Sesion no encontrada")
+        if orchestrator.is_running(session_id):
+            raise HTTPException(status_code=409, detail="Deten primero la ejecucion actual antes de pasar a sesion fresca.")
+        proj = storage.get_project(sess["project_id"])
+        if not proj:
+            raise HTTPException(status_code=404, detail="Proyecto no encontrado")
+
+        summary = await orchestrator.generate_session_handoff(session_id)
+        base_title = str(sess.get("title") or "Sesion").replace(" (fresca)", "").strip()
+        new_title = f"{base_title[:95]} (fresca)"
+        created = storage.create_session(
+            sess["project_id"],
+            new_title,
+            sess.get("mode") or "execute",
+            sess.get("reasoning_effort") or "auto",
+        )
+        if proj.get("is_scratch"):
+            storage.resolve_workspace_root(proj, created["id"])
+        storage.update_session_settings(created["id"], compacted_summary=summary)
+        fresh = storage.get_session(created["id"]) or created
+        return {"session": fresh, "handoff_summary": summary}
+
     def _attach_previews(messages: list[dict[str, Any]]) -> None:
         # Resolver previews de adjuntos en una sola consulta SQLite.
         attachment_ids = [aid for msg in messages for aid in (msg.get("attachments") or [])]

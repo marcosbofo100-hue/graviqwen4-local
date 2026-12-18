@@ -20,6 +20,7 @@ DEFAULT_UI_SETTINGS: dict[str, Any] = {
     "theme": "antigravity",
     "mode": "execute",
     "reasoning_effort": "auto",
+    "quality_profile": "standard",
     "diff_policy": "auto",
     "auto_approve_readonly_cmds": True,
     "command_policy": "smart",

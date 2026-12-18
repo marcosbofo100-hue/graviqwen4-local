@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field
 
 ReasoningEffort = Literal["auto", "off", "low", "high", "xhigh"]
 AgentMode = Literal["plan", "execute", "orchestrator"]
+QualityProfile = Literal["standard", "max_quality"]
 DiffPolicy = Literal["ask", "auto"]
 DecisionType = Literal["approve", "reject"]
 ReviewDecision = Literal["accept", "reject"]
@@ -221,6 +222,7 @@ class UiSettingsIn(BaseModel):
     theme: ThemeName | None = None
     mode: AgentMode | None = None
     reasoning_effort: ReasoningEffort | None = None
+    quality_profile: QualityProfile | None = None
     diff_policy: DiffPolicy | None = None
     auto_approve_readonly_cmds: bool | None = None
     command_policy: CommandPolicy | None = None
@@ -249,6 +251,7 @@ class ChatTurnRequest(BaseModel):
     content: str
     mode: AgentMode = "execute"
     reasoning_effort: ReasoningEffort = "auto"
+    quality_profile: QualityProfile = "standard"
     diff_policy: DiffPolicy = "auto"
     auto_approve_readonly_cmds: bool = True
     command_policy: CommandPolicy | None = None

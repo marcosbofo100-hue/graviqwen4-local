@@ -12,6 +12,7 @@ import {
   MicOff,
   Plus,
   Settings2,
+  Shield,
   Sparkles,
   X,
 } from 'lucide-react';
@@ -24,6 +25,7 @@ import type {
   BasaltPackInfo,
   DictationLanguage,
   LocalModelInfo,
+  QualityProfile,
   ReasoningEffort,
 } from '../types';
 import {
@@ -47,6 +49,8 @@ interface ChatComposerProps {
   onChangeMode: (mode: AgentMode) => void;
   reasoningEffort: ReasoningEffort;
   onChangeReasoningEffort: (effort: ReasoningEffort) => void;
+  qualityProfile?: QualityProfile;
+  onChangeQualityProfile?: (profile: QualityProfile) => void;
   localModels: LocalModelInfo[];
   basaltPacks?: BasaltPackInfo[];
   llmEngine?: string;
@@ -93,6 +97,8 @@ export const ChatComposer = memo(function ChatComposer({
   onChangeMode,
   reasoningEffort,
   onChangeReasoningEffort,
+  qualityProfile = 'standard',
+  onChangeQualityProfile,
   localModels,
   basaltPacks = [],
   llmEngine = 'llama.cpp',
@@ -696,6 +702,25 @@ export const ChatComposer = memo(function ChatComposer({
               <option value="high">High</option>
               <option value="xhigh">XHigh</option>
             </select>
+
+            {onChangeQualityProfile && (
+              <button
+                type="button"
+                className={`composer-quality-btn ${qualityProfile === 'max_quality' ? 'is-max' : ''}`}
+                disabled={isRunning}
+                onClick={() =>
+                  onChangeQualityProfile(qualityProfile === 'max_quality' ? 'standard' : 'max_quality')
+                }
+                title={
+                  qualityProfile === 'max_quality'
+                    ? 'Perfil Máxima Calidad ACTIVO: razonamiento High, compuerta de verificación estricta y auditoría adversarial automática de diffs. Clic para volver a Estándar.'
+                    : 'Activar perfil Máxima Calidad (High + compuerta de verificación + revisor adversarial automático de diffs)'
+                }
+              >
+                <Shield size={11} />
+                <span>{qualityProfile === 'max_quality' ? 'Máx. calidad' : 'Estándar'}</span>
+              </button>
+            )}
 
             <div ref={modelPopoverRef} className="composer-model-wrap">
               <button

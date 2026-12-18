@@ -411,6 +411,12 @@ export const api = {
       `/api/sessions/${sessionId}/export`,
     ),
 
+  handoffSession: (sessionId: string) =>
+    request<{ session: Session; handoff_summary: string }>(
+      `/api/sessions/${sessionId}/handoff`,
+      { method: 'POST' },
+    ),
+
   decideDiff: (diffId: string, decision: DecisionType) =>
     request<{ ok: boolean; resolved_live: boolean; decision?: DecisionType; diff?: DiffProposal }>(
       `/api/diffs/${diffId}/decision`,

@@ -1,5 +1,6 @@
 export type AgentMode = 'plan' | 'execute' | 'orchestrator';
 export type ReasoningEffort = 'auto' | 'off' | 'low' | 'high' | 'xhigh';
+export type QualityProfile = 'standard' | 'max_quality';
 export type DiffPolicy = 'ask' | 'auto';
 export type CommandPolicy = 'strict' | 'smart' | 'workspace_auto';
 export type DecisionType = 'approve' | 'reject';
@@ -14,6 +15,7 @@ export interface UiSettings {
   theme: ThemeName;
   mode: AgentMode;
   reasoning_effort: ReasoningEffort;
+  quality_profile?: QualityProfile;
   diff_policy: DiffPolicy;
   auto_approve_readonly_cmds: boolean;
   command_policy: CommandPolicy;
@@ -85,6 +87,15 @@ export type TaskStepStatus = 'pending' | 'in_progress' | 'done' | 'failed' | 'sk
 export interface TaskStepItem {
   title: string;
   status: TaskStepStatus;
+}
+
+export interface TurnVerificationSummary {
+  edited_files: string[];
+  verified: boolean;
+  verification_commands: string[];
+  reviewed: boolean;
+  quality_profile?: QualityProfile;
+  unresolved_syntax_warnings?: Record<string, string>;
 }
 
 export interface Session {

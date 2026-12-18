@@ -54,6 +54,7 @@ import type {
   Message,
   PendingUserQuestion,
   Project,
+  QualityProfile,
   QuestionSubmitPayload,
   ReasoningEffort,
   ReviewDecision,
@@ -64,6 +65,7 @@ import type {
   TaskStepItem,
   Telemetry,
   TerminalEntry,
+  TurnVerificationSummary,
   UiSettings,
   WsEvent,
 } from './types';
@@ -72,6 +74,7 @@ const DEFAULT_UI_SETTINGS: UiSettings = {
   theme: 'antigravity',
   mode: 'execute',
   reasoning_effort: 'auto',
+  quality_profile: 'standard',
   diff_policy: 'auto',
   auto_approve_readonly_cmds: true,
   command_policy: 'smart',
@@ -117,6 +120,11 @@ export function App() {
 
   const [mode, setMode] = useState<AgentMode>('execute');
   const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffort>('auto');
+  const [qualityProfile, setQualityProfile] = useState<QualityProfile>('standard');
+  const [handoffBusy, setHandoffBusy] = useState(false);
+  const [lastVerificationBySession, setLastVerificationBySession] = useState<
+    Record<string, TurnVerificationSummary>
+  >({});
 
   const [isRunning, setIsRunning] = useState(false);
   const isRunningRef = useRef(isRunning);
@@ -811,6 +819,9 @@ export function App() {
             setChatOpen(isNarrowScreen ? false : (cfgRes.settings.chat_open ?? true));
             setMode(cfgRes.settings.mode);
             setReasoningEffort(cfgRes.settings.reasoning_effort);
+            if (cfgRes.settings.quality_profile === 'max_quality' || cfgRes.settings.quality_profile === 'standard') {
+              setQualityProfile(cfgRes.settings.quality_profile);
+            }
           }
         } catch {
           // Usar defaults si /api/settings aun no responde
@@ -1204,9 +1215,13 @@ export function App() {
               notifyProjectSessionsChanged(projId);
             }
             break;
-          case 'run_finished':
+          case 'run_finished': {
             lostConnectionDuringRun = false;
             setPendingQuestion(null);
+            const verRaw = (ev as { verification?: TurnVerificationSummary }).verification;
+            if (verRaw && typeof verRaw === 'object') {
+              setLastVerificationBySession((prev) => ({ ...prev, [sid]: verRaw }));
+            }
             if (ev.reason === 'max_iterations') {
               setSessionInterruptNote({
                 sessionId: sid,
@@ -1241,6 +1256,7 @@ export function App() {
             void loadSessionDetail(sid, { expectedProjectId: projId });
             void refreshTelemetry();
             break;
+          }
           case 'gpu_yield_status': {
             const msg = typeof (ev as { message?: unknown }).message === 'string'
               ? String((ev as { message?: string }).message)
@@ -1347,6 +1363,23 @@ export function App() {
     setSessions((prev) => [created, ...prev]);
     notifyProjectSessionsChanged(activeProject.id);
     await loadSessionDetail(created.id, { expectedProjectId: activeProject.id });
+  }
+
+  async function handleHandoffSession() {
+    if (!activeProject || !activeSession || isRunning || handoffBusy) return;
+    setHandoffBusy(true);
+    setErrorMsg(null);
+    try {
+      const res = await api.handoffSession(activeSession.id);
+      const created = res.session;
+      setSessions((prev) => [created, ...prev]);
+      notifyProjectSessionsChanged(activeProject.id);
+      await loadSessionDetail(created.id, { expectedProjectId: activeProject.id });
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'No se pudo generar la sesion fresca.');
+    } finally {
+      setHandoffBusy(false);
+    }
   }
 
   async function handleDeleteSession(sessionId: string) {
@@ -1838,6 +1871,12 @@ export function App() {
     unlockAudio();
     setErrorMsg(null);
     setSessionInterruptNote(null);
+    setLastVerificationBySession((prev) => {
+      if (!prev[activeSession.id]) return prev;
+      const next = { ...prev };
+      delete next[activeSession.id];
+      return next;
+    });
     setIsRunning(true);
     setRunPhase('prefill');
     setRunStartedAt(Date.now());
@@ -1871,6 +1910,7 @@ export function App() {
         content,
         mode,
         reasoning_effort: reasoningEffort,
+        quality_profile: qualityProfile,
         diff_policy: uiSettings.diff_policy,
         auto_approve_readonly_cmds: uiSettings.auto_approve_readonly_cmds,
         command_policy: uiSettings.command_policy,
@@ -2267,6 +2307,11 @@ export function App() {
     setReasoningEffort(effort);
     void persistUiSettings({ reasoning_effort: effort });
   });
+  const stableChangeQualityProfile = useEventCallback((profile: QualityProfile) => {
+    setQualityProfile(profile);
+    void persistUiSettings({ quality_profile: profile });
+  });
+  const stableHandoffSession = useEventCallback(handleHandoffSession);
   const stableActivateModel = useEventCallback(handleActivateModel);
   const stableOpenModelManager = useEventCallback(() => {
     void refreshModels();
@@ -2487,6 +2532,13 @@ export function App() {
               sessionId={activeSession?.id ?? null}
               sessionTitle={activeSession?.title ?? null}
               onCreateSession={stableCreateSession}
+              onHandoffSession={stableHandoffSession}
+              handoffBusy={handoffBusy}
+              lastVerificationSummary={
+                activeSession ? (lastVerificationBySession[activeSession.id] ?? null) : null
+              }
+              qualityProfile={qualityProfile}
+              onChangeQualityProfile={stableChangeQualityProfile}
               mode={mode}
               onChangeMode={stableChangeMode}
               messages={messages}
