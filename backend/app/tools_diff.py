@@ -861,6 +861,51 @@ def _read_head_bytes(target_path: Path, limit: int = 4096) -> bytes:
         return f.read(limit)
 
 
+def _format_python_signature(node: ast.FunctionDef | ast.AsyncFunctionDef, max_chars: int = 120) -> str:
+    """Formatea la firma exacta de parametros y retorno de una funcion/metodo Python via ast.unparse."""
+    try:
+        args_src = ast.unparse(node.args)
+    except Exception:
+        args_src = ""
+    ret_src = ""
+    if node.returns is not None:
+        try:
+            ret_src = f" -> {ast.unparse(node.returns)}"
+        except Exception:
+            ret_src = ""
+    sig = f"({args_src}){ret_src}"
+    sig = re.sub(r"\s+", " ", sig).strip()
+    if len(sig) > max_chars:
+        sig = sig[: max_chars - 3].rstrip() + "..."
+    return sig
+
+
+def _extract_jsts_signature_line(lines: list[str], start_idx: int, max_chars: int = 130) -> str:
+    """Extrae la firma compacta de una declaracion JS/TS aunque sus parametros ocupen varias lineas."""
+    first = lines[start_idx].strip()
+    if "(" not in first:
+        return first[:max_chars]
+    buf = [first]
+    paren_balance = first.count("(") - first.count(")")
+    j = start_idx + 1
+    while paren_balance > 0 and j < len(lines) and (j - start_idx) <= 8:
+        seg = lines[j].strip()
+        if seg:
+            buf.append(seg)
+            paren_balance += seg.count("(") - seg.count(")")
+        j += 1
+    joined = re.sub(r"\s+", " ", " ".join(buf)).strip()
+    # Recortar cuerpo si aparece '{' tras cerrar los parametros
+    close_pos = joined.rfind(")")
+    if close_pos != -1:
+        brace_pos = joined.find("{", close_pos)
+        if brace_pos != -1:
+            joined = joined[:brace_pos].rstrip()
+    if len(joined) > max_chars:
+        joined = joined[: max_chars - 3].rstrip() + "..."
+    return joined
+
+
 def extract_file_outline_sync(
     project_root: Path,
     rel_path: str,
@@ -900,12 +945,20 @@ def extract_file_outline_sync(
                 for child in ast.iter_child_nodes(node):
                     if isinstance(child, ast.ClassDef):
                         end_ln = getattr(child, "end_lineno", child.lineno)
-                        items.append(f"L{child.lineno}-L{end_ln}: class {prefix}{child.name}")
+                        bases = ""
+                        if child.bases:
+                            try:
+                                base_str = ", ".join(ast.unparse(b) for b in child.bases)
+                                bases = f"({base_str[:60]})"
+                            except Exception:
+                                bases = ""
+                        items.append(f"L{child.lineno}-L{end_ln}: class {prefix}{child.name}{bases}")
                         _walk(child, f"{prefix}{child.name}.")
                     elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
                         kind = "async def" if isinstance(child, ast.AsyncFunctionDef) else "def"
                         end_ln = getattr(child, "end_lineno", child.lineno)
-                        items.append(f"L{child.lineno}-L{end_ln}: {kind} {prefix}{child.name}()")
+                        sig = _format_python_signature(child)
+                        items.append(f"L{child.lineno}-L{end_ln}: {kind} {prefix}{child.name}{sig}")
 
             _walk(tree)
         except SyntaxError:
@@ -918,7 +971,8 @@ def extract_file_outline_sync(
         )
         for idx, ln in enumerate(lines, start=1):
             if pat.match(ln):
-                items.append(f"L{idx}: {ln.strip()[:100]}")
+                sig_line = _extract_jsts_signature_line(lines, idx - 1)
+                items.append(f"L{idx}: {sig_line}")
     elif not items and ext in {".css", ".scss", ".less"}:
         sec_pat = re.compile(
             r"^\s*/\*\s*[=\-]{3,}\s*(.+?)\s*[=\-]*\s*\*/|^\s*(@media|@keyframes|[.#][A-Za-z_][\w\-]*[^{]*)\{"
@@ -964,6 +1018,144 @@ def _match_eol(text: str, reference: str) -> str:
     if "\r\n" in reference and "\r\n" not in text and "\n" in text:
         return text.replace("\n", "\r\n")
     return text
+
+
+def _leading_ws(line: str) -> str:
+    i = 0
+    while i < len(line) and line[i] in (" ", "\t"):
+        i += 1
+    return line[:i]
+
+
+def _reindent_replacement(replacement: str, target_lead: str, actual_lead: str, *, eol: str, keep_trailing_eol: bool) -> str:
+    """Ajusta la indentacion de `replacement` segun el desplazamiento uniforme entre `target` y el archivo real."""
+    if not replacement:
+        return ""
+    repl_lines = replacement.splitlines(keepends=False)
+    had_trailing_nl = replacement.endswith(("\n", "\r"))
+    out_lines: list[str] = []
+    if actual_lead.startswith(target_lead):
+        add_prefix = actual_lead[len(target_lead) :]
+        for ln in repl_lines:
+            out_lines.append((add_prefix + ln) if ln.strip() else ln)
+    elif target_lead.startswith(actual_lead):
+        strip_prefix = target_lead[len(actual_lead) :]
+        for ln in repl_lines:
+            if ln.strip() and ln.startswith(strip_prefix):
+                out_lines.append(ln[len(strip_prefix) :])
+            else:
+                out_lines.append(ln)
+    else:
+        # Diferente mezcla tabs/espacios: ajustar por longitud numerica solo cuando todos usan espacios
+        diff = len(actual_lead) - len(target_lead)
+        for ln in repl_lines:
+            if not ln.strip():
+                out_lines.append(ln)
+            elif diff > 0:
+                out_lines.append((" " * diff) + ln)
+            elif diff < 0:
+                cut = min(-diff, len(_leading_ws(ln)))
+                out_lines.append(ln[cut:])
+            else:
+                out_lines.append(ln)
+    joined = eol.join(out_lines)
+    if keep_trailing_eol or had_trailing_nl:
+        joined += eol
+    return joined
+
+
+def _find_flexible_line_span(
+    original: str,
+    target: str,
+    replacement: str,
+) -> tuple[int, int, str] | None:
+    """Fallback seguro de edit_file tolerante a espacios finales o desplazamiento uniforme de indentacion.
+
+    Solo aplica si el bloque coincide EXACTAMENTE 1 vez en el archivo y conserva la estructura
+    relativa de indentacion entre lineas no vacias (cero ediciones ambiguas).
+    """
+    t_lines = target.splitlines(keepends=False)
+    if not t_lines or not any(ln.strip() for ln in t_lines):
+        return None
+
+    orig_lines = original.splitlines(keepends=True)
+    m = len(t_lines)
+    if m > len(orig_lines):
+        return None
+
+    offsets: list[int] = []
+    pos = 0
+    for ln in orig_lines:
+        offsets.append(pos)
+        pos += len(ln)
+    offsets.append(pos)
+
+    eol = "\r\n" if "\r\n" in original else "\n"
+    target_ended_nl = target.endswith(("\n", "\r"))
+
+    def _span_for_window(start_idx: int) -> tuple[int, int, bool]:
+        s_off = offsets[start_idx]
+        last_line = orig_lines[start_idx + m - 1]
+        e_off = offsets[start_idx + m]
+        last_had_nl = last_line.endswith(("\n", "\r"))
+        if not target_ended_nl and last_had_nl:
+            # No consumir el salto de linea final si el target no lo incluia
+            trim = 2 if last_line.endswith("\r\n") else 1
+            return s_off, e_off - trim, False
+        return s_off, e_off, last_had_nl
+
+    # Paso 1: coincidencia exacta ignorando solo espacios al final de linea
+    t_rstripped = [ln.rstrip(" \t\r\n") for ln in t_lines]
+    pass1_hits: list[int] = []
+    for i in range(len(orig_lines) - m + 1):
+        if all(orig_lines[i + k].rstrip(" \t\r\n") == t_rstripped[k] for k in range(m)):
+            pass1_hits.append(i)
+    if len(pass1_hits) == 1:
+        s_off, e_off, keep_nl = _span_for_window(pass1_hits[0])
+        adapted_r = _match_eol(replacement, original)
+        if keep_nl and adapted_r and not adapted_r.endswith(("\n", "\r")):
+            adapted_r += eol
+        return (s_off, e_off, adapted_r)
+    if len(pass1_hits) > 1:
+        return None
+
+    # Paso 2: coincidencia por contenido stripped con desplazamiento UNIFORME de indentacion
+    t_stripped = [ln.strip() for ln in t_lines]
+    t_leads = [_leading_ws(ln) for ln in t_lines]
+    first_ne = next(k for k, s in enumerate(t_stripped) if s)
+    pass2_hits: list[tuple[int, str, str]] = []
+
+    for i in range(len(orig_lines) - m + 1):
+        if not all(orig_lines[i + k].strip() == t_stripped[k] for k in range(m)):
+            continue
+        actual_lead_0 = _leading_ws(orig_lines[i + first_ne])
+        target_lead_0 = t_leads[first_ne]
+        delta_len = len(actual_lead_0) - len(target_lead_0)
+        consistent = True
+        for k in range(m):
+            if not t_stripped[k]:
+                continue
+            a_lead = _leading_ws(orig_lines[i + k])
+            t_lead = t_leads[k]
+            if (len(a_lead) - len(t_lead)) != delta_len:
+                consistent = False
+                break
+        if consistent:
+            pass2_hits.append((i, target_lead_0, actual_lead_0))
+
+    if len(pass2_hits) != 1:
+        return None
+
+    hit_idx, t_lead_0, a_lead_0 = pass2_hits[0]
+    s_off, e_off, keep_nl = _span_for_window(hit_idx)
+    reindented = _reindent_replacement(
+        replacement,
+        t_lead_0,
+        a_lead_0,
+        eol=eol,
+        keep_trailing_eol=keep_nl,
+    )
+    return (s_off, e_off, reindented)
 
 
 def _find_closest_line_hint(original: str, target: str) -> str:

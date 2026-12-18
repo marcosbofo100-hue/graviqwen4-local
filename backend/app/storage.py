@@ -207,6 +207,24 @@ class Storage:
             if "context_note" not in msg_cols:
                 conn.execute("ALTER TABLE messages ADD COLUMN context_note TEXT")
 
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS project_memories (
+                    id TEXT PRIMARY KEY,
+                    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                    category TEXT NOT NULL DEFAULT 'fact',
+                    title TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    source_session_id TEXT,
+                    verified INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_project_memories_project
+                    ON project_memories (project_id, updated_at DESC);
+                """
+            )
+
     # --- Projects ---
     @staticmethod
     def _decode_project(row: sqlite3.Row) -> dict[str, Any]:
@@ -977,6 +995,115 @@ class Storage:
                 pass
 
         return {"removed_rows": removed_rows, "removed_files": removed_files}
+
+    # --- Project Memories (persistent verified knowledge per project) ---
+    def upsert_project_memory(
+        self,
+        project_id: str,
+        *,
+        title: str,
+        content: str,
+        category: str = "fact",
+        source_session_id: str | None = None,
+        verified: bool = True,
+        max_per_project: int = 50,
+    ) -> dict[str, Any]:
+        """Guarda o actualiza un hecho verificado persistente asociado al proyecto."""
+        clean_title = " ".join(str(title or "").split()).strip()[:120]
+        clean_content = str(content or "").strip()[:1200]
+        clean_cat = str(category or "fact").strip().lower()[:32] or "fact"
+        if not clean_title or not clean_content:
+            raise ValueError("title y content son obligatorios para guardar memoria del proyecto.")
+        now = utc_now()
+        with self._connect() as conn:
+            existing = conn.execute(
+                "SELECT id FROM project_memories WHERE project_id = ? AND lower(trim(title)) = lower(trim(?)) LIMIT 1",
+                (project_id, clean_title),
+            ).fetchone()
+            if existing is not None:
+                mem_id = str(existing["id"])
+                conn.execute(
+                    """
+                    UPDATE project_memories
+                    SET category = ?, title = ?, content = ?, source_session_id = ?, verified = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (clean_cat, clean_title, clean_content, source_session_id, 1 if verified else 0, now, mem_id),
+                )
+            else:
+                mem_id = new_id()
+                conn.execute(
+                    """
+                    INSERT INTO project_memories (
+                        id, project_id, category, title, content, source_session_id, verified, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (mem_id, project_id, clean_cat, clean_title, clean_content, source_session_id, 1 if verified else 0, now, now),
+                )
+                if max_per_project > 0:
+                    conn.execute(
+                        """
+                        DELETE FROM project_memories
+                        WHERE project_id = ? AND id NOT IN (
+                            SELECT id FROM project_memories
+                            WHERE project_id = ?
+                            ORDER BY updated_at DESC, rowid DESC
+                            LIMIT ?
+                        )
+                        """,
+                        (project_id, project_id, max_per_project),
+                    )
+            row = conn.execute("SELECT * FROM project_memories WHERE id = ?", (mem_id,)).fetchone()
+        assert row is not None
+        out = dict(row)
+        out["verified"] = bool(out.get("verified", 1))
+        return out
+
+    def list_project_memories(
+        self,
+        project_id: str,
+        *,
+        query: str | None = None,
+        category: str | None = None,
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        """Lista o busca memorias verificadas de un proyecto ordenadas por mas recientes."""
+        eff_limit = max(1, min(50, int(limit or 20)))
+        clauses = ["project_id = ?"]
+        params: list[Any] = [project_id]
+        if category and str(category).strip():
+            clauses.append("lower(category) = lower(?)")
+            params.append(str(category).strip())
+        if query and str(query).strip():
+            terms = [t for t in str(query).strip().lower().split() if len(t) >= 2][:6]
+            if terms:
+                term_sql = []
+                for term in terms:
+                    like = f"%{term}%"
+                    term_sql.append("(lower(title) LIKE ? OR lower(content) LIKE ? OR lower(category) LIKE ?)")
+                    params.extend([like, like, like])
+                clauses.append("(" + " OR ".join(term_sql) + ")")
+        where_sql = " AND ".join(clauses)
+        params.append(eff_limit)
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM project_memories WHERE {where_sql} ORDER BY updated_at DESC, rowid DESC LIMIT ?",
+                tuple(params),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            item = dict(r)
+            item["verified"] = bool(item.get("verified", 1))
+            out.append(item)
+        return out
+
+    def delete_project_memory(self, project_id: str, memory_id: str) -> bool:
+        with self._connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM project_memories WHERE project_id = ? AND id = ?",
+                (project_id, memory_id),
+            )
+            return int(cur.rowcount or 0) > 0
 
     def maintain(self, *, run_vacuum: bool = False) -> None:
         """Ejecuta optimizacion y checkpoint WAL sobre SQLite (y VACUUM opcional)."""

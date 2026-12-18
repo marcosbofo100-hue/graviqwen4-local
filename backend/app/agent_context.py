@@ -16,10 +16,10 @@ from .models import EditorContextIn
 from .tools import extract_file_outline_sync
 from .workspace import WorkspaceSecurityError, list_all_files, read_project_rules, resolve_safe_path
 
-_DISCOVERY_TOOLS = {"list_dir", "find_files", "grep_search", "read_file", "file_outline", "inspect_image"}
+_DISCOVERY_TOOLS = {"list_dir", "find_files", "grep_search", "read_file", "file_outline", "inspect_image", "search_memory"}
 _CONSULTATIVE_READONLY_TOOLS = frozenset(_DISCOVERY_TOOLS)
 _BROAD_DISCOVERY_TOOLS = {"list_dir", "find_files", "grep_search"}
-_PRODUCTIVE_ACTION_TOOLS = {"write_file", "edit_file", "delete_file", "run_subagent", "ask_question", "save_artifact"}
+_PRODUCTIVE_ACTION_TOOLS = {"write_file", "edit_file", "delete_file", "run_subagent", "ask_question", "save_artifact", "remember_fact"}
 _VERIFIABLE_CODE_EXTENSIONS = frozenset({
     ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
     ".ps1", ".psm1", ".go", ".rs", ".java", ".cs", ".c", ".cpp", ".h", ".hpp",
@@ -557,6 +557,28 @@ def _format_editor_context_note(editor_context: EditorContextIn | None) -> str:
     return "\n\n[Contexto del editor IDE: " + " | ".join(parts) + "]"
 
 
+def _format_project_memory_note(memories: list[dict[str, Any]] | None, *, max_chars: int = 1600) -> str:
+    """Formatea memorias verificadas del proyecto de forma compacta para inyeccion en turno inicial."""
+    if not memories:
+        return ""
+    lines: list[str] = []
+    used = 0
+    for m in memories:
+        cat = str(m.get("category") or "fact").strip()
+        title = str(m.get("title") or "").strip()
+        content = " ".join(str(m.get("content") or "").split()).strip()
+        if not title or not content:
+            continue
+        entry = f"- [{cat}] {title}: {content[:260]}"
+        if used + len(entry) + 1 > max_chars and lines:
+            break
+        lines.append(entry)
+        used += len(entry) + 1
+    if not lines:
+        return ""
+    return f"\n\n[Memoria verificada del proyecto ({len(lines)} entradas; usa `search_memory` para mas detalle):\n" + "\n".join(lines) + "]"
+
+
 def _append_text_note(content: str | list[dict[str, Any]], note: str) -> str | list[dict[str, Any]]:
     if not note:
         return content
@@ -583,7 +605,8 @@ def build_system_prefix(project_root: Path) -> str:
         "9. En tareas no triviales (3 o mas pasos), llama a `update_steps` al inicio de cada nueva peticion en paralelo con tus primeras herramientas (crea un checklist NUEVO solo para la peticion actual con el paso 1 en `in_progress`, NUNCA arrastres pasos `done` de peticiones previas). Dentro del mismo turno, conserva exactamente esos titulos al ir cambiando su `status` (solo agrega un paso si surge un bloqueo real nuevo) y marca todo `done` antes de tu respuesta final. En preguntas directas o de 1-2 pasos, omite `update_steps`.\n"
         "10. Si al analizar la peticion y el codigo real detectas discrepancias, reglas de negocio ambiguas o multiples arquitecturas/flujos validos (que no deban adivinarse), llama a `ask_question` con 1 a 4 preguntas y opciones concretas (marcando la recomendada con `(Recomendada)`) antes de editar. Si el usuario responde a una pregunta tuya con otra pregunta, pide tu recomendacion o expresa dudas en lugar de confirmar, NO edites ni ejecutes cambios: analiza su duda (usando solo lectura si necesitas comprobar datos), respondelo en el chat con analisis, opciones y recomendacion clara, y espera su confirmacion. Si todo es inequivoco o trivial, actua sin preguntar.\n"
         "11. Si `edit_file`/`write_file` devuelve `syntax_warning`, corrigelo de inmediato antes de seguir. Si necesitas analisis numerico o multimedia en Python (cv2, ffprobe, JSON), ejecuta UN solo script completo que imprima todas las metricas juntas en lugar de multiples llamadas cortas y no dejes scripts temporales `_tmp_*` sin borrar en el proyecto. Antes de cerrar tu respuesta final o ejecutar `git commit`, verifica sintaxis/tests en verde (`exit_code == 0`) y marca todos los pasos de `update_steps` como `done`; NUNCA hagas `git commit` si los tests fallaron o se colgaron por timeout.\n"
-        "12. En modo Ejecutar, `run_subagent` admite `mode='readonly'` (solo para aislar investigacion extensa o diagnosticos pesados exigiendo rutas, lineas, simbolos y cifras exactas) y `mode='review'` (auditoria adversarial independiente con contexto limpio sobre los diffs aplicados antes de cerrar cambios complejos o en 2+ archivos criticos); aplica siempre tu mismo todas las ediciones de codigo."
+        "12. En modo Ejecutar, `run_subagent` admite `mode='readonly'` (solo para aislar investigacion extensa o diagnosticos pesados exigiendo rutas, lineas, simbolos y cifras exactas) y `mode='review'` (auditoria adversarial independiente con contexto limpio sobre los diffs aplicados antes de cerrar cambios complejos o en 2+ archivos criticos); aplica siempre tu mismo todas las ediciones de codigo.\n"
+        "13. Usa `remember_fact` unicamente para guardar hechos verificados utiles para futuras sesiones del proyecto (comandos de test/build confirmados en verde, restricciones estrictas del usuario o causas raiz resueltas); consulta `search_memory` cuando necesites revisar conocimiento previo del proyecto."
     )
     if rules_text:
         base += f"\n\nReglas del proyecto (AGENTS.md):\n{rules_text}"

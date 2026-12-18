@@ -795,7 +795,7 @@ def test_file_outline_and_large_write_file_guard(tmp_path: Path) -> None:
     out_py = json.loads(asyncio.run(ex_auto.execute("file_outline", {"path": "service.py"})))
     assert out_py["ok"] is True
     assert "class Service" in out_py["outline"]
-    assert "async def Service.run()" in out_py["outline"]
+    assert "async def Service.run(self)" in out_py["outline"]
     assert "def helper()" in out_py["outline"]
 
     out_tsx = json.loads(asyncio.run(ex_auto.execute("file_outline", {"path": "Hero.tsx"})))
@@ -954,4 +954,96 @@ def test_multilanguage_syntax_light_checks_py_imports_ts_css_ps1_html(tmp_path: 
     assert _check_syntax_light("index.html", "<!doctype html><html><body><script>console.log(1)</script></body></html>") is None
     assert _check_syntax_light("index.html", "<html><body><script>console.log(1)</body></html>") is not None
     assert _check_syntax_light("index.html", "<html><!-- sin cierre <body></body></html>") is not None
+
+
+def test_edit_file_flexible_indentation_and_ambiguous_guard(tmp_path: Path) -> None:
+    """edit_file tolera espacios finales y desplazamiento uniforme de indentacion (match unico), pero rechaza bloques ambiguos."""
+    _ws, st, proj, sess, _ap, events, _ex = make_executor(tmp_path)
+    from app.tools import ToolExecutor
+
+    async def _collect(lst: list[dict], ev: dict) -> None:
+        lst.append(ev)
+
+    ex = ToolExecutor(
+        project_root=tmp_path,
+        project_id=proj["id"],
+        session_id=sess["id"],
+        storage=st,
+        approvals=_ap,
+        emit_event=lambda ev: _collect(events, ev),
+        diff_policy="auto",
+    )
+
+    sample = (
+        "class Worker:\n"
+        "    def run(self):\n"
+        "        if True:   \n"
+        "            val = 1\n"
+        "            return val\n"
+        "\n"
+        "def dup():\n"
+        "    x = 10\n"
+        "    x = 10\n"
+    )
+    (tmp_path / "worker.py").write_text(sample, encoding="utf-8")
+
+    # 1) Bloque enviado con 4 espacios menos de indentacion (y sin trailing spaces) -> debe coincidir y re-indentar a 8/12 espacios
+    res = json.loads(
+        asyncio.run(
+            ex.execute(
+                "edit_file",
+                {
+                    "path": "worker.py",
+                    "target": "    if True:\n        val = 1\n        return val",
+                    "replacement": "    if True:\n        val = 99\n        return val",
+                },
+            )
+        )
+    )
+    assert res["ok"] is True
+    updated = (tmp_path / "worker.py").read_text(encoding="utf-8")
+    assert "        if True:\n            val = 99\n            return val\n" in updated
+
+    # 2) Bloque duplicado (ambiguo) -> NO debe adivinar
+    amb = json.loads(
+        asyncio.run(
+            ex.execute(
+                "edit_file",
+                {"path": "worker.py", "target": "x = 10", "replacement": "x = 20"},
+            )
+        )
+    )
+    assert amb["ok"] is False
+
+
+def test_file_outline_includes_exact_python_and_ts_signatures(tmp_path: Path) -> None:
+    """file_outline incluye firmas exactas (parametros, defaults, retorno y herencia) en Python y TS/TSX."""
+    from app.tools_diff import extract_file_outline_sync
+
+    py_src = (
+        "class Base:\n    pass\n\n"
+        "class Service(Base):\n"
+        "    async def compute(self, x: int, *, label: str = 'ok') -> dict[str, int]:\n"
+        "        return {label: x}\n"
+    )
+    (tmp_path / "svc.py").write_text(py_src, encoding="utf-8")
+    py_out = extract_file_outline_sync(tmp_path, "svc.py")
+    assert py_out["ok"] is True
+    assert "class Service(Base)" in py_out["outline"]
+    assert "async def Service.compute(self, x: int, *, label: str='ok') -> dict[str, int]" in py_out["outline"]
+
+    ts_src = (
+        "export async function fetchSession(\n"
+        "  sessionId: string,\n"
+        "  includeDiffs: boolean = false,\n"
+        "): Promise<void> {\n"
+        "  return;\n"
+        "}\n"
+    )
+    (tmp_path / "api.ts").write_text(ts_src, encoding="utf-8")
+    ts_out = extract_file_outline_sync(tmp_path, "api.ts")
+    assert ts_out["ok"] is True
+    assert "sessionId: string" in ts_out["outline"]
+    assert "includeDiffs: boolean = false" in ts_out["outline"]
+
 

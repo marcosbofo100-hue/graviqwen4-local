@@ -12,6 +12,7 @@ from .agent_context import (
     _append_text_note,
     _build_project_context_pack,
     _format_editor_context_note,
+    _format_project_memory_note,
     _prune_tool_output_content,
     build_system_prefix,
 )
@@ -153,6 +154,7 @@ class MessageBuildingMixin:
         user_text: str = "",
         is_initial_turn: bool = False,
         prior_outlined_paths: set[str] | None = None,
+        project_memories: list[dict[str, Any]] | None = None,
     ) -> str:
         """Construye la nota contextual determinista asociada a un turno de usuario."""
         mode_note = ""
@@ -172,7 +174,8 @@ class MessageBuildingMixin:
                 editor_context=editor_context,
                 prior_outlined_paths=prior_outlined_paths,
             )
-        return mode_note + _format_editor_context_note(editor_context) + pack_note
+        memory_note = _format_project_memory_note(project_memories) if (is_initial_turn and not is_scratch) else ""
+        return mode_note + _format_editor_context_note(editor_context) + memory_note + pack_note
 
     def _build_llm_messages(
         self,

@@ -27,6 +27,7 @@ from .tools_diff import (
     _check_syntax_light,
     _diff_line_stats,
     _find_closest_line_hint,
+    _find_flexible_line_span,
     _is_delete_diff_row,
     _is_git_internal_path,
     _match_eol,
@@ -330,14 +331,46 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "remember_fact",
+            "description": "Guarda un hecho verificado en la memoria persistente del proyecto (comandos, convenciones, causas raiz o preferencias).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "category": {"type": "string", "enum": ["command", "convention", "pitfall", "architecture", "preference"]},
+                    "title": {"type": "string", "description": "Titulo corto unico."},
+                    "content": {"type": "string", "description": "Detalle tecnico exacto y verificado."},
+                },
+                "required": ["title", "content"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_memory",
+            "description": "Busca hechos verificados guardados en la memoria persistente del proyecto.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Palabras clave opcionales."},
+                    "category": {"type": "string", "enum": ["command", "convention", "pitfall", "architecture", "preference"]},
+                    "limit": {"type": "integer", "description": "Maximo de resultados (1-25, defecto 10)."},
+                },
+                "required": [],
+            },
+        },
+    },
 ]
 
-READONLY_TOOL_NAMES = {"list_dir", "find_files", "grep_search", "read_file", "file_outline", "inspect_image", "save_artifact", "update_steps", "ask_question"}
+READONLY_TOOL_NAMES = {"list_dir", "find_files", "grep_search", "read_file", "file_outline", "inspect_image", "save_artifact", "update_steps", "ask_question", "search_memory", "remember_fact"}
 PLAN_TOOLS_SCHEMA = [t for t in TOOLS_SCHEMA if t["function"]["name"] in READONLY_TOOL_NAMES]
 SUBAGENT_REVIEW_TOOLS_SCHEMA = [
     t
     for t in TOOLS_SCHEMA
-    if t["function"]["name"] in ("list_dir", "find_files", "grep_search", "read_file", "file_outline", "inspect_image")
+    if t["function"]["name"] in ("list_dir", "find_files", "grep_search", "read_file", "file_outline", "inspect_image", "search_memory")
 ]
 SUBAGENT_EDIT_TOOLS_SCHEMA = [
     t
@@ -451,6 +484,8 @@ class ToolExecutor:
             "update_steps": self._update_steps,
             "ask_question": self._ask_question,
             "run_subagent": self._run_subagent,
+            "remember_fact": self._remember_fact,
+            "search_memory": self._search_memory,
         }
         handler = handlers.get(name)
         if not handler:
@@ -923,6 +958,10 @@ class ToolExecutor:
                     effective_r = _match_eol(r, original)
                     occ = original.count(effective_t)
             if occ == 0:
+                flex_span = _find_flexible_line_span(original, t, r)
+                if flex_span is not None:
+                    spans.append(flex_span)
+                    continue
                 hint = _find_closest_line_hint(original, t)
                 return {
                     "ok": False,
@@ -1381,4 +1420,53 @@ class ToolExecutor:
             "ok": True,
             "mode": "answer",
             "answers": answers_list,
+        }
+
+    async def _remember_fact(self, args: dict[str, Any]) -> dict[str, Any]:
+        title = str(args.get("title") or "").strip()
+        content = str(args.get("content") or "").strip()
+        category = str(args.get("category") or "convention").strip().lower()
+        if not title or not content:
+            return {"ok": False, "error": "'title' y 'content' son obligatorios para guardar un hecho verificado."}
+        saved = self.storage.upsert_project_memory(
+            self.project_id,
+            title=title,
+            content=content,
+            category=category,
+            source_session_id=self.session_id,
+            verified=True,
+        )
+        return {
+            "ok": True,
+            "memory_id": saved["id"],
+            "category": saved["category"],
+            "title": saved["title"],
+        }
+
+    async def _search_memory(self, args: dict[str, Any]) -> dict[str, Any]:
+        query = str(args.get("query") or "").strip() or None
+        category = str(args.get("category") or "").strip() or None
+        try:
+            limit = max(1, min(25, int(args.get("limit") or 10)))
+        except (TypeError, ValueError):
+            limit = 10
+        items = self.storage.list_project_memories(
+            self.project_id,
+            query=query,
+            category=category,
+            limit=limit,
+        )
+        return {
+            "ok": True,
+            "count": len(items),
+            "memories": [
+                {
+                    "id": m["id"],
+                    "category": m["category"],
+                    "title": m["title"],
+                    "content": m["content"],
+                    "updated_at": m["updated_at"],
+                }
+                for m in items
+            ],
         }

@@ -488,6 +488,11 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                     self.storage.update_session_settings(session_id, compacted_summary=cleaned_sum)
                     session = {**session, "compacted_summary": cleaned_sum}
 
+            initial_project_memories = (
+                self.storage.list_project_memories(project["id"], limit=12)
+                if (is_initial_turn and not project.get("is_scratch") and self.settings.ctx_size >= 4096)
+                else []
+            )
             user_context_note = await asyncio.to_thread(
                 self._build_turn_context_note,
                 mode=req.mode,
@@ -497,6 +502,7 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                 user_text=req.content,
                 is_initial_turn=is_initial_turn,
                 prior_outlined_paths=prior_outlined_paths,
+                project_memories=initial_project_memories,
             )
             user_msg = self.storage.add_message(
                 session_id,
@@ -591,7 +597,7 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
             diff_reviewed_in_turn = False
             verification_gate_count = 0
             pending_verification_note: str | None = None
-            pure_readonly_tools = {"list_dir", "find_files", "grep_search", "read_file", "file_outline", "inspect_image", "update_steps"}
+            pure_readonly_tools = {"list_dir", "find_files", "grep_search", "read_file", "file_outline", "inspect_image", "update_steps", "search_memory"}
 
             def _tool_signature(name: str, args: dict[str, Any]) -> tuple[str, str]:
                 """Firma estable de una llamada de herramienta.

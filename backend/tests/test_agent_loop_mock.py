@@ -2977,7 +2977,7 @@ def test_context_pack_injects_map_and_outlines_only_once_preserving_kv_cache(tmp
     t1_user = str(fake.calls[0]["messages"][-1]["content"])
     assert "[Mapa inicial del proyecto (3 archivos):" in t1_user
     assert "[Outline automatico: src/sample.py" in t1_user
-    assert "def procesar_datos()" in t1_user
+    assert "def procesar_datos(items)" in t1_user
     assert "[Outline automatico: ui/view.tsx" in t1_user
     assert "PanelView" in t1_user
 
@@ -3928,4 +3928,83 @@ def test_adversarial_diff_reviewer_subagent_in_execute_mode_receives_diffs_and_h
         assert "SUBAGENTE REVISOR DE DIFF" in review_prompt
         assert "service.py" in review_prompt
         assert "return x * 2" in review_prompt
+
+
+def test_persistent_project_memory_persists_across_sessions_and_preserves_kv_cache(
+    tmp_path: Path,
+) -> None:
+    """remember_fact guarda conocimiento verificado en SQLite, search_memory lo recupera, y una sesion nueva lo inyecta solo en su turno inicial."""
+
+    def tc(cid: str, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "id": cid,
+            "type": "function",
+            "function": {"name": name, "arguments": json.dumps(args)},
+        }
+
+    fake = FakeLlamaClient(
+        [
+            # Sesion 1: guarda un hecho y consulta search_memory
+            [
+                {
+                    "type": "done",
+                    "result": StreamResult(
+                        tool_calls=[
+                            tc(
+                                "m1",
+                                "remember_fact",
+                                {
+                                    "category": "preference",
+                                    "title": "Sin musica de fondo",
+                                    "content": "Nunca incluir musica de fondo en prompts de escenas; solo SFX/ambiente.",
+                                },
+                            )
+                        ]
+                    ),
+                }
+            ],
+            [{"type": "done", "result": StreamResult(tool_calls=[tc("m2", "search_memory", {"query": "musica"})])}],
+            [{"type": "done", "result": StreamResult(content="Regla guardada en la memoria del proyecto.")}],
+            # Sesion 2 - Turno 1: debe recibir la memoria verificada automaticamente
+            [{"type": "done", "result": StreamResult(content="Entendido, respetare la regla sin musica.")}],
+            # Sesion 2 - Turno 2: NO debe re-inyectar memoria en el segundo mensaje user (preserva KV)
+            [{"type": "done", "result": StreamResult(content="Continuando turno 2.")}],
+        ]
+    )
+    ws, app = make_test_app(tmp_path, fake, ctx_size=32768)
+    with TestClient(app) as client:
+        proj = client.post("/api/projects", json={"root_path": str(ws)}).json()
+        s1 = client.post(f"/api/projects/{proj['id']}/sessions", json={"mode": "execute"}).json()
+        r1 = client.post(
+            f"/api/sessions/{s1['id']}/messages",
+            json={"content": "Recuerda para siempre que no queremos musica de fondo en escenas."},
+        )
+        assert r1.status_code == 200
+        # Verifica resultado de search_memory en llamada 3 (idx 2)
+        search_tool_msg = next(m for m in fake.calls[2]["messages"] if m.get("tool_call_id") == "m2")
+        search_payload = json.loads(search_tool_msg["content"])
+        assert search_payload["ok"] is True
+        assert search_payload["count"] == 1
+        assert search_payload["memories"][0]["title"] == "Sin musica de fondo"
+
+        # Nueva sesion (s2) sobre el mismo proyecto
+        s2 = client.post(f"/api/projects/{proj['id']}/sessions", json={"mode": "execute"}).json()
+        r2 = client.post(
+            f"/api/sessions/{s2['id']}/messages",
+            json={"content": "Genera la escena 1"},
+        )
+        assert r2.status_code == 200
+        s2_t1_user = str(fake.calls[3]["messages"][1]["content"])
+        assert "Memoria verificada del proyecto" in s2_t1_user
+        assert "Sin musica de fondo" in s2_t1_user
+
+        # Turno 2 de s2: memoria congelada en Turno 1, NO repetida en Turno 2
+        r3 = client.post(
+            f"/api/sessions/{s2['id']}/messages",
+            json={"content": "Ahora revisa el ritmo"},
+        )
+        assert r3.status_code == 200
+        s2_t2_last_user = str(fake.calls[4]["messages"][-1]["content"])
+        assert "Memoria verificada del proyecto" not in s2_t2_last_user
+
 
