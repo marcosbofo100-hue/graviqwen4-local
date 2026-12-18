@@ -3,8 +3,10 @@ import {
   Check,
   Copy,
   FileJson,
+  Keyboard,
   Mic,
   Palette,
+  RefreshCw,
   Settings,
   Shield,
   ShieldCheck,
@@ -16,6 +18,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { copyTextToClipboard } from './MarkdownView';
+import { DEFAULT_EDITOR_SHORTCUTS, formatShortcut } from './EditorPane';
 import type {
   AgentMode,
   CommandPolicy,
@@ -35,7 +38,17 @@ interface SettingsModalProps {
   onClose: () => void;
 }
 
-type SettingsTabId = 'agent' | 'security' | 'appearance' | 'media';
+type SettingsTabId = 'agent' | 'security' | 'appearance' | 'media' | 'atajos';
+
+const EDITOR_ACTIONS: Array<{ id: string; label: string; desc: string }> = [
+  { id: 'save', label: 'Guardar archivo activo', desc: 'Guarda el archivo abierto en el editor.' },
+  { id: 'find', label: 'Buscar en el archivo', desc: 'Abre la barra de búsqueda del archivo actual.' },
+  { id: 'replace', label: 'Buscar y reemplazar', desc: 'Abre la barra de búsqueda con el campo de reemplazo.' },
+  { id: 'goto_line', label: 'Ir a línea', desc: 'Salta a una línea concreta del archivo activo.' },
+  { id: 'quick_open', label: 'Apertura rápida (Quick Open)', desc: 'Busca archivos del proyecto por nombre.' },
+  { id: 'find_in_project', label: 'Buscar en el proyecto', desc: 'Enfoca la búsqueda global en la barra lateral.' },
+  { id: 'toggle_wrap', label: 'Ajustar texto (word wrap)', desc: 'Activa o desactiva el ajuste de línea del editor.' },
+];
 
 const THEMES: Array<{
   id: ThemeName;
@@ -123,6 +136,46 @@ export function SettingsModal({
     window.setTimeout(() => setSavedNotice(false), 1600);
   }
 
+  const [recordingAction, setRecordingAction] = useState<string | null>(null);
+  const [shortcutConflict, setShortcutConflict] = useState<string | null>(null);
+
+  // Grabación de combinaciones de teclas para la pestaña de atajos.
+  useEffect(() => {
+    if (!recordingAction) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const key = e.key.toLowerCase();
+      if (key === 'escape') {
+        setRecordingAction(null);
+        setShortcutConflict(null);
+        return;
+      }
+      if (['control', 'shift', 'alt', 'meta'].includes(key)) return;
+      const mods: string[] = [];
+      if (e.ctrlKey || e.metaKey) mods.push('ctrl');
+      if (e.shiftKey) mods.push('shift');
+      if (e.altKey) mods.push('alt');
+      if (mods.length === 0) {
+        setShortcutConflict('La combinación debe incluir al menos un modificador (Ctrl, Shift o Alt).');
+        return;
+      }
+      const combo = [...mods, key].join('+');
+      const current = { ...DEFAULT_EDITOR_SHORTCUTS, ...(settings.editor_shortcuts ?? {}) };
+      const clashId = Object.keys(current).find((id) => id !== recordingAction && current[id] === combo);
+      if (clashId) {
+        const clashLabel = EDITOR_ACTIONS.find((a) => a.id === clashId)?.label ?? clashId;
+        setShortcutConflict(`Conflicto: ${formatShortcut(combo)} ya está asignado a "${clashLabel}".`);
+        return;
+      }
+      setShortcutConflict(null);
+      setRecordingAction(null);
+      void applyUpdate({ editor_shortcuts: { ...current, [recordingAction]: combo } });
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [recordingAction, settings.editor_shortcuts]);
+
   const navItems: Array<{
     id: SettingsTabId;
     label: string;
@@ -143,6 +196,7 @@ export function SettingsModal({
     },
     { id: 'appearance', label: 'Apariencia y Sonido', icon: Palette },
     { id: 'media', label: 'Multimedia y Voz', icon: Mic },
+    { id: 'atajos', label: 'Atajos de teclado', icon: Keyboard },
   ];
 
   return (
@@ -570,6 +624,130 @@ export function SettingsModal({
                       label="Pulir dictado con Qwen4"
                       onChange={(next) => void applyUpdate({ auto_refine_voice: next })}
                     />
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {activeTab === 'atajos' && (
+              <div className="settings-panel">
+                <div className="settings-panel-head">
+                  <h3>Atajos de teclado</h3>
+                  <p>
+                    Personaliza las combinaciones del editor y consulta el resto de atajos
+                    disponibles en la aplicación.
+                  </p>
+                </div>
+
+                <div
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    gap: '8px',
+                    margin: '4px 0 8px',
+                  }}
+                >
+                  <span style={{ fontSize: '12px', fontWeight: 600, color: 'var(--text-secondary)' }}>
+                    Editor (personalizables)
+                  </span>
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    style={{
+                      padding: '3px 8px',
+                      fontSize: '11px',
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '4px',
+                    }}
+                    onClick={() => {
+                      setRecordingAction(null);
+                      setShortcutConflict(null);
+                      void applyUpdate({ editor_shortcuts: { ...DEFAULT_EDITOR_SHORTCUTS } });
+                    }}
+                  >
+                    <RefreshCw size={11} />
+                    <span>Restablecer</span>
+                  </button>
+                </div>
+
+                <div className="settings-rows">
+                  {EDITOR_ACTIONS.map((a) => {
+                    const combo =
+                      { ...DEFAULT_EDITOR_SHORTCUTS, ...(settings.editor_shortcuts ?? {}) }[a.id] ?? '';
+                    const recording = recordingAction === a.id;
+                    return (
+                      <div className="settings-row" key={a.id}>
+                        <div className="settings-row-info">
+                          <div className="settings-row-label">{a.label}</div>
+                          <div className="settings-row-desc">{a.desc}</div>
+                        </div>
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          style={{
+                            padding: '4px 10px',
+                            fontSize: '11.5px',
+                            fontFamily: 'var(--font-mono, monospace)',
+                            minWidth: '118px',
+                            borderColor: recording ? 'var(--amber)' : undefined,
+                            color: recording ? 'var(--amber)' : undefined,
+                          }}
+                          onClick={() => {
+                            setShortcutConflict(null);
+                            setRecordingAction(recording ? null : a.id);
+                          }}
+                        >
+                          {recording ? 'Pulsa la combinación…' : formatShortcut(combo)}
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {shortcutConflict && (
+                  <p style={{ margin: '6px 0 0', fontSize: '11.5px', color: 'var(--rose, #f43f5e)' }}>
+                    {shortcutConflict}
+                  </p>
+                )}
+
+                <div style={{ fontSize: '12px', fontWeight: 600, color: 'var(--text-secondary)', margin: '14px 0 8px' }}>
+                  Otros atajos (solo consulta)
+                </div>
+                <div className="settings-rows">
+                  <div className="settings-row">
+                    <div className="settings-row-info">
+                      <div className="settings-row-label">Chat</div>
+                      <div className="settings-row-desc">
+                        Enter envía el mensaje · Shift+Enter inserta un salto de línea.
+                      </div>
+                    </div>
+                  </div>
+                  <div className="settings-row">
+                    <div className="settings-row-info">
+                      <div className="settings-row-label">Modales y paneles</div>
+                      <div className="settings-row-desc">
+                        Escape cierra el modal de configuraciones, el gestor de modelos y la apertura
+                        rápida.
+                      </div>
+                    </div>
+                  </div>
+                  <div className="settings-row">
+                    <div className="settings-row-info">
+                      <div className="settings-row-label">Árbol de archivos</div>
+                      <div className="settings-row-desc">
+                        F2 renombra la entrada seleccionada · Supr la elimina.
+                      </div>
+                    </div>
+                  </div>
+                  <div className="settings-row">
+                    <div className="settings-row-info">
+                      <div className="settings-row-label">Panel de Servicios (PowerShell)</div>
+                      <div className="settings-row-desc">
+                        Tecla E alterna entre los motores Basalt y llama-server.
+                      </div>
+                    </div>
                   </div>
                 </div>
               </div>

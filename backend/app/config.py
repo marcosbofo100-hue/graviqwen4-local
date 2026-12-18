@@ -36,6 +36,15 @@ DEFAULT_UI_SETTINGS: dict[str, Any] = {
     "sidebar_open": True,
     "terminal_open": True,
     "chat_open": True,
+    "editor_shortcuts": {
+        "save": "ctrl+s",
+        "find": "ctrl+f",
+        "replace": "ctrl+h",
+        "goto_line": "ctrl+g",
+        "quick_open": "ctrl+shift+o",
+        "find_in_project": "ctrl+shift+f",
+        "toggle_wrap": "alt+z",
+    },
 }
 
 

@@ -2475,6 +2475,7 @@ export function App() {
             onUpdateTabCursor={handleUpdateTabCursor}
             onUpdateTabScroll={handleUpdateTabScroll}
             onQuickOpen={stableQuickOpen}
+            editorShortcuts={uiSettings.editor_shortcuts}
             projects={projects}
             hasFolderOpen={Boolean(activeProject && !activeProject.is_scratch)}
             onOpenProjectModal={stableOpenProjectModal}

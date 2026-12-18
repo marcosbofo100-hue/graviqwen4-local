@@ -238,6 +238,7 @@ class UiSettingsIn(BaseModel):
     sidebar_open: bool | None = None
     terminal_open: bool | None = None
     chat_open: bool | None = None
+    editor_shortcuts: dict[str, str] | None = None
 
 
 class EditorContextIn(BaseModel):

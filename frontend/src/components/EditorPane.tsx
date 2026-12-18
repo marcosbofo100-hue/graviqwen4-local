@@ -27,7 +27,39 @@ import { FileTypeIcon } from './FileTypeIcon';
 import { loadEditorPosition, saveEditorPosition } from '../utils/editorPositions';
 import type { EditorTab, Project } from '../types';
 
+export const DEFAULT_EDITOR_SHORTCUTS: Record<string, string> = {
+  save: 'ctrl+s',
+  find: 'ctrl+f',
+  replace: 'ctrl+h',
+  goto_line: 'ctrl+g',
+  quick_open: 'ctrl+shift+o',
+  find_in_project: 'ctrl+shift+f',
+  toggle_wrap: 'alt+z',
+};
+
+export function formatShortcut(combo: string): string {
+  return combo
+    .split('+')
+    .map((part) => (part.length === 1 ? part.toUpperCase() : part[0].toUpperCase() + part.slice(1)))
+    .join('+');
+}
+
+export function shortcutMatches(
+  e: { ctrlKey: boolean; metaKey: boolean; shiftKey: boolean; altKey: boolean; key: string },
+  combo: string,
+): boolean {
+  const parts = combo.toLowerCase().split('+').filter(Boolean);
+  if (parts.length === 0) return false;
+  const key = parts[parts.length - 1];
+  const needCtrl = parts.includes('ctrl');
+  const needShift = parts.includes('shift');
+  const needAlt = parts.includes('alt');
+  const hasCtrl = e.ctrlKey || e.metaKey;
+  return hasCtrl === needCtrl && e.shiftKey === needShift && e.altKey === needAlt && e.key.toLowerCase() === key;
+}
+
 interface EditorPaneProps {
+  editorShortcuts?: Record<string, string>;
   tabs: EditorTab[];
   activeTabId: string | null;
   onSelectTab: (tabId: string) => void;
@@ -184,7 +216,6 @@ const CodeTextEditor = memo(function CodeTextEditor({
   scrollNonce,
   readOnly,
   onChange,
-  onSave,
   matchHighlights,
   activeMatchIdx,
   initialCursorOffset,
@@ -200,7 +231,6 @@ const CodeTextEditor = memo(function CodeTextEditor({
   scrollNonce?: number;
   readOnly: boolean;
   onChange: (next: string) => void;
-  onSave: () => void;
   matchHighlights?: MatchHighlight[];
   activeMatchIdx?: number;
   initialCursorOffset?: number;
@@ -391,11 +421,6 @@ const CodeTextEditor = memo(function CodeTextEditor({
   }, [_tabId, content, readOnly]);
 
   function handleKeyDown(e: React.KeyboardEvent<HTMLTextAreaElement>) {
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
-      e.preventDefault();
-      if (!readOnly) onSave();
-      return;
-    }
     if (e.key === 'Tab' && !readOnly) {
       e.preventDefault();
       const ta = e.currentTarget;
@@ -640,6 +665,7 @@ export const EditorPane = memo(function EditorPane({
   onUpdateTabCursor,
   onUpdateTabScroll,
   onQuickOpen,
+  editorShortcuts,
   projects = [],
   hasFolderOpen = true,
   onOpenProjectModal,
@@ -781,38 +807,39 @@ export const EditorPane = memo(function EditorPane({
     onUpdateTabScroll?.(tabId, top);
   }, [onUpdateTabScroll]);
 
-  // Ctrl+F / Ctrl+Shift+F / Ctrl+Shift+O / Alt+Z global handler
+  // Atajos globales del editor (configurables en Ajustes > Atajos de teclado)
+  const shortcutMap = useMemo(
+    () => ({ ...DEFAULT_EDITOR_SHORTCUTS, ...(editorShortcuts ?? {}) }),
+    [editorShortcuts],
+  );
   useEffect(() => {
     function handleGlobalKeyDown(e: KeyboardEvent) {
-      if (e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === 'z') {
-        // Alt+Z: alternar word wrap del editor
+      if (shortcutMatches(e, shortcutMap.toggle_wrap)) {
         e.preventDefault();
         toggleWordWrap();
         return;
       }
-      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'o') {
-        // Ctrl+Shift+O: Quick Open (buscar archivo por nombre)
+      if (shortcutMatches(e, shortcutMap.quick_open)) {
         e.preventDefault();
         onQuickOpen?.();
         return;
       }
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
+      if (shortcutMatches(e, shortcutMap.find_in_project)) {
         e.preventDefault();
-        if (e.shiftKey) {
-          // Ctrl+Shift+F: focus project search in sidebar
-          onFindInProject?.();
-        } else {
-          // Ctrl+F: toggle find bar in current file
-          if (activeTab && activeTab.kind === 'file' && activeTab.fileKind === 'text') {
-            findBarContentRef.current = activeTab.content;
-            setGoToLineVisible(false);
-            setFindBarVisible(true);
-            setFindBarReplaceVisible(false);
-          }
+        onFindInProject?.();
+        return;
+      }
+      if (shortcutMatches(e, shortcutMap.find)) {
+        e.preventDefault();
+        if (activeTab && activeTab.kind === 'file' && activeTab.fileKind === 'text') {
+          findBarContentRef.current = activeTab.content;
+          setGoToLineVisible(false);
+          setFindBarVisible(true);
+          setFindBarReplaceVisible(false);
         }
         return;
       }
-      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'h') {
+      if (shortcutMatches(e, shortcutMap.replace)) {
         if (activeTab && activeTab.kind === 'file' && activeTab.fileKind === 'text') {
           e.preventDefault();
           findBarContentRef.current = activeTab.content;
@@ -822,7 +849,7 @@ export const EditorPane = memo(function EditorPane({
         }
         return;
       }
-      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'g') {
+      if (shortcutMatches(e, shortcutMap.goto_line)) {
         if (activeTab && activeTab.kind === 'file' && activeTab.fileKind === 'text') {
           e.preventDefault();
           setFindBarVisible(false);
@@ -832,11 +859,16 @@ export const EditorPane = memo(function EditorPane({
             goToLineInputRef.current?.focus();
           });
         }
+        return;
+      }
+      if (shortcutMatches(e, shortcutMap.save)) {
+        e.preventDefault();
+        handleEditorSave();
       }
     }
     window.addEventListener('keydown', handleGlobalKeyDown);
     return () => window.removeEventListener('keydown', handleGlobalKeyDown);
-  }, [activeTab, onFindInProject, onQuickOpen, toggleWordWrap]);
+  }, [activeTab, onFindInProject, onQuickOpen, toggleWordWrap, shortcutMap, handleEditorSave]);
 
   const handleFindNavigate = useCallback(
     (line: number, col: number) => {
@@ -1213,7 +1245,6 @@ export const EditorPane = memo(function EditorPane({
                 scrollNonce={activeTab.scrollNonce}
                 readOnly={activeTab.fileKind !== 'text'}
                 onChange={handleChangeContent}
-                onSave={handleEditorSave}
                 matchHighlights={findBarVisible ? matchHighlights : undefined}
                 activeMatchIdx={findBarVisible ? activeMatchIdx : undefined}
                 initialCursorOffset={activeTab.cursorOffset}

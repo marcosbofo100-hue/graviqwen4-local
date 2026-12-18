@@ -31,6 +31,7 @@ export interface UiSettings {
   sidebar_open: boolean;
   terminal_open: boolean;
   chat_open: boolean;
+  editor_shortcuts?: Record<string, string>;
 }
 
 export interface GitChangeItem {
