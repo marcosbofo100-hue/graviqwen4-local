@@ -3,8 +3,11 @@
 Flujo:
 1. Consulta el ultimo release de `jesdga95/basalt` y compara con el `basalt.exe` instalado.
 2. Descarga el asset ZIP de Windows x64 con progreso/reanudacion basica.
-3. Extrae el ZIP junto a la instalacion actual (o en C:/basalt si no hay ninguna),
-   de modo que `start_basalt.ps1` (orden descendente por nombre) elija la nueva version.
+3. Extrae el ZIP a un staging oculto dentro del directorio destino y, solo si la
+   extraccion se completa, mueve el contenido junto a la instalacion actual (o en
+   C:/basalt si no hay ninguna), de modo que `start_basalt.ps1` (orden descendente
+   por nombre) elija la nueva version. Cancelar durante la extraccion no toca la
+   instalacion final ni deja versiones a medias.
 4. Verifica que `bin/basalt.exe` exista tras extraer.
 
 Un unico job activo a la vez; el frontend consulta el progreso por job_id
@@ -149,6 +152,8 @@ class BasaltUpdater:
         return str(prev)
 
     async def _run(self, job: BasaltUpdateJob) -> None:
+        tmp_zip: Path | None = None
+        staging_dir: Path | None = None
         try:
             async with httpx.AsyncClient(headers=_HEADERS, follow_redirects=True, timeout=15.0) as client:
                 # 1. Ultimo release
@@ -198,7 +203,6 @@ class BasaltUpdater:
                         async for chunk in resp.aiter_bytes(chunk_size=512 * 1024):
                             if job.cancelled:
                                 job.status = "cancelled"
-                                tmp_zip.unlink(missing_ok=True)
                                 return
                             fh.write(chunk)
                             job.bytes_downloaded += len(chunk)
@@ -209,17 +213,28 @@ class BasaltUpdater:
                                 bytes_window = 0
                                 t_last = now
 
-                # 5. Extraccion junto a la version anterior
+                # 5. Extraccion a un staging oculto: cancelar nunca deja una
+                #    instalacion a medias junto a la version anterior.
                 if job.cancelled:
                     job.status = "cancelled"
-                    tmp_zip.unlink(missing_ok=True)
                     return
                 job.status = "extracting"
-                await asyncio.to_thread(self._extract_zip, tmp_zip, parent)
-                tmp_zip.unlink(missing_ok=True)
-                if job.cancelled:
-                    # La cancelacion puede llegar durante la extraccion; no pisar 'cancelled'.
+                staging_dir = parent / f".basalt_staging_{job.job_id}"
+                cancelled = await asyncio.to_thread(self._extract_zip, tmp_zip, staging_dir, job)
+                if cancelled or job.cancelled:
+                    shutil.rmtree(staging_dir, ignore_errors=True)
+                    job.status = "cancelled"
                     return
+                # Extraccion completa: mueve el contenido al directorio final.
+                for item in staging_dir.iterdir():
+                    dst = parent / item.name
+                    if dst.is_dir():
+                        shutil.rmtree(dst)
+                    elif dst.exists():
+                        dst.unlink()
+                    shutil.move(str(item), str(dst))
+                shutil.rmtree(staging_dir, ignore_errors=True)
+                staging_dir = None
 
                 # 6. Verificacion
                 if not self._verify_install(parent):
@@ -232,17 +247,36 @@ class BasaltUpdater:
                 job.error = f"{type(exc).__name__}: {exc}"
                 job.speed_mbps = 0.0
         finally:
+            # Limpieza garantizada: ni el ZIP temporal ni el staging sobreviven
+            # a cancelaciones, errores o excepciones inesperadas.
+            if tmp_zip is not None:
+                try:
+                    tmp_zip.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            if staging_dir is not None:
+                shutil.rmtree(staging_dir, ignore_errors=True)
             self.last_job = job
 
     @staticmethod
-    def _extract_zip(tmp_zip: Path, parent: Path) -> None:
+    def _extract_zip(tmp_zip: Path, staging: Path, job: BasaltUpdateJob) -> bool:
+        """Extrae el ZIP a `staging` entrada a entrada.
+
+        Devuelve True si el job se cancelo entre entradas; en ese caso la
+        llamada debe borrar el staging sin tocar la instalacion final.
+        """
+        staging.mkdir(parents=True, exist_ok=True)
+        staging_resolved = staging.resolve()
         with zipfile.ZipFile(tmp_zip) as zf:
-            # Evita path traversal: solo entradas dentro del directorio padre.
+            # Evita path traversal: solo entradas dentro del staging.
             for member in zf.namelist():
-                dest = (parent / member).resolve()
-                if not dest.is_relative_to(parent.resolve()):
+                if job.cancelled:
+                    return True
+                dest = (staging / member).resolve()
+                if not dest.is_relative_to(staging_resolved):
                     raise RuntimeError(f"Entrada insegura en el ZIP: {member}")
-            zf.extractall(parent)
+                zf.extract(member, staging)
+        return False
 
     @staticmethod
     def _verify_install(parent: Path) -> bool:
