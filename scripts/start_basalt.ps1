@@ -84,6 +84,53 @@ if (-not $resolvedModel) {
 }
 
 $exe = Join-Path $resolvedDir "bin\basalt.exe"
+$binDir = Join-Path $resolvedDir "bin"
+
+# 1) Asegurar cublas64_13.dll / cublasLt64_13.dll disponibles en PATH si el release no los trae en bin\
+if (-not (Test-Path (Join-Path $binDir "cublasLt64_13.dll"))) {
+    $cudaCandidates = @(
+        "C:\tools\llama.cpp"
+    )
+    $cudaToolkits = Get-ChildItem "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA" -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending
+    foreach ($tk in $cudaToolkits) {
+        $cudaCandidates += (Join-Path $tk.FullName "bin\x64")
+        $cudaCandidates += (Join-Path $tk.FullName "bin")
+    }
+    if (Test-Path "C:\basalt") {
+        $siblingBasalts = Get-ChildItem "C:\basalt" -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending
+        foreach ($sb in $siblingBasalts) {
+            if ($sb.FullName -ne $resolvedDir) {
+                $cudaCandidates += (Join-Path $sb.FullName "bin")
+            }
+        }
+    }
+    foreach ($cand in $cudaCandidates) {
+        if ((Test-Path (Join-Path $cand "cublasLt64_13.dll")) -and (Test-Path (Join-Path $cand "cublas64_13.dll"))) {
+            $env:PATH = "$cand;$env:PATH"
+            Write-Host "  cuBLAS 13  : reutilizando DLLs desde $cand" -ForegroundColor DarkGray
+            break
+        }
+    }
+}
+
+# 2) Asegurar entorno Python .venv de Basalt (uv sync) para evitar conflictos con Python del sistema
+$basaltPyproject = Join-Path $resolvedDir "pyproject.toml"
+$basaltVenvScripts = Join-Path $resolvedDir ".venv\Scripts"
+$basaltVenvPython = Join-Path $basaltVenvScripts "python.exe"
+if ((Test-Path $basaltPyproject) -and -not (Test-Path $basaltVenvPython)) {
+    $uvCmd = Get-Command uv -ErrorAction SilentlyContinue
+    if ($uvCmd) {
+        Write-Host "Aprovisionando entorno Python (.venv) de Basalt con uv sync..." -ForegroundColor Yellow
+        & $uvCmd.Source sync --directory $resolvedDir
+        if ($LASTEXITCODE -ne 0) {
+            throw "Fallo 'uv sync' dentro de $resolvedDir (codigo $LASTEXITCODE)."
+        }
+    }
+}
+if (Test-Path $basaltVenvPython) {
+    $env:VIRTUAL_ENV = (Join-Path $resolvedDir ".venv")
+    $env:PATH = "$basaltVenvScripts;$env:PATH"
+}
 $modelName = [System.IO.Path]::GetFileName($resolvedModel)
 $modelStem = [System.IO.Path]::GetFileNameWithoutExtension($resolvedModel)
 $repoRoot = Split-Path -Parent $PSScriptRoot
