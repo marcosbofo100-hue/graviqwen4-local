@@ -130,29 +130,57 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
             if acquired:
                 self._inference_lock.release()
 
-    def _build_session_diff_bundle(self, session_id: str, *, max_chars: int = 24000) -> tuple[str, list[str]]:
-        """Empaqueta los diffs aplicados de la sesion para la auditoria adversarial del subagente review."""
+    def _build_session_diff_bundle(
+        self,
+        session_id: str,
+        *,
+        since_iso: str | None = None,
+        only_paths: list[str] | None = None,
+        max_chars: int = 24000,
+    ) -> tuple[str, list[str]]:
+        """Empaqueta los diffs aplicados del turno actual (o mas recientes) para la auditoria adversarial."""
         diffs = self.storage.list_diffs(session_id)
         approved = [d for d in diffs if d.get("status") == "approved" and str(d.get("diff_text") or "").strip()]
         if not approved:
             return "", []
-        approved.reverse()
-        chunks: list[str] = []
-        files: list[str] = []
+
+        scoped = approved
+        if since_iso:
+            turn_diffs = [d for d in approved if str(d.get("created_at") or "") >= since_iso]
+            if turn_diffs:
+                scoped = turn_diffs
+            elif only_paths:
+                # Si se pidio auditar archivos especificos de este turno y no hay diffs nuevos, no reciclar turnos viejos
+                return "", []
+        if only_paths:
+            allowed_set = {str(p).strip() for p in only_paths if str(p).strip()}
+            if allowed_set:
+                by_path = [d for d in scoped if str(d.get("rel_path") or "").strip() in allowed_set]
+                if by_path:
+                    scoped = by_path
+
+        # Seleccionar priorizando los diffs MAS RECIENTES para que cambios antiguos nunca desplacen los actuales
+        selected_blocks: list[tuple[str, str]] = []
         used = 0
-        for d in approved:
+        for d in scoped:
             rp = str(d.get("rel_path") or "").strip()
-            if rp and rp not in files:
-                files.append(rp)
             dt = str(d.get("diff_text") or "").strip()
             block = f"### Archivo: {rp}\n```diff\n{dt}\n```"
             if used + len(block) > max_chars:
                 rem = max_chars - used
-                if rem > 400:
-                    chunks.append(_truncate_middle(block, rem))
+                if rem > 400 and not selected_blocks:
+                    selected_blocks.append((rp, _truncate_middle(block, rem)))
                 break
-            chunks.append(block)
+            selected_blocks.append((rp, block))
             used += len(block) + 2
+
+        selected_blocks.reverse()
+        chunks: list[str] = []
+        files: list[str] = []
+        for rp, block in selected_blocks:
+            if rp and rp not in files:
+                files.append(rp)
+            chunks.append(block)
         return "\n\n".join(chunks), files
 
     async def _execute_subagent(
@@ -167,6 +195,8 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
         allowed_prefixes_provider: Callable[[], list[str]],
         reasoning_effort: str,
         allow_edit_subagent: bool = False,
+        turn_started_at: str | None = None,
+        turn_edited_files: list[str] | None = None,
         emit_event: Callable[[dict[str, Any]], Awaitable[None]],
         cancel_ev: asyncio.Event,
         args: dict[str, Any],
@@ -229,17 +259,23 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
         sub_sys = build_system_prefix(project_root)
         reviewed_files: list[str] = []
         if sub_mode == "review":
-            diff_bundle, reviewed_files = self._build_session_diff_bundle(session_id)
+            diff_bundle, reviewed_files = self._build_session_diff_bundle(
+                session_id,
+                since_iso=turn_started_at,
+                only_paths=turn_edited_files,
+            )
             diff_section = (
-                f"\n\nDiffs aplicados en la sesion actual ({len(reviewed_files)} archivo(s)):\n{diff_bundle}"
+                f"\n\nDiffs aplicados en el turno actual ({len(reviewed_files)} archivo(s)):\n{diff_bundle}"
                 if diff_bundle
-                else "\n\n(No hay diffs registrados aun en SQLite; inspecciona los archivos indicados con `read_file`/`grep_search`.)"
+                else "\n\n(No hay diffs registrados en el turno actual; inspecciona los archivos indicados con `read_file`/`grep_search`.)"
             )
             sub_task_msg = (
                 f"[SUBAGENTE REVISOR DE DIFF (AUDITORIA ADVERSARIAL): {role} | modo=review]\n"
                 "Eres un revisor de codigo independiente con contexto limpio. Tu UNICO objetivo es detectar defectos "
-                "reales y verificables: bugs logicos, firmas/kwargs incompatibles con sus llamadores, imports o simbolos "
-                "faltantes, regresiones, condiciones de carrera, manejo de errores roto o incumplimiento del objetivo. "
+                "reales y verificables EXCLUSIVAMENTE en los cambios del turno actual mostrados abajo respecto al objetivo "
+                "del usuario: bugs logicos, firmas/kwargs incompatibles con sus llamadores, imports o simbolos faltantes, "
+                "regresiones, condiciones de carrera, manejo de errores roto o incumplimiento del objetivo. "
+                "NO reportes hallazgos sobre tareas anteriores ni archivos fuera del alcance de este turno. "
                 "Usa `read_file`, `grep_search` o `file_outline` para comprobar llamadores reales en el proyecto. "
                 "IGNORA estilo cosmetico o preferencias subjetivas.\n"
                 "Cierra siempre con un veredicto claro: `VEREDICTO: APROBADO` (si no hay defectos reales) o "
@@ -511,6 +547,8 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                 attachments=req.attachments,
                 context_note=user_context_note,
             )
+            turn_started_at = str(user_msg.get("created_at") or "")
+            turn_user_goal_excerpt = " ".join((req.content or "").split()).strip()[:260]
             # Resolve attachment previews in a single SQLite query
             attachment_ids = user_msg.get("attachments") or []
             if attachment_ids:
@@ -538,6 +576,8 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                     allowed_prefixes_provider=_allowed_prefixes_cb,
                     reasoning_effort=req.reasoning_effort,
                     allow_edit_subagent=(req.mode == "orchestrator"),
+                    turn_started_at=turn_started_at,
+                    turn_edited_files=list(all_edited_files_in_turn) if all_edited_files_in_turn else None,
                     emit_event=emit_event,
                     cancel_ev=cancel_ev,
                     args=sa_args,
@@ -1061,6 +1101,12 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                         continue
 
                     # Compuerta de Auto-Verificacion (max 1 intercepcion por turno, solo Ejecutar/Orquestador)
+                    final_answer_anchor = (
+                        f" Al cerrar, redacta tu respuesta final COMPLETA orientada a la peticion original del usuario "
+                        f"(\"{turn_user_goal_excerpt}\"), resumiendo todo lo implementado para su solicitud junto con las "
+                        f"verificaciones/correcciones aplicadas (NO respondas solo sobre esta verificacion interna ni "
+                        f"reemplaces el checklist principal de `update_steps`)."
+                    )
                     if (
                         req.mode in ("execute", "orchestrator")
                         and not consultative_pause_active
@@ -1076,7 +1122,7 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                                 "[COMPUERTA DE VERIFICACION — ERRORES SINTACTICOS SIN RESOLVER: "
                                 "Quedaron advertencias `syntax_warning` pendientes en tus ediciones:\n"
                                 f"{warn_lines}\n"
-                                "Corrige estos errores con `edit_file` y verifica antes de cerrar tu respuesta final.]"
+                                f"Corrige estos errores con `edit_file` y verifica antes de cerrar tu respuesta final.{final_answer_anchor}]"
                             )
                             verification_gate_count += 1
                             await emit_event(
@@ -1104,7 +1150,8 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                                     f"[COMPUERTA DE VERIFICACION: Modificaste codigo ({files_str}) sin ejecutar "
                                     f"verificacion posterior tras tu ultima edicion. Ejecuta ahora {verify_hint} "
                                     f"con `run_command` para comprobar que todo compila y pasa en verde (si falla, "
-                                    f"corrigelo antes de cerrar; si no es posible ejecutarlo, explica el motivo exacto).{review_tip}]"
+                                    f"corrigelo antes de cerrar; si no es posible ejecutarlo, explica el motivo exacto)."
+                                    f"{review_tip}{final_answer_anchor}]"
                                 )
                                 verification_gate_count += 1
                                 await emit_event(
@@ -1117,7 +1164,7 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                                 )
                                 continue
 
-                    # Perfil "Maxima Calidad": auditoria adversarial automatica del diff antes de cerrar
+                    # Perfil "Maxima Calidad": auditoria adversarial automatica del diff del turno actual antes de cerrar
                     if (
                         req.quality_profile == "max_quality"
                         and req.mode in ("execute", "orchestrator")
@@ -1140,6 +1187,8 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                             allowed_prefixes_provider=_allowed_prefixes_cb,
                             reasoning_effort="high",
                             allow_edit_subagent=False,
+                            turn_started_at=turn_started_at,
+                            turn_edited_files=list(all_edited_files_in_turn),
                             emit_event=emit_event,
                             cancel_ev=cancel_ev,
                             args={
@@ -1147,7 +1196,8 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                                 "mode": "review",
                                 "max_steps": 8,
                                 "task": (
-                                    f"Audita los cambios realizados para la peticion del usuario: {(req.content or '')[:400]}"
+                                    f"Audita EXCLUSIVAMENTE los cambios del turno actual ({', '.join(all_edited_files_in_turn[:12])}) "
+                                    f"para la peticion del usuario: {(req.content or '')[:400]}"
                                 ),
                             },
                         )
@@ -1159,9 +1209,9 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                         )
                         if has_findings:
                             pending_verification_note = (
-                                "[AUDITORIA ADVERSARIAL (PERFIL MAXIMA CALIDAD) — HALLAZGOS DETECTADOS:\n"
+                                "[AUDITORIA ADVERSARIAL (PERFIL MAXIMA CALIDAD) — HALLAZGOS DETECTADOS EN ESTE TURNO:\n"
                                 f"{_truncate_middle(review_summary, 2800)}\n"
-                                "Analiza estos hallazgos reales, corrige los defectos validos y verifica antes de cerrar tu respuesta final.]"
+                                f"Analiza estos hallazgos reales, corrige los defectos validos y verifica antes de cerrar.{final_answer_anchor}]"
                             )
                             await emit_event(
                                 {

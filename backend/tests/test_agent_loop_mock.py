@@ -4085,4 +4085,64 @@ def test_session_handoff_creates_fresh_session_with_clean_summary(tmp_path: Path
         assert detail["session"]["compacted_summary"] == data["handoff_summary"]
 
 
+def test_max_quality_review_scopes_only_current_turn_diffs_and_anchors_final_response(
+    tmp_path: Path,
+) -> None:
+    """En una sesion multi-turno, el revisor adversarial de Turno 2 audita SOLO diffs del Turno 2 (no archivos viejos de Turno 1) y ancla el cierre a la peticion actual."""
+
+    def tc(cid: str, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "id": cid,
+            "type": "function",
+            "function": {"name": name, "arguments": json.dumps(args)},
+        }
+
+    big_old_content = "\n".join(f"OLD_LINE_{i} = 'tarea_anterior_basalt_updater_{i}'" for i in range(600))
+    fake = FakeLlamaClient(
+        [
+            # Turno 1: crea un archivo grande de una tarea anterior (standard para no revisar aqui)
+            [{"type": "done", "result": StreamResult(tool_calls=[tc("t1_w", "write_file", {"path": "old_updater.py", "content": big_old_content})])}],
+            [{"type": "done", "result": StreamResult(content="Tarea 1 de updater completada.")}],
+            # Turno 2 (max_quality): edita SOLO shortcuts.py
+            [{"type": "done", "result": StreamResult(tool_calls=[tc("t2_e", "edit_file", {"path": "shortcuts.py", "target": "KEY = 'a'", "replacement": "KEY = 'ctrl+k'"})])}],
+            [{"type": "done", "result": StreamResult(content="Atajos agregados.")}],
+            # Revisor automatico de Turno 2 -> debe recibir SOLO shortcuts.py (NO old_updater.py!)
+            [{"type": "done", "result": StreamResult(content="VEREDICTO: HALLAZGOS\n1. [MEDIO] shortcuts.py:1 — Validar duplicados.")}],
+            # Agente principal recibe hallazgo + ancla a la peticion original de Turno 2 y cierra
+            [{"type": "done", "result": StreamResult(content="Atajos de teclado agregados en shortcuts.py y validacion aplicada.")}],
+        ]
+    )
+    ws, app = make_test_app(tmp_path, fake)
+    (ws / "shortcuts.py").write_text("KEY = 'a'\n", encoding="utf-8")
+
+    with TestClient(app) as client:
+        proj = client.post("/api/projects", json={"root_path": str(ws)}).json()
+        sess = client.post(f"/api/projects/{proj['id']}/sessions", json={"mode": "execute"}).json()
+
+        r1 = client.post(
+            f"/api/sessions/{sess['id']}/messages",
+            json={"content": "Implementa old_updater.py", "quality_profile": "standard"},
+        )
+        assert r1.status_code == 200
+
+        r2 = client.post(
+            f"/api/sessions/{sess['id']}/messages",
+            json={"content": "Agrega atajos de teclado en shortcuts.py", "quality_profile": "max_quality"},
+        )
+        assert r2.status_code == 200
+
+        # Llamada 5 (idx 4) es el revisor automatico de Turno 2
+        review_prompt = str(fake.calls[4]["messages"][1]["content"])
+        assert "shortcuts.py" in review_prompt
+        assert "KEY = 'ctrl+k'" in review_prompt
+        assert "old_updater.py" not in review_prompt
+        assert "OLD_LINE_0" not in review_prompt
+
+        # Llamada 6 (idx 5) recibio el recordatorio anclado a la peticion original de Turno 2
+        followup_note = str(fake.calls[5]["messages"][-1]["content"])
+        assert "Agrega atajos de teclado en shortcuts.py" in followup_note
+        assert "respuesta final COMPLETA orientada a la peticion original" in followup_note
+
+
+
 
