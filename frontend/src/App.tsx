@@ -176,6 +176,7 @@ export function App() {
   const [projectModalOpen, setProjectModalOpen] = useState(false);
   const [telemetry, setTelemetry] = useState<Telemetry | null>(null);
   const [gpuYieldBusy, setGpuYieldBusy] = useState(false);
+  const [updateAlertLabel, setUpdateAlertLabel] = useState<string | null>(null);
   const [wsConnected, setWsConnected] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -762,6 +763,18 @@ export function App() {
   useEffect(() => {
     void refreshTelemetry();
     void refreshModels();
+    api
+      .getSystemUpdates(false)
+      .then((res) => {
+        if (res.basalt.update_available && res.basalt.latest_version) {
+          setUpdateAlertLabel(`Basalt ${res.basalt.latest_version}`);
+        } else if (res.summary.qwen_new_gen_count > 0) {
+          setUpdateAlertLabel(`Nuevo Qwen (${res.summary.qwen_new_gen_count})`);
+        } else {
+          setUpdateAlertLabel(null);
+        }
+      })
+      .catch(() => {});
     const tick = () => {
       if (!document.hidden) {
         void refreshTelemetry();
@@ -2319,6 +2332,8 @@ export function App() {
         onOpenSettings={stableOpenSettings}
         gpuYieldBusy={gpuYieldBusy}
         onToggleGpuYield={handleToggleGpuYield}
+        updateAlertLabel={updateAlertLabel}
+        onOpenModels={stableOpenModelManager}
         telemetry={telemetry}
       />
 

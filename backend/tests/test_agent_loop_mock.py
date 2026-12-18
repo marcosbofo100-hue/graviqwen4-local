@@ -33,6 +33,7 @@ class FakeLlamaClient:
         reasoning_effort: str = "low",
         temperature: float = 0.1,
         max_tokens: int = 2048,
+        session_id: str | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         self.calls.append(
             {
@@ -2572,6 +2573,7 @@ def test_multi_session_question_does_not_block_other_project_and_hydrates_detail
             reasoning_effort="low",
             temperature=0.4,
             max_tokens=2048,
+            session_id=None,
         ):
             last_txt = str(messages[-1].get("content") or "")
             if "Sesion B" in last_txt:

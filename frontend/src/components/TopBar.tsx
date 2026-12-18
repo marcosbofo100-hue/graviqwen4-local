@@ -1,5 +1,5 @@
 import { memo } from 'react';
-import { Cpu, FolderOpen, GitBranch, Power, Settings } from 'lucide-react';
+import { Cpu, FolderOpen, GitBranch, Power, Settings, Sparkles } from 'lucide-react';
 import type { Project, Telemetry } from '../types';
 
 interface TopBarProps {
@@ -19,6 +19,8 @@ interface TopBarProps {
   telemetry: Telemetry | null;
   gpuYieldBusy?: boolean;
   onToggleGpuYield?: () => void;
+  updateAlertLabel?: string | null;
+  onOpenModels?: () => void;
 }
 
 function PanelLayoutIcon({
@@ -78,6 +80,8 @@ export const TopBar = memo(function TopBar({
   telemetry,
   gpuYieldBusy = false,
   onToggleGpuYield,
+  updateAlertLabel = null,
+  onOpenModels,
 }: TopBarProps) {
   const llamaOnline = telemetry?.llama_server_online ?? false;
   const isBasalt = telemetry?.llm_engine === 'basalt';
@@ -132,6 +136,27 @@ export const TopBar = memo(function TopBar({
       </div>
 
       <div className="top-bar-group">
+        {updateAlertLabel && onOpenModels && (
+          <button
+            type="button"
+            className="btn-secondary"
+            onClick={onOpenModels}
+            title="Abrir Radar de actualizaciones y modelos"
+            style={{
+              height: 26,
+              padding: '0 8px',
+              fontSize: 11,
+              gap: 5,
+              borderColor: 'var(--amber)',
+              color: 'var(--amber)',
+              background: 'rgba(245, 158, 11, 0.1)',
+            }}
+          >
+            <Sparkles size={12} />
+            <span>{updateAlertLabel}</span>
+          </button>
+        )}
+
         {pendingCount > 0 && (
           <button
             type="button"

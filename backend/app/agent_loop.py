@@ -228,6 +228,7 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                                 if sub_mode == "edit"
                                 else min(8192, self.settings.max_output_tokens)
                             ),
+                            session_id=f"{session_id}:sub",
                         ):
                             if cancel_ev.is_set():
                                 break
@@ -777,6 +778,7 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                                 # Benchmark A/B: temp=0.4 logra 18/18 vs 14/18 a 0.6 en exactitud de tool calls edit_file
                                 temperature=0.4 if iter_reasoning_effort != "off" else 0.1,
                                 max_tokens=req_max_tokens,
+                                session_id=session_id,
                             ):
                                 if cancel_ev.is_set():
                                     await _flush_deltas()

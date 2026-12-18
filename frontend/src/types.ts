@@ -256,6 +256,53 @@ export interface BasaltPackInfo {
   is_active: boolean;
 }
 
+export interface RadarModelFile {
+  name: string;
+  size_gb: number;
+  size_bytes: number;
+}
+
+export interface RadarModelItem {
+  repo: string;
+  name: string;
+  url: string;
+  last_modified?: string | null;
+  min_size_gb?: number | null;
+  files: RadarModelFile[];
+  fit: 'compatible' | 'tight' | 'too_large' | 'unknown';
+  fit_label: string;
+  installed: boolean;
+}
+
+export interface UpdatesRadarPayload {
+  checked_at: number;
+  from_cache: boolean;
+  hardware: {
+    vram_total_mib: number;
+    vram_total_gb: number;
+    ram_total_gb: number;
+  };
+  basalt: {
+    installed: boolean;
+    version?: string | null;
+    path?: string | null;
+    latest_version?: string | null;
+    published_at?: string | null;
+    release_url: string;
+    release_name?: string | null;
+    update_available: boolean;
+  };
+  models: RadarModelItem[];
+  qwen_upstream: { repo: string; url: string; last_modified?: string | null }[];
+  errors: string[];
+  summary: {
+    basalt_update_available: boolean;
+    compatible_uninstalled_count: number;
+    qwen_new_gen_count: number;
+    has_alert: boolean;
+  };
+}
+
 export interface LocalModelInfo {
   id: string;
   name: string;

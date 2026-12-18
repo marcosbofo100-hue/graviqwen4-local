@@ -7,10 +7,14 @@ param(
     [string]$ModelPath = "",
     [string]$ListenHost = "127.0.0.1",
     [int]$Port = 8080,
-    [int]$MaxContext = 65536,
+    [int]$MaxContext = 131072,
     [string]$KvFormat = "int8",
     [string]$PleIo = "ram",
+    [int]$ConversationCacheMiB = 2048,
+    [int]$VramReserveMiB = 0,
+    [int]$PoolWorkers = 0,
     [int]$IdleUnloadSeconds = 0,
+    [switch]$NoExpertProfileSave,
     [switch]$NoVision
 )
 
@@ -78,6 +82,11 @@ if (-not $resolvedModel) {
 
 $exe = Join-Path $resolvedDir "bin\basalt.exe"
 $modelName = [System.IO.Path]::GetFileName($resolvedModel)
+$modelStem = [System.IO.Path]::GetFileNameWithoutExtension($resolvedModel)
+$repoRoot = Split-Path -Parent $PSScriptRoot
+$profilesDir = Join-Path $repoRoot "data\basalt_profiles"
+$safeStem = $modelStem -replace "[^a-zA-Z0-9._-]", "_"
+$profileFile = Join-Path $profilesDir "$safeStem.prof"
 
 $argsList = @(
     "serve",
@@ -92,6 +101,39 @@ $argsList = @(
 
 if (-not $NoVision) {
     $argsList += @("--vision", "dynamic")
+}
+
+# Persistir perfil de expertos aprendido para arrancar caliente (~95% hit rate) tras reinicios o Auto-Yield
+$profileTag = "default"
+if (-not $NoExpertProfileSave) {
+    if (-not (Test-Path $profilesDir)) {
+        New-Item -ItemType Directory -Path $profilesDir -Force | Out-Null
+    }
+    if (Test-Path $profileFile) {
+        $argsList += @("--expert-profile", $profileFile)
+        $profileTag = "learned"
+    } else {
+        $profileTag = "learning"
+    }
+    $argsList += @("--expert-profile-save", $profileFile, "--expert-profile-save-every", "5")
+}
+
+# Cache de conversaciones en RAM para conservar KV al cambiar de pestana o lanzar subagentes
+if ($ConversationCacheMiB -gt 0) {
+    $argsList += @("--conversation-cache-mib", "$ConversationCacheMiB")
+}
+
+if ($VramReserveMiB -ge 256) {
+    $argsList += @("--vram-reserve-mib", "$VramReserveMiB")
+}
+
+$effPoolWorkers = $PoolWorkers
+if ($effPoolWorkers -le 0 -and ($env:PROCESSOR_IDENTIFIER -match "AMD") -and [Environment]::ProcessorCount -eq 12) {
+    # Calibrado A/B con basalt-bench en Ryzen 5 9600X (6C/12T): 10 workers SMT sube conv +8.3% a +15.8% sin perder struct
+    $effPoolWorkers = 10
+}
+if ($effPoolWorkers -gt 0) {
+    $argsList += @("--pool-workers", "$effPoolWorkers")
 }
 
 $effIdleUnload = $IdleUnloadSeconds
@@ -109,7 +151,10 @@ Write-Host "Iniciando Basalt en http://${ListenHost}:${Port}..." -ForegroundColo
 Write-Host "  Motor      : Basalt ($resolvedDir)"
 Write-Host "  Modelo     : $modelName"
 $idleTag = if ($effIdleUnload -gt 0) { " | IdleUnload=${effIdleUnload}s" } else { "" }
-Write-Host "  Contexto   : $MaxContext | KV=$KvFormat | PLE=$PleIo | Drafter=DFlash 2 | Vision=$(if ($NoVision) { 'off' } else { 'dynamic' })$idleTag"
+$cacheTag = if ($ConversationCacheMiB -gt 0) { " | ConvCache=${ConversationCacheMiB}MiB" } else { "" }
+$resTag = if ($VramReserveMiB -ge 256) { " | VramRes=${VramReserveMiB}MiB" } else { "" }
+$poolTag = if ($effPoolWorkers -gt 0) { " | Pool=$effPoolWorkers" } else { "" }
+Write-Host "  Contexto   : $MaxContext (elastico) | KV=$KvFormat | PLE=$PleIo | Profile=$profileTag$cacheTag$resTag$poolTag | Vision=$(if ($NoVision) { 'off' } else { 'dynamic' })$idleTag"
 
 Push-Location $resolvedDir
 try {

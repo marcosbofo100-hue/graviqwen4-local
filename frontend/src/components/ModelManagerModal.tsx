@@ -7,7 +7,9 @@ import {
   Eye,
   HardDrive,
   Loader2,
+  RefreshCw,
   Search,
+  Sparkles,
   Trash2,
   X,
   Zap,
@@ -20,6 +22,7 @@ import type {
   HfSearchResult,
   LocalModelInfo,
   ModelInstallJob,
+  UpdatesRadarPayload,
 } from '../types';
 
 interface ModelManagerModalProps {
@@ -65,6 +68,27 @@ export function ModelManagerModal({
   const [searchResults, setSearchResults] = useState<HfSearchResult[] | null>(null);
   const [searching, setSearching] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
+  const [radar, setRadar] = useState<UpdatesRadarPayload | null>(null);
+  const [radarLoading, setRadarLoading] = useState(false);
+  const [radarOnlyCompatible, setRadarOnlyCompatible] = useState(true);
+
+  async function loadRadar(force = false) {
+    setRadarLoading(true);
+    try {
+      const data = await api.getSystemUpdates(force);
+      setRadar(data);
+    } catch {
+      // Silenciar si no hay conexion
+    } finally {
+      setRadarLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    if (isOpen && !radar && !radarLoading) {
+      void loadRadar(false);
+    }
+  }, [isOpen]);
 
   // Busqueda con debounce sobre Hugging Face (300 ms).
   useEffect(() => {
@@ -263,6 +287,181 @@ export function ModelManagerModal({
               )}
             </div>
           )}
+
+          <div className="settings-section">
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap', marginBottom: '6px' }}>
+              <div className="settings-section-title" style={{ marginBottom: 0, display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                <Sparkles size={13} style={{ color: 'var(--amber)' }} />
+                <span>Radar de actualizaciones (Basalt y nuevos modelos)</span>
+              </div>
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', fontSize: '11px', color: 'var(--text-muted)', cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={radarOnlyCompatible}
+                    onChange={(e) => setRadarOnlyCompatible(e.target.checked)}
+                  />
+                  <span>Solo compatibles</span>
+                </label>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  disabled={radarLoading}
+                  onClick={() => void loadRadar(true)}
+                  style={{ padding: '2px 8px', fontSize: '11px', display: 'inline-flex', alignItems: 'center', gap: '4px' }}
+                >
+                  {radarLoading ? <Loader2 size={11} className="spin" /> : <RefreshCw size={11} />}
+                  <span>Buscar ahora</span>
+                </button>
+              </div>
+            </div>
+
+            {!radar && radarLoading && (
+              <p style={{ margin: 0, fontSize: '11.5px', color: 'var(--text-muted)' }}>
+                Consultando GitHub y Hugging Face...
+              </p>
+            )}
+
+            {radar && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                <div className="model-item-card" style={{ padding: '8px 10px' }}>
+                  <div className="model-item-main">
+                    <div className="model-item-title-row">
+                      <span className="model-item-name">Motor Basalt</span>
+                      <span className="pill" style={{ padding: '1px 6px', fontSize: '10.5px' }}>
+                        Instalado: {radar.basalt.version || 'no detectado'}
+                      </span>
+                      {radar.basalt.latest_version && (
+                        <span
+                          className={`pill ${radar.basalt.update_available ? '' : 'online'}`}
+                          style={{
+                            padding: '1px 6px',
+                            fontSize: '10.5px',
+                            ...(radar.basalt.update_available
+                              ? { borderColor: 'var(--amber)', color: 'var(--amber)', background: 'rgba(245, 158, 11, 0.12)' }
+                              : {}),
+                          }}
+                        >
+                          {radar.basalt.update_available
+                            ? `Nueva versión: ${radar.basalt.latest_version}`
+                            : `Al día (${radar.basalt.latest_version})`}
+                        </span>
+                      )}
+                    </div>
+                    <div className="model-item-sub">
+                      Hardware: {radar.hardware.vram_total_gb} GB VRAM · {radar.hardware.ram_total_gb} GB RAM
+                      {radar.from_cache ? ' · caché 24 h' : ' · actualizado ahora'}
+                    </div>
+                  </div>
+                  <div className="model-item-actions">
+                    <a
+                      href={radar.basalt.release_url}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="btn-secondary"
+                      style={{ padding: '3px 8px', fontSize: '11px', textDecoration: 'none', display: 'inline-flex', alignItems: 'center', gap: '4px' }}
+                    >
+                      <ExternalLink size={11} />
+                      <span>{radar.basalt.update_available ? 'Ver release' : 'Releases'}</span>
+                    </a>
+                  </div>
+                </div>
+
+                {radar.qwen_upstream.length > 0 && (
+                  <div
+                    className="model-item-card"
+                    style={{ padding: '8px 10px', borderColor: 'var(--amber)', background: 'rgba(245, 158, 11, 0.08)' }}
+                  >
+                    <div className="model-item-main">
+                      <div className="model-item-name" style={{ color: 'var(--amber)', fontSize: '12px' }}>
+                        Nueva generación detectada en Qwen (Hugging Face)
+                      </div>
+                      <div className="model-item-sub" style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', marginTop: '3px' }}>
+                        {radar.qwen_upstream.map((q) => (
+                          <a
+                            key={q.repo}
+                            href={q.url}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="pill"
+                            style={{ fontSize: '10.5px', textDecoration: 'none', borderColor: 'var(--amber)', color: 'var(--amber)' }}
+                          >
+                            {q.repo}
+                          </a>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {radar.models.length > 0 && (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', maxHeight: '170px', overflowY: 'auto' }}>
+                    {radar.models
+                      .filter((m) => !radarOnlyCompatible || m.fit === 'compatible' || m.fit === 'tight' || m.installed)
+                      .map((m) => (
+                        <div
+                          key={m.repo}
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: '8px',
+                            padding: '5px 8px',
+                            borderRadius: '6px',
+                            background: 'rgba(255,255,255,0.03)',
+                            border: '1px solid var(--border-subtle)',
+                            fontSize: '11.5px',
+                          }}
+                        >
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '6px', minWidth: 0, flexWrap: 'wrap' }}>
+                            <span style={{ fontWeight: 600 }}>{m.name}</span>
+                            {m.min_size_gb != null && (
+                              <span style={{ color: 'var(--text-muted)', fontSize: '10.5px' }}>
+                                desde {m.min_size_gb} GB
+                              </span>
+                            )}
+                            <span
+                              className={`pill ${m.fit === 'compatible' ? 'online' : ''}`}
+                              style={{
+                                padding: '0 5px',
+                                fontSize: '10px',
+                                ...(m.fit === 'tight'
+                                  ? { borderColor: 'var(--amber)', color: 'var(--amber)' }
+                                  : m.fit === 'too_large'
+                                    ? { opacity: 0.65 }
+                                    : {}),
+                              }}
+                            >
+                              {m.fit_label}
+                            </span>
+                            {m.installed && (
+                              <span className="pill online" style={{ padding: '0 5px', fontSize: '10px' }}>
+                                Instalado
+                              </span>
+                            )}
+                          </div>
+                          <a
+                            href={m.url}
+                            target="_blank"
+                            rel="noreferrer"
+                            style={{ color: 'var(--accent)', fontSize: '11px', textDecoration: 'none', flexShrink: 0, display: 'inline-flex', alignItems: 'center', gap: '3px' }}
+                          >
+                            <span>HF</span>
+                            <ExternalLink size={10} />
+                          </a>
+                        </div>
+                      ))}
+                  </div>
+                )}
+
+                {radar.errors.length > 0 && (
+                  <p style={{ margin: 0, fontSize: '10.5px', color: 'var(--text-muted)' }}>
+                    Aviso de red: {radar.errors.join(' · ')}
+                  </p>
+                )}
+              </div>
+            )}
+          </div>
 
           <div className="settings-section">
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap', marginBottom: '6px' }}>

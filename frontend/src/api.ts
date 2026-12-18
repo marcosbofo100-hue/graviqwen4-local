@@ -25,6 +25,7 @@ import type {
   MessagesPage,
   Telemetry,
   UiSettings,
+  UpdatesRadarPayload,
 } from './types';
 
 const API_BASE = (import.meta.env.VITE_API_BASE as string | undefined)?.replace(/\/$/, '') ?? '';
@@ -81,6 +82,9 @@ export const api = {
     request<{ ok: boolean; state: string; engine?: string | null }>('/api/gpu/yield/restore', {
       method: 'POST',
     }),
+
+  getSystemUpdates: (force = false) =>
+    request<UpdatesRadarPayload>(`/api/system/updates?force=${force ? 'true' : 'false'}`),
 
   listModels: () =>
     request<{

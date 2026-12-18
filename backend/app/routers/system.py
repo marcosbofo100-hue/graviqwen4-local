@@ -25,6 +25,7 @@ from ..models import (
     UiSettingsIn,
 )
 from ..telemetry import collect_telemetry
+from ..updates_radar import get_updates_radar
 from .deps import AppState
 
 
@@ -280,6 +281,15 @@ def register(app: FastAPI, st: AppState) -> None:
             "directories": directories,
             "breadcrumbs": breadcrumbs,
         }
+
+    @app.get("/api/system/updates")
+    async def system_updates(force: bool = False) -> dict[str, Any]:
+        """Consulta el ultimo release de Basalt y modelos compatibles en Hugging Face (cache 24 h)."""
+        return await get_updates_radar(
+            repo_root=cfg.repo_root,
+            models_dir=cfg.models_dir,
+            force=force,
+        )
 
     @app.post("/api/system/cleanup")
     def cleanup_system(vacuum: bool = True) -> dict[str, Any]:

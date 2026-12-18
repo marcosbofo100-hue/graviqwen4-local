@@ -184,6 +184,7 @@ class LlamaClient:
         reasoning_effort: str = "high",
         temperature: float = 0.6,
         max_tokens: int = 16384,
+        session_id: str | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         """Emite eventos incrementales y al final un evento 'done' con StreamResult."""
         eff_temp = 0.1 if reasoning_effort == "off" else temperature
@@ -223,12 +224,17 @@ class LlamaClient:
         max_connect_attempts = 3
         retry_delays = (1.0, 2.0)
 
+        req_headers: dict[str, str] = {}
+        if session_id:
+            req_headers["x-session-id"] = str(session_id)
+
         for conn_attempt in range(max_connect_attempts):
             try:
                 async with client.stream(
                     "POST",
                     f"{self.base_url}/v1/chat/completions",
                     json=payload,
+                    headers=req_headers or None,
                     timeout=httpx.Timeout(15.0, read=self.timeout_s),
                 ) as resp:
                     if resp.status_code == 503 and not emitted_any and conn_attempt < max_connect_attempts - 1:
