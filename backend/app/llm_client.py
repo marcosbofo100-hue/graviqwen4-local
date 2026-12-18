@@ -114,14 +114,29 @@ class StreamResult:
 class LlamaClient:
     """Cliente HTTP/SSE para hablar con llama-server local."""
 
-    def __init__(self, base_url: str, timeout_s: float = 300.0, model_name: str | None = None) -> None:
+    def __init__(
+        self,
+        base_url: str,
+        timeout_s: float = 300.0,
+        model_name: str | None = None,
+        api_key: str | None = None,
+    ) -> None:
         self.base_url = base_url.rstrip("/")
         self.timeout_s = timeout_s
         self.model_name = (model_name or os.environ.get("QWEN4_MODEL_NAME") or "qwen4").strip() or "qwen4"
+        self.api_key = (api_key if api_key is not None else os.environ.get("QWEN4_LLM_API_KEY", "")).strip()
         self.last_gen_tps: float | None = None
         self.last_prompt_tps: float | None = None
         self._client: httpx.AsyncClient | None = None
         self._client_loop: asyncio.AbstractEventLoop | None = None
+
+    def _auth_headers(self, extra: dict[str, str] | None = None) -> dict[str, str] | None:
+        headers: dict[str, str] = {}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        if extra:
+            headers.update(extra)
+        return headers or None
 
     def _get_client(self) -> httpx.AsyncClient:
         loop = asyncio.get_running_loop()
@@ -142,7 +157,7 @@ class LlamaClient:
     async def health(self) -> dict[str, Any]:
         client = self._get_client()
         try:
-            r = await client.get(f"{self.base_url}/health", timeout=3.0)
+            r = await client.get(f"{self.base_url}/health", headers=self._auth_headers(), timeout=3.0)
             try:
                 data = r.json() if r.content else {}
             except ValueError:
@@ -159,7 +174,7 @@ class LlamaClient:
     async def slots_status(self) -> dict[str, Any]:
         client = self._get_client()
         try:
-            r = await client.get(f"{self.base_url}/slots", timeout=2.0)
+            r = await client.get(f"{self.base_url}/slots", headers=self._auth_headers(), timeout=2.0)
             if r.status_code != 200:
                 return {"is_processing": False, "slots": []}
             slots = r.json()
@@ -224,9 +239,7 @@ class LlamaClient:
         max_connect_attempts = 3
         retry_delays = (1.0, 2.0)
 
-        req_headers: dict[str, str] = {}
-        if session_id:
-            req_headers["x-session-id"] = str(session_id)
+        req_headers = self._auth_headers({"x-session-id": str(session_id)} if session_id else None)
 
         for conn_attempt in range(max_connect_attempts):
             try:

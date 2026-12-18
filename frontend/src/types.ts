@@ -242,6 +242,7 @@ export interface Telemetry {
   gpu_yield_manual?: boolean;
   llm_loading?: boolean;
   llm_load_percent?: number | null;
+  llm_is_remote?: boolean;
 }
 
 export interface BasaltPackInfo {

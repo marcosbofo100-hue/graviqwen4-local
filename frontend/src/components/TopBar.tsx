@@ -85,6 +85,7 @@ export const TopBar = memo(function TopBar({
 }: TopBarProps) {
   const llamaOnline = telemetry?.llama_server_online ?? false;
   const isBasalt = telemetry?.llm_engine === 'basalt';
+  const isRemote = Boolean(telemetry?.llm_is_remote);
   const engineLabel = telemetry?.llm_engine_label || 'llama-server';
   const engineUrl = telemetry?.llama_base_url ?? 'http://127.0.0.1:8080';
   const yieldState = telemetry?.gpu_yield_state ?? 'active';
@@ -95,7 +96,7 @@ export const TopBar = memo(function TopBar({
     yieldState === 'waiting_gpu' ||
     yieldState === 'reloading' ||
     Boolean(telemetry?.llm_loading);
-  const canToggleGpu = Boolean(onToggleGpuYield) && (llamaOnline || isYielded || isBasalt);
+  const canToggleGpu = !isRemote && Boolean(onToggleGpuYield) && (llamaOnline || isYielded || isBasalt);
 
   return (
     <header className="top-bar">
@@ -245,16 +246,28 @@ export const TopBar = memo(function TopBar({
             rel="noreferrer"
             className="pill online"
             style={{ textDecoration: 'none', cursor: 'pointer' }}
-            title={`Motor Basalt activo en ${engineUrl} — Clic para abrir el monitor en vivo`}
+            title={
+              isRemote
+                ? `Motor Basalt remoto en ${engineUrl} — Clic para abrir el monitor`
+                : `Motor Basalt activo en ${engineUrl} — Clic para abrir el monitor en vivo`
+            }
           >
-            <span>Basalt ON</span>
+            <span>{isRemote ? 'Basalt Remoto' : 'Basalt ON'}</span>
           </a>
         ) : (
           <span
             className={`pill ${llamaOnline ? 'online' : 'offline'}`}
             title={engineUrl}
           >
-            <span>{llamaOnline ? `${engineLabel} ON` : `${engineLabel} OFF`}</span>
+            <span>
+              {llamaOnline
+                ? isRemote
+                  ? `${engineLabel} Remoto`
+                  : `${engineLabel} ON`
+                : isRemote
+                  ? `${engineLabel} Remoto OFF`
+                  : `${engineLabel} OFF`}
+            </span>
           </span>
         )}
 

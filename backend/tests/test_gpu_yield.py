@@ -286,3 +286,55 @@ async def test_tool_executor_auto_yield_and_oom_hint(
     assert parsed_oom["ok"] is False
     assert "needs_gpu=true" in parsed_oom.get("gpu_oom_hint", "")
     storage.close()
+
+
+@pytest.mark.asyncio
+async def test_remote_llm_config_and_gpu_yield_disabled(tmp_path: Path) -> None:
+    from app.config import Settings
+    from app.llm_client import LlamaClient
+
+    local_cfg = Settings(
+        repo_root=tmp_path,
+        llama_base_url="http://127.0.0.1:8080",
+        db_path=tmp_path / "a.db",
+        uploads_dir=tmp_path / "u",
+        ctx_size=65536,
+        compaction_threshold=0.75,
+        max_iterations=50,
+        default_image_max_px=1280,
+        default_video_max_frames=12,
+        command_timeout_s=60,
+        profile={},
+    )
+    assert local_cfg.is_remote_llm is False
+
+    remote_cfg = Settings(
+        repo_root=tmp_path,
+        llama_base_url="http://192.168.1.50:8080",
+        db_path=tmp_path / "b.db",
+        uploads_dir=tmp_path / "u2",
+        ctx_size=65536,
+        compaction_threshold=0.75,
+        max_iterations=50,
+        default_image_max_px=1280,
+        default_video_max_frames=12,
+        command_timeout_s=60,
+        profile={},
+        llama_api_key="gq4_secret_test",
+    )
+    assert remote_cfg.is_remote_llm is True
+
+    client = LlamaClient(remote_cfg.llama_base_url, api_key=remote_cfg.llama_api_key)
+    hdrs = client._auth_headers({"x-session-id": "sess-1"})
+    assert hdrs == {"Authorization": "Bearer gq4_secret_test", "x-session-id": "sess-1"}
+
+    mgr = GpuYieldManager(
+        llama_client=client,
+        profile_path=tmp_path / "p.json",
+        repo_root=tmp_path,
+        is_remote=True,
+    )
+    res_y = await mgr.yield_gpu(owner="test")
+    res_r = await mgr.restore_gpu(force=True)
+    assert res_y["ok"] is False and "remoto" in res_y["error"].lower()
+    assert res_r["ok"] is False and "remoto" in res_r["error"].lower()

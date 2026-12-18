@@ -181,6 +181,7 @@ async def collect_telemetry(
             gpu_yield_manual=yield_manual,
             llm_loading=llm_loading,
             llm_load_percent=llm_load_percent,
+            llm_is_remote=settings.is_remote_llm,
         )
 
     model_path = settings.profile.get("model_path")
@@ -215,4 +216,5 @@ async def collect_telemetry(
         gpu_yield_manual=yield_manual,
         llm_loading=llm_loading,
         llm_load_percent=llm_load_percent,
+        llm_is_remote=settings.is_remote_llm,
     )

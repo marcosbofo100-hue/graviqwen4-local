@@ -13,7 +13,10 @@ param(
     [int]$ConversationCacheMiB = 2048,
     [int]$VramReserveMiB = 0,
     [int]$PoolWorkers = 0,
+    [int]$MaxRunning = 1,
     [int]$IdleUnloadSeconds = 0,
+    [string]$ApiKeyFile = "",
+    [switch]$AllowLan,
     [switch]$NoExpertProfileSave,
     [switch]$NoVision
 )
@@ -88,16 +91,49 @@ $profilesDir = Join-Path $repoRoot "data\basalt_profiles"
 $safeStem = $modelStem -replace "[^a-zA-Z0-9._-]", "_"
 $profileFile = Join-Path $profilesDir "$safeStem.prof"
 
+$effectiveHost = $ListenHost
+$effectiveApiKeyFile = $ApiKeyFile
+$effectiveMaxRunning = $MaxRunning
+$configDir = Join-Path $repoRoot "config"
+$defaultKeyFile = Join-Path $configDir "basalt_api_key.txt"
+
+if ($AllowLan) {
+    $effectiveHost = "0.0.0.0"
+    if ($effectiveMaxRunning -lt 2) { $effectiveMaxRunning = 2 }
+    if (-not $effectiveApiKeyFile) {
+        if (-not (Test-Path $configDir)) { New-Item -ItemType Directory -Path $configDir -Force | Out-Null }
+        if (-not (Test-Path $defaultKeyFile)) {
+            $bytes = New-Object byte[] 24
+            [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+            $genKey = "gq4_" + ([Convert]::ToBase64String($bytes) -replace '[+/=]', '')
+            [System.IO.File]::WriteAllText($defaultKeyFile, $genKey, [System.Text.Encoding]::ASCII)
+        }
+        $effectiveApiKeyFile = $defaultKeyFile
+    }
+}
+
 $argsList = @(
     "serve",
     $resolvedModel,
-    "--host", $ListenHost,
+    "--host", $effectiveHost,
     "--port", "$Port",
     "--max-context", "$MaxContext",
     "--kv", $KvFormat,
     "--ple-io", $PleIo,
     "--health-loading", "503"
 )
+
+if ($effectiveMaxRunning -gt 1) {
+    $argsList += @("--max-running", "$effectiveMaxRunning")
+}
+
+if ($effectiveApiKeyFile -and (Test-Path $effectiveApiKeyFile)) {
+    $argsList += @("--api-key-file", (Resolve-Path $effectiveApiKeyFile).Path)
+    $argsList += @("--cors-origin", "*")
+} elseif ($env:BASALT_API_KEY) {
+    $argsList += @("--api-key", $env:BASALT_API_KEY)
+    $argsList += @("--cors-origin", "*")
+}
 
 if (-not $NoVision) {
     $argsList += @("--vision", "dynamic")
@@ -147,14 +183,35 @@ if ($effIdleUnload -gt 0) {
     $argsList += @("--idle-unload", "$effIdleUnload")
 }
 
-Write-Host "Iniciando Basalt en http://${ListenHost}:${Port}..." -ForegroundColor Cyan
+Write-Host "Iniciando Basalt en http://${effectiveHost}:${Port}..." -ForegroundColor Cyan
 Write-Host "  Motor      : Basalt ($resolvedDir)"
 Write-Host "  Modelo     : $modelName"
 $idleTag = if ($effIdleUnload -gt 0) { " | IdleUnload=${effIdleUnload}s" } else { "" }
 $cacheTag = if ($ConversationCacheMiB -gt 0) { " | ConvCache=${ConversationCacheMiB}MiB" } else { "" }
 $resTag = if ($VramReserveMiB -ge 256) { " | VramRes=${VramReserveMiB}MiB" } else { "" }
 $poolTag = if ($effPoolWorkers -gt 0) { " | Pool=$effPoolWorkers" } else { "" }
-Write-Host "  Contexto   : $MaxContext (elastico) | KV=$KvFormat | PLE=$PleIo | Profile=$profileTag$cacheTag$resTag$poolTag | Vision=$(if ($NoVision) { 'off' } else { 'dynamic' })$idleTag"
+$slotsTag = if ($effectiveMaxRunning -gt 1) { " | Slots=$effectiveMaxRunning" } else { "" }
+Write-Host "  Contexto   : $MaxContext (elastico) | KV=$KvFormat | PLE=$PleIo | Profile=$profileTag$cacheTag$resTag$poolTag$slotsTag | Vision=$(if ($NoVision) { 'off' } else { 'dynamic' })$idleTag"
+if ($AllowLan) {
+    $lanIps = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object {
+        $_.IPAddress -notlike "127.*" -and $_.IPAddress -notlike "169.254.*" -and $_.PrefixOrigin -ne "WellKnown"
+    } | Select-Object -ExpandProperty IPAddress -Unique)
+    Write-Host ""
+    Write-Host "  [MODO SERVIDOR LAN / TAILSCALE ACTIVO]" -ForegroundColor Green
+    if ($lanIps.Count -gt 0) {
+        foreach ($ip in $lanIps) {
+            Write-Host "    URL remota : http://${ip}:${Port}" -ForegroundColor Yellow
+        }
+    }
+    if ($effectiveApiKeyFile -and (Test-Path $effectiveApiKeyFile)) {
+        $keyVal = (Get-Content $effectiveApiKeyFile -Raw).Trim()
+        Write-Host "    API Key    : $keyVal" -ForegroundColor Yellow
+        Write-Host "    Archivo    : $effectiveApiKeyFile (ignorado por Git)" -ForegroundColor DarkGray
+    }
+    Write-Host "    Firewall   : si otro equipo no conecta, ejecuta como Admin:" -ForegroundColor DarkGray
+    Write-Host "      New-NetFirewallRule -DisplayName 'Basalt LLM $Port' -Direction Inbound -Protocol TCP -LocalPort $Port -Action Allow" -ForegroundColor DarkGray
+    Write-Host ""
+}
 
 Push-Location $resolvedDir
 try {

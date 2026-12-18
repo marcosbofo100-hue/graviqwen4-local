@@ -2,7 +2,7 @@
 
 ![GraviQwen 4: Agente local](assets/graviqwen4_banner.webp)
 
-Entorno de desarrollo agéntico multimodal **100 % local y sin coste por token**, impulsado por **`Qwen4-35B-A3B` (`UD-Q6_K_XL` / `UD-Q4_K_M` / `UD-IQ3_XXS` + `mmproj-F16.gguf`)** sobre `llama.cpp` CUDA en Windows 11, con backend FastAPI + WebSocket y cabina IDE completa en React + TypeScript.
+Entorno de desarrollo agéntico multimodal **100 % local y sin coste por token**, impulsado por **`Qwen4-35B-A3B`** con **motor dual** (**[Basalt](https://github.com/jesdga95/basalt)** nativo NVFP4 + DFlash 2 para NVIDIA RTX 50 / Blackwell, o **`llama.cpp` CUDA** para cualquier GPU/CPU) en Windows 11, con backend FastAPI + WebSocket, cabina IDE en React + TypeScript, **Auto-Yield automático de GPU** y **Modo Cliente Remoto** para trabajar desde otra PC sin GPU.
 
 > **Fork comunitario:** Basado en el proyecto original de [0utKast/graviqwen4-local](https://github.com/0utKast/graviqwen4-local) ([Outkast Dispatch](https://videotutoriales.com/) · [Vídeo 4K original](https://youtu.be/FlAcvQ-Yep0)), evolucionado en este fork con una arquitectura completa estilo IDE (terminal nativa `xterm.js`, editor con diffs lado a lado, checkpoints por turno, orquestador con subagentes, soporte PDF/video/voz local, gestor de modelos Hugging Face, modo sin carpeta con explorador temporal y optimizaciones reales de KV Cache y sampling).
 
@@ -48,7 +48,7 @@ Entorno de desarrollo agéntico multimodal **100 % local y sin coste por token**
 - **Política inteligente de comandos (`command_guard.py`):**
   - Políticas `strict`, `smart` (*Estilo Antigravity*, auto-aprueba lectura/tests dentro del workspace y pide confirmación solo en acciones sensibles o externas) y `workspace_auto`, más lista de prefijos permitidos persistente y protección contra comandos que intentarían matar los procesos del propio IDE (`llama-server`, backend o frontend).
 - **Checklist vivo (`update_steps`), preguntas interactivas (`ask_question`) y recuperación robusta:**
-  - Tarjetas colapsables de pasos (`TaskStepsCard`), resúmenes de archivos modificados (`TaskSummaryCard`), auto-continuación transparente cuando la salida alcanza `finish_reason == "length"`, reintentos ante `503`/conexión inicial y aislamiento por `session_id` al cancelar ejecuciones.
+  - Tarjetas colapsables de pasos (`TaskStepsCard`), resúmenes de archivos modificados (`TaskSummaryCard`), **pausa consultiva** (si respondes a una pregunta del modelo con una duda o contra-pregunta, analiza y responde antes de editar), **detector AST de `NameError`** en `tools_diff.py` para atrapar variables no definidas al refactorizar Python, aislamiento multi-pestaña por `session_id`, auto-continuación ante `finish_reason == "length"` y reintentos ante `503`.
 
 ### 3. Multimodalidad ampliada (PDFs, Capturas 4K, Video y Voz local)
 - **Soporte completo de PDFs en chat y visor (`pymupdf`):**
@@ -70,6 +70,41 @@ Entorno de desarrollo agéntico multimodal **100 % local y sin coste por token**
 | **Multimodal (`Con Visión`, por defecto)** (`t=6, ncmoe=27, temp=0.4`) | `14.6 GB / ~1.0–1.4 GB` | `871 tok/s` | `45–47 tok/s` | **`18/18 (100 %)`** vs `14/18` a `temp=0.6` | **Activo por defecto** |
 | **Solo Código (`sin mmproj + cache-reuse 256`)** (`t=6, ncmoe=25, temp=0.4`) | `14.8 GB / 1.16 GB` | **`925 tok/s`** | **`49.1–50.7 tok/s`** | `100 %` | **Disponible en 1 clic** |
 | `draft-dflash Q8_0` / `--threads-batch 12` | `15.7 GB / 244 MiB` | `839–866 tok/s` | `35.6–45.4 tok/s` | — | Descartado en A/B (peor rendimiento) |
+
+- **Calibración A/B con Basalt `v0.8.0` (`Qwen4-35B-A3B-NVFP4.basalt`, `kv=int8`, `ple-io=ram`, `ctx=131072` elástico, RTX 5070 Ti 16 GB + Ryzen 5 9600X):**
+  - En piloto real: **prefill `10,200–18,113 tok/s`** y **decode `250–366 tok/s`**.
+  - Con `scripts/start_basalt.ps1` se activa automáticamente el **perfil de expertos persistente** (`--expert-profile-save` en `data/basalt_profiles/`, para arrancar caliente tras reinicios o *Auto-Yield*), **caché de conversaciones en RAM** (`--conversation-cache-mib 2048`), cabecera de **afinidad de sesión** (`x-session-id` desde `llm_client.py`) y **`--pool-workers 10`** en Ryzen 6C/12T (manteniendo la reserva segura de `700 MiB` para evitar paginación WDDM):
+
+| Configuración Basalt (`basalt-bench --seed 42`) | `tg conv` | `tg struct` | Resultado |
+|---|---:|---:|---|
+| Default (`vram-reserve=700`, `pool=5`) | `277.1 tok/s` | `723.1 tok/s` | Base |
+| `vram-reserve=350`, `pool=5` | `290.7 tok/s` | `535.6 tok/s` (`-26 %`) | Descartada (paginación WDDM) |
+| **`vram-reserve=700`, `pool=10` (SMT)** | **`300.0 tok/s` (`+8.3 %`)** | **`717.4 tok/s`** | **Activo en Ryzen 6C/12T** |
+
+### 5. Auto-Yield de GPU y Broker local (`gpu_yield.py` + `broker/`)
+Permite lanzar **cualquier otro proyecto de IA local** (ComfyUI, PyTorch, Diffusers, Whisper, TTS, upscaling, etc.) desde el chat **sin cerrar el IDE ni modificar el otro proyecto**:
+- **Detección en 3 niveles antes de `run_command`:** parámetro explícito `needs_gpu=true` (con timeout ampliado a `1800 s`), patrones de comando GPU (excluyendo `--help`, `--validate`, `--check`, `--status`, `pytest`, `git`) e **inspector estático rápido de scripts `.py`** (analiza imports y hasta 1 salto local buscando `torch`, `diffusers`, `ComfyClient`/`:8188`, `realesrgan`, etc.).
+- **Cesión y restauración con verificación de hardware:**
+  - En **Basalt**, llama a `POST /v1/unload` (libera VRAM y RAM manteniendo vivo el servidor en `:8080`) y al terminar llama a `POST /v1/load` (~10–20 s). En **`llama-server`**, detiene y relanza el proceso limpiamente.
+  - Verifica VRAM real sin caché (NVML/`nvidia-smi`), consulta la cola `GET /queue` de ComfyUI (`:8188`) y llama a `POST /free` cuando termina para soltar modelos cacheados antes de recargar el LLM.
+  - Si un comando sin `needs_gpu` falla con `CUDA out of memory`, devuelve `gpu_oom_hint` para reintentar automáticamente.
+- **Control manual en la UI y API:** botón de 1 clic **`Liberar GPU` / `Cargar LLM`** en la barra superior (`/api/gpu/yield/status|release|restore`) e indicador en vivo (`GPU Libre`, `Esperando CUDA...`, `Recargando LLM...`).
+- **Broker local (`127.0.0.1:8095`):** soporta tanto Basalt (`/v1/unload` + `/v1/load`) como `llama-server`, con endpoints atómicos `POST /gpu/yield` y `POST /gpu/restore` (ver [broker/README.md](broker/README.md)).
+
+### 6. Radar automático de actualizaciones y nuevos modelos (`updates_radar.py`)
+- Disponible en `GET /api/system/updates` (caché local de 24 h en `data/updates_radar_cache.json`) y dentro del **Gestor de Modelos** (*"Radar de actualizaciones"* con filtro *Solo compatibles* y botón *Buscar ahora*).
+- Compara tu `basalt.exe --version` contra el último release de `jesdga95/basalt` en GitHub.
+- Consulta los packs `.basalt` publicados por `jesdga` en Hugging Face, mide su tamaño real y los clasifica según tu VRAM/RAM detectadas (**Compatible**, **Justo**, **Requiere más RAM/VRAM**).
+- Vigila el repositorio oficial de `Qwen` para avisar con un badge en la barra superior cuando aparezca una nueva generación (`Qwen4.5`, `Qwen5`, etc.) o una nueva versión de Basalt.
+
+### 7. Modo Cliente Remoto (otra PC sin GPU) y Servidor LAN
+Permite ejecutar el LLM únicamente en tu PC principal (con GPU) y trabajar de forma nativa sobre las carpetas, terminal y `git` de otra laptop o PC **sin GPU ni modelos de 34 GB**:
+- **En la PC principal (servidor):** ejecuta **`Lanzar_Servidor_Basalt_LAN.bat`**. Genera automáticamente una API Key en `config/basalt_api_key.txt` (ignorada por Git), expone Basalt en `0.0.0.0:8080` con `--api-key-file` y `--max-running 2`, e imprime la URL remota y la clave.
+- **En la laptop remota (cliente):** clona el repo y ejecuta **`Lanzar_Cliente_Remoto.bat`** (o elige **`[3] Cliente remoto`** en `Lanzar_Qwen4_Local.bat`). Crea `backend\.venv` automáticamente si no existe, guarda la URL/clave en `config/remote_client.json` (ignorado por Git; pasa `-Reconfigure` para cambiarla) y arranca solo **Backend + Frontend** (sin LLM local, sin Broker, sin precargar Whisper y con *Auto-Yield* deshabilitado).
+- **Acceso fuera de casa:** instala **Tailscale** en ambos equipos y usa la IP privada `100.x.y.z` sin abrir puertos en tu router. Para red local, abre el puerto `8080` si Windows Firewall lo bloquea:
+  ```powershell
+  New-NetFirewallRule -DisplayName 'Basalt LLM 8080' -Direction Inbound -Protocol TCP -LocalPort 8080 -Action Allow
+  ```
 
 ---
 
@@ -103,8 +138,9 @@ Este script automatiza la instalación de `ripgrep` (`winget`), la descarga de `
 ```
 
 ### 3. Arranque en 1 clic (`Lanzar_Qwen4_Local.bat`)
-Haz doble clic en [Lanzar_Qwen4_Local.bat](Lanzar_Qwen4_Local.bat). El **Panel de Supervisión** te pregunta qué motor LLM quieres usar (con sugerencia automática según tu GPU) y lanza los 3 servicios en una sola ventana con pestañas conmutables:
-- **Selector de motor inicial:** pulsa `1` para **Basalt** (RTX 50 / Blackwell) o `2` para **llama.cpp** (cualquier GPU/CPU); `Enter` acepta el recomendado. También puedes saltarte el menú: `Lanzar_Qwen4_Local.bat Basalt`, `Lanzar_Qwen4_Local.bat Llama`.
+Haz doble clic en [Lanzar_Qwen4_Local.bat](Lanzar_Qwen4_Local.bat). El **Panel de Supervisión** te pregunta qué motor LLM quieres usar (con sugerencia automática según tu GPU) y lanza los 4 servicios (`LLM`, `Backend`, `Frontend` y `Broker`) en una sola ventana con pestañas conmutables (`1/2/3/4`):
+- **Selector de motor inicial:** pulsa `1` para **Basalt** (RTX 50 / Blackwell), `2` para **llama.cpp** (cualquier GPU/CPU) o `3` para **Cliente remoto** (sin GPU local); `Enter` acepta el recomendado. También puedes saltarte el menú: `Lanzar_Qwen4_Local.bat Basalt`, `Lanzar_Qwen4_Local.bat Llama`.
+- **Otros lanzadores directos:** `Lanzar_Servidor_Basalt_LAN.bat` (expone Basalt en la red con API Key) y `Lanzar_Cliente_Remoto.bat` (conecta otra PC ligera a tu servidor Basalt).
 - **Tecla `E` en el Panel:** cambia en caliente entre Basalt y llama.cpp sin reiniciar backend ni frontend.
 - `scripts/start_llama.ps1` autodetecta el mejor `.gguf` disponible en `C:\models` si la ruta de `config/llama_profile.json` no existe en tu máquina.
 - `scripts/start_frontend.ps1` instala `node_modules` automáticamente si faltan antes de iniciar Vite.
@@ -124,13 +160,22 @@ Requisitos (a cuenta del usuario):
 
 Con Basalt activo, la UI lo detecta automáticamente: la barra de telemetría muestra `Basalt · DFlash 2`, el Gestor de Modelos lista los packs `.basalt` locales y el selector de GGUF se bloquea con un aviso hasta que vuelvas a `llama.cpp` (tecla `E` en el Panel).
 
+**Opciones extra de `scripts/start_basalt.ps1`:**
+- `-IdleUnloadSeconds <N>` (o `BASALT_IDLE_UNLOAD_SECONDS`): descarga automáticamente VRAM/RAM tras *N* segundos de inactividad.
+- `-AllowLan` / `-MaxRunning <N>` / `-ApiKeyFile <ruta>`: expone Basalt en red con autenticación.
+- `-NoExpertProfileSave` / `-PoolWorkers <N>` / `-VramReserveMiB <N>` / `-ConversationCacheMiB <N>`: sobrescribe los defaults calibrados.
+- **Large Pages (2 MB) en Windows (opcional):** para evitar `VirtualAlloc error 1314` en la tabla PLE de `10.73 GiB`, ejecuta una vez como Administrador y reinicia sesión/Windows:
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File .\scripts\enable_large_pages.ps1
+  ```
+
 ---
 
 ## Verificación y pruebas automáticas
 
 ```powershell
-# Suite de pruebas unitarias e integración del backend (sin necesidad de GPU activa)
-backend\.venv\Scripts\python.exe -m pytest backend\tests -k "not live_qwen4 and not ffmpeg"
+# Suite de pruebas unitarias e integración del backend y broker (sin necesidad de GPU activa)
+backend\.venv\Scripts\python.exe -m pytest backend\tests broker\tests -k "not live_qwen4 and not ffmpeg"
 
 # Prueba E2E real contra llama-server activo en 127.0.0.1:8080
 $env:RUN_LIVE_QWEN4 = "1"; uv run --directory .\backend pytest .\backend\tests\test_e2e_live_qwen4.py -v -s
@@ -144,15 +189,18 @@ Push-Location .\frontend; npx tsc --noEmit; if ($LASTEXITCODE -eq 0) { npm run b
 ## Estructura principal
 
 ```text
-├── assets/                   # Icono .ico, banner WebP y capturas reales de la UI
-├── backend/                  # API FastAPI, loop orquestador, PTY, guardas, PyMuPDF, Whisper, SQLite y tests
-├── benchmarks/               # Resultados calibrados y métricas JSON
-├── config/                   # Perfil llama_profile.json (configuración local del servidor LLM)
-├── frontend/                 # Interfaz IDE en React 18 + Vite + TypeScript + xterm.js
-├── memoria/                  # Diario técnico persistente del proyecto (AGENTS.md + diarios por ámbito)
-├── scripts/                  # Aprovisionamiento CUDA/GGUF, lanzadores portables y acceso directo
-├── Lanzar_Qwen4_Local.bat    # Arranque en 1 clic (Windows Terminal + navegador)
-└── LICENSE                   # Licencia MIT
+├── assets/                       # Icono .ico, banner WebP y capturas reales de la UI
+├── backend/                      # API FastAPI, loop orquestador, Auto-Yield GPU, radar, PTY, PyMuPDF, Whisper, SQLite y tests
+├── benchmarks/                   # Resultados calibrados y métricas JSON
+├── broker/                       # Microservicio local (127.0.0.1:8095) para coordinar GPU/servicios con otros proyectos
+├── config/                       # llama_profile.json (los secretos remote_client.json y basalt_api_key.txt están en .gitignore)
+├── frontend/                     # Interfaz IDE en React 18 + Vite + TypeScript + xterm.js
+├── memoria/                      # Diario técnico persistente del proyecto (AGENTS.md + diarios por ámbito)
+├── scripts/                      # Aprovisionamiento CUDA/GGUF, lanzadores Basalt/Remoto, Large Pages y SupervisorUI
+├── Lanzar_Qwen4_Local.bat        # Arranque en 1 clic (Panel de Supervisión + navegador)
+├── Lanzar_Servidor_Basalt_LAN.bat# Arranque como servidor Basalt en red (0.0.0.0:8080 + API Key)
+├── Lanzar_Cliente_Remoto.bat     # Arranque ligero en otra PC sin GPU conectada al servidor Basalt
+└── LICENSE                       # Licencia MIT
 ```
 
 ## Créditos y Licencia

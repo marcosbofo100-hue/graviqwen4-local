@@ -296,3 +296,4 @@ class TelemetryOut(BaseModel):
     gpu_yield_manual: bool = False
     llm_loading: bool = False
     llm_load_percent: int | None = None
+    llm_is_remote: bool = False

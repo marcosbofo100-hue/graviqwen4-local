@@ -16,3 +16,6 @@ data/
 .pytest_cache/
 .qwen4/
 config/ui_settings.json
+config/remote_client.json
+config/basalt_api_key.txt
+*.basalt

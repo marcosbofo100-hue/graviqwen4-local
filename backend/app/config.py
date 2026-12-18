@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -140,6 +141,18 @@ class Settings:
     whisper_compute_type: str = "int8"
     ui_settings_path: Path = UI_SETTINGS_PATH
     models_dir: Path = Path(r"C:\models")
+    llama_api_key: str = ""
+    remote_llm_override: bool = False
+
+    @property
+    def is_remote_llm(self) -> bool:
+        if self.remote_llm_override:
+            return True
+        try:
+            host = (urlparse(self.llama_base_url).hostname or "").strip().lower()
+        except ValueError:
+            return False
+        return bool(host) and host not in ("127.0.0.1", "localhost", "::1", "0.0.0.0")
 
     @classmethod
     def load(cls) -> Settings:
@@ -170,4 +183,6 @@ class Settings:
             whisper_compute_type=os.environ.get("QWEN4_WHISPER_COMPUTE_TYPE", "int8"),
             ui_settings_path=Path(ui_settings_env) if ui_settings_env else UI_SETTINGS_PATH,
             models_dir=Path(models_env) if models_env else Path(r"C:\models"),
+            llama_api_key=os.environ.get("QWEN4_LLM_API_KEY", "").strip(),
+            remote_llm_override=os.environ.get("QWEN4_REMOTE_LLM", "").strip().lower() in ("1", "true", "yes"),
         )

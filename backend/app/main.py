@@ -38,7 +38,7 @@ def create_app(
 ) -> FastAPI:
     cfg = settings or Settings.load()
     storage = Storage(cfg.db_path)
-    llama = llama_client or LlamaClient(cfg.llama_base_url)
+    llama = llama_client or LlamaClient(cfg.llama_base_url, api_key=cfg.llama_api_key)
     speech_transcriber = transcriber or SpeechTranscriber(
         model_size=cfg.whisper_model,
         device=cfg.whisper_device,
@@ -52,13 +52,14 @@ def create_app(
         llama_client=llama,
         profile_path=profile_path,
         repo_root=cfg.repo_root,
+        is_remote=cfg.is_remote_llm,
     )
     orchestrator = AgentOrchestrator(
         settings=cfg,
         storage=storage,
         llama_client=llama,
         approvals=approvals,
-        gpu_yield=gpu_yield,
+        gpu_yield=None if cfg.is_remote_llm else gpu_yield,
     )
     hub = WebSocketHub()
 

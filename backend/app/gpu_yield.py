@@ -550,11 +550,13 @@ class GpuYieldManager:
         profile_path: Path,
         repo_root: Path,
         vram_clear_max_used_mib: int = 4500,
+        is_remote: bool = False,
     ) -> None:
         self.llama = llama_client
         self.profile_path = profile_path
         self.repo_root = repo_root
         self.vram_clear_max_used_mib = vram_clear_max_used_mib
+        self.is_remote = is_remote
 
         self._lock = asyncio.Lock()
         self.state: str = "active"  # active | unloading | yielded | waiting_gpu | reloading
@@ -572,6 +574,15 @@ class GpuYieldManager:
         parsed = urlparse(self.llama.base_url)
         return int(parsed.port or 8080)
 
+    def _llm_headers(self, *, json_body: bool = False) -> dict[str, str]:
+        h: dict[str, str] = {}
+        if json_body:
+            h["Content-Type"] = "application/json"
+        key = str(getattr(self.llama, "api_key", "") or "").strip()
+        if key:
+            h["Authorization"] = f"Bearer {key}"
+        return h
+
     def status(self) -> dict[str, Any]:
         return {
             "state": self.state,
@@ -583,6 +594,7 @@ class GpuYieldManager:
             "active_leases": self._active_leases,
             "external_apps": list(self.external_apps),
             "last_error": self.last_error,
+            "is_remote": self.is_remote,
         }
 
     async def _probe_engine(self) -> tuple[str | None, bool, dict[str, Any]]:
@@ -595,7 +607,7 @@ class GpuYieldManager:
         # Probar directamente /v1/status de Basalt por si /health devolvio 503 al estar descargado/cargando.
         try:
             async with httpx.AsyncClient(timeout=2.5) as client:
-                r = await client.get(f"{self.llama.base_url}/v1/status")
+                r = await client.get(f"{self.llama.base_url}/v1/status", headers=self._llm_headers())
                 if r.status_code == 200:
                     data = r.json()
                     if isinstance(data, dict) and ("loaded" in data or "model" in data or "vram" in data):
@@ -642,6 +654,8 @@ class GpuYieldManager:
         emit_event: EmitCallback | None = None,
     ) -> dict[str, Any]:
         """Libera VRAM y RAM del motor LLM activo antes de ejecutar carga GPU externa."""
+        if self.is_remote:
+            return {"ok": False, "error": "Motor LLM remoto: gestiona la GPU desde el equipo servidor.", **self.status()}
         async with self._lock:
             self.last_error = None
             if self.state == "yielded":
@@ -700,7 +714,7 @@ class GpuYieldManager:
                                 r = await client.post(
                                     f"{self.llama.base_url}/v1/unload",
                                     json={},
-                                    headers={"Content-Type": "application/json"},
+                                    headers=self._llm_headers(json_body=True),
                                 )
                                 if r.status_code in (200, 204):
                                     unloaded = True
@@ -815,6 +829,8 @@ class GpuYieldManager:
         emit_event: EmitCallback | None = None,
     ) -> dict[str, Any]:
         """Restaura el motor LLM (Basalt /v1/load o llama-server) tras confirmar GPU libre."""
+        if self.is_remote:
+            return {"ok": False, "error": "Motor LLM remoto: gestiona la GPU desde el equipo servidor.", **self.status()}
         async with self._lock:
             self.last_error = None
             if not force:
@@ -868,7 +884,7 @@ class GpuYieldManager:
                         r = await client.post(
                             f"{self.llama.base_url}/v1/load",
                             json={},
-                            headers={"Content-Type": "application/json"},
+                            headers=self._llm_headers(json_body=True),
                         )
                         if r.status_code in (200, 202, 204):
                             ok = True

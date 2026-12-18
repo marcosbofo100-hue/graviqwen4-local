@@ -53,6 +53,11 @@ def register(app: FastAPI, st: AppState) -> None:
 
     @app.post("/api/gpu/yield/release")
     async def gpu_yield_release() -> dict[str, Any]:
+        if gpu_yield.is_remote:
+            raise HTTPException(
+                status_code=400,
+                detail="Motor LLM remoto: gestiona la GPU desde el equipo servidor.",
+            )
         if orchestrator.is_inference_busy:
             raise HTTPException(
                 status_code=409,
@@ -69,6 +74,11 @@ def register(app: FastAPI, st: AppState) -> None:
 
     @app.post("/api/gpu/yield/restore")
     async def gpu_yield_restore() -> dict[str, Any]:
+        if gpu_yield.is_remote:
+            raise HTTPException(
+                status_code=400,
+                detail="Motor LLM remoto: gestiona la GPU desde el equipo servidor.",
+            )
         res = await gpu_yield.restore_gpu(
             wait_for_external_gpu=False,
             force=True,

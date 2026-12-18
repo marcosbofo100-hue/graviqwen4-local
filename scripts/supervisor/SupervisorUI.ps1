@@ -17,8 +17,9 @@
 
 param(
     [switch]$NoAutoStart,   # No arrancar servicios automaticamente al abrir
-    [ValidateSet("", "basalt", "llama")]
-    [string]$Engine = ""    # Preseleccionar motor sin mostrar el menu inicial
+    [ValidateSet("", "basalt", "llama", "remote")]
+    [string]$Engine = "",   # Preseleccionar motor sin mostrar el menu inicial
+    [switch]$AllowLan       # Exponer Basalt en 0.0.0.0:8080 con API Key para clientes remotos
 )
 
 $ErrorActionPreference = "Stop"
@@ -123,7 +124,7 @@ $basaltStatus = Test-BasaltReady
 
 function Select-InitialEngine {
     param([string]$Requested)
-    if ($Requested -in @("basalt", "llama")) {
+    if ($Requested -in @("basalt", "llama", "remote")) {
         return $Requested
     }
     $recommended = if ($gpuInfo.IsBlackwell -and $basaltStatus.Ready) { "basalt" } else { "llama" }
@@ -157,9 +158,11 @@ function Select-InitialEngine {
     Write-Host "      Motor nativo Blackwell: NVFP4 calibrado, DFlash 2 y vision dinamica" -ForegroundColor DarkGray
     Write-Host ("  [2] llama.cpp / llama-server{0}" -f $lTag) -ForegroundColor $(if ($recommended -eq "llama") { "Green" } else { "Gray" })
     Write-Host "      Motor universal GGUF (UD-Q6_K_XL / Q4_K_M / etc.) para cualquier GPU o CPU" -ForegroundColor DarkGray
+    Write-Host "  [3] Cliente remoto (sin GPU local)" -ForegroundColor Cyan
+    Write-Host "      Conecta esta PC al servidor Basalt/llama de tu equipo principal (LAN o Tailscale)" -ForegroundColor DarkGray
     Write-Host ""
     $defaultNum = if ($recommended -eq "basalt") { "1" } else { "2" }
-    Write-Host ("Elige motor [1/2] o pulsa Enter para usar [{0}] ({1}): " -f $defaultNum, $recommended) -ForegroundColor Cyan -NoNewline
+    Write-Host ("Elige motor [1/2/3] o pulsa Enter para usar [{0}] ({1}): " -f $defaultNum, $recommended) -ForegroundColor Cyan -NoNewline
 
     while ($true) {
         $k = [Console]::ReadKey($true)
@@ -182,10 +185,51 @@ function Select-InitialEngine {
             Write-Host "2" -ForegroundColor Green
             return "llama"
         }
+        if ($k.KeyChar -eq '3') {
+            Write-Host "3" -ForegroundColor Green
+            return "remote"
+        }
     }
 }
 
 $activeEngine = Select-InitialEngine -Requested $Engine
+$isRemoteMode = ($activeEngine -eq "remote")
+
+# Si el usuario eligio modo servidor LAN en la PC principal, asegurar API key y compartirla con el backend local
+if ($AllowLan -and $activeEngine -eq "basalt") {
+    $cfgDir = Join-Path $root "config"
+    $keyFile = Join-Path $cfgDir "basalt_api_key.txt"
+    if (-not (Test-Path $cfgDir)) { New-Item -ItemType Directory -Path $cfgDir -Force | Out-Null }
+    if (-not (Test-Path $keyFile)) {
+        $bytes = New-Object byte[] 24
+        [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+        $genKey = "gq4_" + ([Convert]::ToBase64String($bytes) -replace '[+/=]', '')
+        [System.IO.File]::WriteAllText($keyFile, $genKey, [System.Text.Encoding]::ASCII)
+    }
+    $env:QWEN4_LLM_API_KEY = (Get-Content $keyFile -Raw).Trim()
+}
+
+# Si se entro en modo remote directo desde el menu [3], cargar/pedir URL y API key
+if ($isRemoteMode -and -not $env:QWEN4_LLAMA_URL) {
+    $remoteCfg = Join-Path $root "config\remote_client.json"
+    if (Test-Path $remoteCfg) {
+        try {
+            $rc = Get-Content $remoteCfg -Raw | ConvertFrom-Json
+            if ($rc.url) { $env:QWEN4_LLAMA_URL = $rc.url }
+            if ($rc.api_key) { $env:QWEN4_LLM_API_KEY = $rc.api_key }
+        } catch {}
+    }
+    if (-not $env:QWEN4_LLAMA_URL) {
+        $urlIn = Read-Host "URL del servidor Basalt/llama (ej. http://192.168.1.50:8080)"
+        if ($urlIn) { $env:QWEN4_LLAMA_URL = $urlIn.Trim().TrimEnd('/') }
+    }
+    if (-not $env:QWEN4_LLM_API_KEY) {
+        $keyIn = Read-Host "API Key (Enter si no requiere)"
+        if ($keyIn) { $env:QWEN4_LLM_API_KEY = $keyIn.Trim() }
+    }
+    $env:QWEN4_REMOTE_LLM = "1"
+    if (-not $env:QWEN4_PRELOAD_WHISPER) { $env:QWEN4_PRELOAD_WHISPER = "0" }
+}
 
 # ---------------------------------------------------------------------------
 # Definicion de servicios
@@ -200,9 +244,11 @@ $brokerScript = (Join-Path $scriptsDir "start_broker.ps1") -replace "'", "''"
 
 function Get-LlmServiceSpec([string]$Eng) {
     if ($Eng -eq "basalt") {
+        $lanFlag = if ($AllowLan) { " -AllowLan" } else { "" }
+        $lanTag = if ($AllowLan) { " [LAN]" } else { "" }
         return @{
-            Description = "Basalt (Qwen4 35B NVFP4)"
-            Block       = [scriptblock]::Create("& '$basaltScript' -Port 8080")
+            Description = "Basalt (Qwen4 35B NVFP4)$lanTag"
+            Block       = [scriptblock]::Create("& '$basaltScript' -Port 8080$lanFlag")
         }
     }
     return @{
@@ -211,22 +257,21 @@ function Get-LlmServiceSpec([string]$Eng) {
     }
 }
 
-$llmSpec = Get-LlmServiceSpec $activeEngine
-$blocks = @(
-    $llmSpec.Block,
-    [scriptblock]::Create("& '$backendScript' -NoReload"),
-    [scriptblock]::Create("& '$frontendScript'"),
-    [scriptblock]::Create("& '$brokerScript' -NoNewWindow")
-)
-
 $logDir = Join-Path $root "logs"
-
-$services = @(
-    [ServiceRunner]::new("LLM", $llmSpec.Description, "http://127.0.0.1:8080/health", $blocks[0]),
-    [ServiceRunner]::new("Backend", "FastAPI orquestador", "http://127.0.0.1:8000/docs", $blocks[1]),
-    [ServiceRunner]::new("Frontend", "Vite React (LAN 0.0.0.0:5173)", "http://127.0.0.1:5173", $blocks[2]),
-    [ServiceRunner]::new("Broker", "API recursos (127.0.0.1:8095)", "http://127.0.0.1:8095/health", $blocks[3])
-)
+if ($isRemoteMode) {
+    $services = @(
+        [ServiceRunner]::new("Backend", "FastAPI (LLM remoto)", "http://127.0.0.1:8000/docs", [scriptblock]::Create("& '$backendScript' -NoReload")),
+        [ServiceRunner]::new("Frontend", "Vite React (127.0.0.1:5173)", "http://127.0.0.1:5173", [scriptblock]::Create("& '$frontendScript'"))
+    )
+} else {
+    $llmSpec = Get-LlmServiceSpec $activeEngine
+    $services = @(
+        [ServiceRunner]::new("LLM", $llmSpec.Description, "http://127.0.0.1:8080/health", $llmSpec.Block),
+        [ServiceRunner]::new("Backend", "FastAPI orquestador", "http://127.0.0.1:8000/docs", [scriptblock]::Create("& '$backendScript' -NoReload")),
+        [ServiceRunner]::new("Frontend", "Vite React (LAN 0.0.0.0:5173)", "http://127.0.0.1:5173", [scriptblock]::Create("& '$frontendScript'")),
+        [ServiceRunner]::new("Broker", "API recursos (127.0.0.1:8095)", "http://127.0.0.1:8095/health", [scriptblock]::Create("& '$brokerScript' -NoNewWindow"))
+    )
+}
 foreach ($svc in $services) { $svc.LogDir = $logDir }
 
 $selected = 0
@@ -285,7 +330,12 @@ function Show-Header {
         Write-PadLine ("{0}[{1}] {2,-8} {3,-32} {4}{5}" -f $marker, ($i + 1), $svc.Name, $svc.Description, $status, $meta) $color $WinWidth
     }
     Write-PadLine "-------------------------------------------------------------------------------" "DarkGray" $WinWidth
-    Write-PadLine "  1/2/3/4 pestana | E motor | R reiniciar | S parar | I iniciar | A todos | H web | Q salir" "Gray" $WinWidth
+    $helpBar = if ($isRemoteMode) {
+        "  1/2 pestana | R reiniciar | S parar | I iniciar | A todos | H web | Q salir"
+    } else {
+        "  1/2/3/4 pestana | E motor | R reiniciar | S parar | I iniciar | A todos | H web | Q salir"
+    }
+    Write-PadLine $helpBar "Gray" $WinWidth
     Write-PadLine "-------------------------------------------------------------------------------" "DarkGray" $WinWidth
 }
 
@@ -311,6 +361,9 @@ function Show-Logs {
 }
 
 function Switch-LlmEngine {
+    if ($script:isRemoteMode) {
+        return
+    }
     $nextEngine = if ($script:activeEngine -eq "basalt") { "llama" } else { "basalt" }
     if ($nextEngine -eq "basalt") {
         $st = Test-BasaltReady
@@ -381,7 +434,7 @@ function Read-KeyTimeout([int]$TimeoutMs) {
 # Bucle principal
 # ---------------------------------------------------------------------------
 if (-not $NoAutoStart) {
-    Write-Host "Iniciando los 4 servicios..." -ForegroundColor Green
+    Write-Host ("Iniciando los {0} servicios..." -f $services.Count) -ForegroundColor Green
     foreach ($svc in $services) { $svc.Start() }
 }
 
@@ -414,10 +467,10 @@ try {
 
         if ($null -ne $key) {
             switch ($key.KeyChar) {
-                "1" { $selected = 0 }
-                "2" { $selected = 1 }
-                "3" { $selected = 2 }
-                "4" { $selected = 3 }
+                "1" { if ($services.Count -ge 1) { $selected = 0 } }
+                "2" { if ($services.Count -ge 2) { $selected = 1 } }
+                "3" { if ($services.Count -ge 3) { $selected = 2 } }
+                "4" { if ($services.Count -ge 4) { $selected = 3 } }
                 "e" { Switch-LlmEngine }
                 "E" { Switch-LlmEngine }
                 "r" { Invoke-ServiceAction "restart" }
