@@ -111,6 +111,7 @@ def register(app: FastAPI, st: AppState) -> None:
                         quality_profile=msg.get("quality_profile", "standard"),
                         diff_policy=msg.get("diff_policy", "auto"),
                         auto_approve_readonly_cmds=bool(msg.get("auto_approve_readonly_cmds", True)),
+                        auto_yield_gpu=msg.get("auto_yield_gpu") if isinstance(msg.get("auto_yield_gpu"), bool) else None,
                         command_policy=msg.get("command_policy"),
                         attachments=list(msg.get("attachments", [])),
                         editor_context=editor_ctx,

@@ -11,6 +11,7 @@ import {
 } from './utils/tabSessionState';
 import { ChatPane } from './components/ChatPane';
 import { EditorPane } from './components/EditorPane';
+import { isWebPreviewablePath } from './components/HtmlPreviewFrame';
 import { ResizeHandle } from './components/ResizeHandle';
 import { Sidebar } from './components/Sidebar';
 import { TelemetryBar } from './components/TelemetryBar';
@@ -48,6 +49,8 @@ import type {
   EditorTab,
   FileTreeEntry,
   GitChangeItem,
+  PreviewGalleryItem,
+  PreviewGalleryPayload,
   HfCatalogItem,
   LiveToolEvent,
   LocalModelInfo,
@@ -77,6 +80,7 @@ const DEFAULT_UI_SETTINGS: UiSettings = {
   quality_profile: 'max_quality',
   diff_policy: 'auto',
   auto_approve_readonly_cmds: true,
+  auto_yield_gpu: false,
   command_policy: 'smart',
   allowed_command_prefixes: [],
   keep_original_image: false,
@@ -161,6 +165,7 @@ export function App() {
   const [openTabs, setOpenTabs] = useState<EditorTab[]>([]);
   const [activeTabId, setActiveTabId] = useState<string | null>(null);
   const [selectedFilePath, setSelectedFilePath] = useState<string | null>(null);
+  const [previewReloadSignal, setPreviewReloadSignal] = useState<number>(0);
 
   // Panel inferior central (Terminal, Aprobaciones y Diffs, Salida), sidebar y chat derecho
   // En pantallas angostas (movil) los paneles laterales arrancan cerrados y se abren como overlay
@@ -201,6 +206,7 @@ export function App() {
   const tabChannelRef = useRef<BroadcastChannel | null>(null);
   const restoringWorkspaceRef = useRef(false);
   const handleSelectFileRef = useRef<(path: string, line?: number) => Promise<void>>(async () => {});
+  const handleOpenPreviewGalleryRef = useRef<(gallery: PreviewGalleryPayload) => void>(() => {});
   const settingsTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -706,6 +712,10 @@ export function App() {
               fKind === 'image' || fKind === 'video' || fKind === 'audio' || fKind === 'pdf'
                 ? api.buildRawFileUrl(project.id, res.path)
                 : undefined;
+            const previewUrl =
+              fKind === 'text' && isWebPreviewablePath(res.path)
+                ? api.buildPreviewFileUrl(project.id, res.path)
+                : undefined;
             const tabId = `file:${res.path}`;
             restoredTabs.push({
               id: tabId,
@@ -715,6 +725,7 @@ export function App() {
               content: res.content,
               savedContent: res.content,
               rawUrl,
+              previewUrl,
               scrollNonce: 1,
             });
             if (persisted.activeTabId === tabId) {
@@ -1021,6 +1032,9 @@ export function App() {
               )
             ) {
               void refreshTree(curProj.id, sid);
+              if (['write_file', 'edit_file'].includes(ev.name)) {
+                setPreviewReloadSignal((n) => n + 1);
+              }
             }
             break;
           case 'assistant_message':
@@ -1054,6 +1068,9 @@ export function App() {
               if (sameProject && curProj) {
                 reloadCleanFileTabs([d.rel_path]);
                 void refreshTree(curProj.id, sid);
+                if (isWebPreviewablePath(d.rel_path)) {
+                  setPreviewReloadSignal((n) => n + 1);
+                }
               }
             }
             break;
@@ -1179,6 +1196,16 @@ export function App() {
                 void refreshTree(curProj.id, sid);
                 void handleSelectFileRef.current(ev.project_path);
               }
+            }
+            break;
+          case 'preview_ready':
+            if (ev.preview_gallery && Array.isArray(ev.preview_gallery.items) && ev.preview_gallery.items.length > 0) {
+              const gallery = ev.preview_gallery;
+              appendOutput(`Vista interactiva lista: ${gallery.title} (${gallery.items.length})`);
+              if (sameProject && curProj) {
+                void refreshTree(curProj.id, sid);
+              }
+              handleOpenPreviewGalleryRef.current(gallery);
             }
             break;
           case 'subagent_started':
@@ -1517,6 +1544,10 @@ export function App() {
         fKind === 'image' || fKind === 'video' || fKind === 'audio' || fKind === 'pdf'
           ? api.buildRawFileUrl(activeProject.id, res.path, scratchSessionId)
           : undefined;
+      const previewUrl =
+        fKind === 'text' && isWebPreviewablePath(res.path)
+          ? api.buildPreviewFileUrl(activeProject.id, res.path, scratchSessionId)
+          : undefined;
 
       setSelectedFilePath(res.path);
       setOpenTabs((prev) => {
@@ -1531,6 +1562,7 @@ export function App() {
               ...existing,
               fileKind: fKind,
               rawUrl,
+              previewUrl,
               line,
               scrollNonce: newScrollNonce,
               ...(isDirty ? {} : { content: res.content, savedContent: res.content }),
@@ -1548,6 +1580,7 @@ export function App() {
             content: res.content,
             savedContent: res.content,
             rawUrl,
+            previewUrl,
             line,
             scrollNonce: 1,
           },
@@ -1569,6 +1602,59 @@ export function App() {
       return [...prev, { id: tabId, kind: 'artifact', artifact: art }];
     });
     setActiveTabId(tabId);
+  }
+
+  function handleOpenPreviewGallery(gallery: PreviewGalleryPayload) {
+    if (!gallery || !Array.isArray(gallery.items) || gallery.items.length === 0) return;
+    const tabId = `preview:${gallery.id}`;
+    const safeIdx = Math.max(0, Math.min(gallery.items.length - 1, gallery.active_index ?? 0));
+    setOpenTabs((prev) => {
+      const idx = prev.findIndex((t) => t.id === tabId);
+      const nextTab: EditorTab = {
+        id: tabId,
+        kind: 'preview',
+        title: gallery.title,
+        items: gallery.items,
+        activeIndex: safeIdx,
+      };
+      if (idx >= 0) {
+        const copy = [...prev];
+        copy[idx] = nextTab;
+        return copy;
+      }
+      return [...prev, nextTab];
+    });
+    setActiveTabId(tabId);
+  }
+  handleOpenPreviewGalleryRef.current = handleOpenPreviewGallery;
+
+  function handleUpdatePreviewTabIndex(tabId: string, activeIndex: number) {
+    setOpenTabs((prev) =>
+      prev.map((t) => (t.id === tabId && t.kind === 'preview' ? { ...t, activeIndex } : t)),
+    );
+  }
+
+  async function handleLoadPreviewFileContent(path: string): Promise<string> {
+    if (!activeProject) throw new Error('No hay proyecto activo');
+    const scratchSid = activeProject.is_scratch ? (activeSession?.id ?? null) : null;
+    const res = await api.readProjectFile(activeProject.id, path, scratchSid);
+    return res.content;
+  }
+
+  function handleBuildExternalPreviewUrl(path: string): string | null {
+    if (!activeProject) return null;
+    const scratchSid = activeProject.is_scratch ? (activeSession?.id ?? null) : null;
+    return api.buildPreviewFileUrl(activeProject.id, path, scratchSid);
+  }
+
+  function handleChoosePreviewDesign(item: PreviewGalleryItem, galleryTitle: string) {
+    const prompt = `Me quedo con la alternativa "${item.title}" (${item.path}) de "${galleryTitle}". Continuemos trabajando sobre este diseño.`;
+    setChatOpen(true);
+    if (!isRunningRef.current) {
+      void handleSendMessage(prompt);
+    } else {
+      setChatInsertReq({ text: prompt, nonce: Date.now(), replace: true });
+    }
   }
 
   function handleCloseTab(tabId: string) {
@@ -1916,6 +2002,7 @@ export function App() {
         quality_profile: qualityProfile,
         diff_policy: uiSettings.diff_policy,
         auto_approve_readonly_cmds: uiSettings.auto_approve_readonly_cmds,
+        auto_yield_gpu: Boolean(uiSettings.auto_yield_gpu),
         command_policy: uiSettings.command_policy,
         attachments: attachmentIds,
         ...(editorContext ? { editor_context: editorContext } : {}),
@@ -2333,6 +2420,11 @@ export function App() {
   });
   const stableReportError = useCallback((msg: string) => setErrorMsg(msg), []);
   const stableDismissError = useCallback(() => setErrorMsg(null), []);
+  const stableOpenPreviewGallery = useEventCallback(handleOpenPreviewGallery);
+  const stableUpdatePreviewTabIndex = useEventCallback(handleUpdatePreviewTabIndex);
+  const stableLoadPreviewFileContent = useEventCallback(handleLoadPreviewFileContent);
+  const stableBuildExternalPreviewUrl = useEventCallback(handleBuildExternalPreviewUrl);
+  const stableChoosePreviewDesign = useEventCallback(handleChoosePreviewDesign);
 
   useEffect(() => {
     if (pendingCount > 0) {
@@ -2480,6 +2572,11 @@ export function App() {
             hasFolderOpen={Boolean(activeProject && !activeProject.is_scratch)}
             onOpenProjectModal={stableOpenProjectModal}
             onSelectProject={stableSelectProject}
+            previewReloadSignal={previewReloadSignal}
+            onUpdatePreviewTabIndex={stableUpdatePreviewTabIndex}
+            onLoadPreviewFileContent={stableLoadPreviewFileContent}
+            onBuildExternalPreviewUrl={stableBuildExternalPreviewUrl}
+            onChoosePreviewDesign={stableChoosePreviewDesign}
           />
 
           {terminalOpen && (
@@ -2594,6 +2691,7 @@ export function App() {
               onStopRun={stableStopRun}
               onOpenProjectModal={stableOpenProjectModal}
               onOpenFile={stableSelectFile}
+              onOpenPreviewGallery={stableOpenPreviewGallery}
               insertTextRequest={chatInsertReq}
               onReportError={stableReportError}
               errorMsg={errorMsg}

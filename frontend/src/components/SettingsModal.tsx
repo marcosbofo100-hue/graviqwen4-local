@@ -430,6 +430,23 @@ export function SettingsModal({
                     </select>
                   </div>
 
+                  <div className="settings-row">
+                    <div className="settings-row-info">
+                      <div className="settings-row-label">Auto-Yield automático de GPU en comandos</div>
+                      <div className="settings-row-desc">
+                        Descarga y recarga el LLM automáticamente si un comando del agente usa IA
+                        local (ComfyUI, PyTorch, vídeo). Desactivado por defecto para evitar falsos
+                        positivos y conservar tu KV cache; el botón manual «Liberar GPU» y el Broker
+                        siguen activos siempre.
+                      </div>
+                    </div>
+                    <SettingSwitch
+                      checked={Boolean(settings.auto_yield_gpu)}
+                      onChange={(next) => void applyUpdate({ auto_yield_gpu: next })}
+                      label="Auto-Yield automático de GPU en comandos"
+                    />
+                  </div>
+
                   <div className="settings-row settings-row-col">
                     <div className="settings-row-col-head">
                       <div>

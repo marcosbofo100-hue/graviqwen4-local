@@ -251,6 +251,21 @@ export const api = {
     return `${API_BASE}/api/projects/${projectId}/raw?${params.toString()}`;
   },
 
+  buildPreviewFileUrl: (projectId: string, path: string, sessionId?: string | null) => {
+    const encodedPath = path
+      .replace(/\\/g, '/')
+      .split('/')
+      .filter(Boolean)
+      .map((seg) => encodeURIComponent(seg))
+      .join('/');
+    // El prefijo de sesion va en la RUTA (no en el query) para que los sub-recursos
+    // relativos (css/, js/) la hereden al resolverse contra esta URL.
+    if (sessionId) {
+      return `${API_BASE}/api/projects/${projectId}/preview/session_${encodeURIComponent(sessionId)}/${encodedPath}`;
+    }
+    return `${API_BASE}/api/projects/${projectId}/preview/${encodedPath}`;
+  },
+
   runTerminalCommand: (projectId: string, command: string, cwd = '.', sessionId?: string | null) =>
     request<{ ok: boolean; exit_code: number; stdout: string; stderr: string; cwd: string }>(
       `/api/projects/${projectId}/terminal`,

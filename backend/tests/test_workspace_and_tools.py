@@ -1092,3 +1092,94 @@ def test_render_preview_target_validation_and_attachment_creation(tmp_path: Path
 
 
 
+
+def test_present_preview_validates_files_and_emits_gallery_event(tmp_path: Path) -> None:
+    """present_preview valida HTML/SVG en el workspace, rechaza rutas invalidas y emite preview_ready."""
+    ws, _st, _proj, _sess, _ap, events, ex = make_executor(tmp_path)
+    designs = ws / "disenos"
+    designs.mkdir(parents=True, exist_ok=True)
+    (designs / "opcion1.html").write_text("<!doctype html><html><body><h1>Minimal</h1></body></html>", encoding="utf-8")
+    (designs / "logo.svg").write_text("<svg viewBox='0 0 10 10'><circle cx='5' cy='5' r='4'/></svg>", encoding="utf-8")
+    (designs / "notes.txt").write_text("no es html", encoding="utf-8")
+
+    raw = asyncio.run(
+        ex.execute(
+            "present_preview",
+            {
+                "title": "Alternativas de diseño",
+                "items": [
+                    {"path": "disenos/opcion1.html", "title": "Minimalista", "description": "Limpio y editorial"},
+                    {"path": "disenos/logo.svg", "title": "Logo SVG"},
+                    {"path": "disenos/notes.txt", "title": "No soportado"},
+                ],
+                "active_index": 1,
+            },
+        )
+    )
+    res = json.loads(raw)
+    assert res["ok"] is True
+    assert res["count"] == 2
+    assert len(res.get("warnings") or []) == 1
+    gallery = res["preview_gallery"]
+    assert gallery["title"] == "Alternativas de diseño"
+    assert gallery["active_index"] == 1
+    assert [it["kind"] for it in gallery["items"]] == ["html", "svg"]
+    assert [it["path"] for it in gallery["items"]] == ["disenos/opcion1.html", "disenos/logo.svg"]
+
+    preview_events = [ev for ev in events if ev.get("type") == "preview_ready"]
+    assert len(preview_events) == 1
+    assert preview_events[0]["preview_gallery"]["id"] == gallery["id"]
+
+    # Rechazo de path traversal fuera del workspace
+    bad = json.loads(
+        asyncio.run(
+            ex.execute("present_preview", {"items": [{"path": "../fuera.html"}]})
+        )
+    )
+    assert bad["ok"] is False
+
+
+def test_project_preview_endpoint_and_svg_as_text(tmp_path: Path) -> None:
+    """GET /api/projects/{id}/preview/{path} sirve HTML/SVG inline y /file devuelve .svg como texto editable."""
+    from fastapi.testclient import TestClient
+    from app.config import Settings
+    from app.main import create_app
+
+    ws = tmp_path / "webproj"
+    ws.mkdir()
+    (ws / "index.html").write_text("<!doctype html><html><body>OK</body></html>", encoding="utf-8")
+    (ws / "icon.svg").write_text("<svg xmlns='http://www.w3.org/2000/svg'></svg>", encoding="utf-8")
+
+    cfg = Settings(
+        repo_root=tmp_path,
+        llama_base_url="http://127.0.0.1:8080",
+        db_path=tmp_path / "test.db",
+        uploads_dir=tmp_path / "uploads",
+        ctx_size=32768,
+        compaction_threshold=0.75,
+        max_iterations=25,
+        default_image_max_px=1280,
+        default_video_max_frames=8,
+        command_timeout_s=20,
+        profile={},
+        ui_settings_path=tmp_path / "ui_settings.json",
+    )
+    app = create_app(settings=cfg)
+    with TestClient(app) as client:
+        r_proj = client.post("/api/projects", json={"root_path": str(ws)})
+        assert r_proj.status_code == 200
+        pid = r_proj.json()["id"]
+
+        r_html = client.get(f"/api/projects/{pid}/preview/index.html")
+        assert r_html.status_code == 200
+        assert "text/html" in r_html.headers["content-type"]
+        assert "OK" in r_html.text
+
+        r_svg = client.get(f"/api/projects/{pid}/preview/icon.svg")
+        assert r_svg.status_code == 200
+        assert "image/svg+xml" in r_svg.headers["content-type"]
+
+        r_file = client.get(f"/api/projects/{pid}/file", params={"path": "icon.svg"})
+        assert r_file.status_code == 200
+        assert r_file.json()["kind"] == "text"
+        assert "<svg" in r_file.json()["content"]

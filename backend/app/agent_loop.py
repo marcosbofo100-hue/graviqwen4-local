@@ -191,6 +191,7 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
         project_root: Path,
         diff_policy: str,
         auto_approve_readonly_cmds: bool,
+        auto_yield_gpu: bool = False,
         command_policy: str,
         allowed_prefixes_provider: Callable[[], list[str]],
         reasoning_effort: str,
@@ -253,6 +254,7 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
             command_timeout_s=self.settings.command_timeout_s,
             subagent_runner=None,
             gpu_yield=self.gpu_yield,
+            auto_yield_gpu=auto_yield_gpu,
         )
 
         # Reutilizar build_system_prefix(project_root) preserva reglas/AGENTS.md y favorece el KV Prefix Cache
@@ -561,8 +563,14 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                 raw_cfg = load_ui_settings(self.settings.ui_settings_path).get("allowed_command_prefixes")
                 return [str(x) for x in raw_cfg if isinstance(x, str)] if isinstance(raw_cfg, list) else []
 
+            ui_cfg_now = load_ui_settings(self.settings.ui_settings_path)
             effective_cmd_policy = req.command_policy or str(
-                load_ui_settings(self.settings.ui_settings_path).get("command_policy") or "smart"
+                ui_cfg_now.get("command_policy") or "smart"
+            )
+            effective_auto_yield_gpu = (
+                bool(req.auto_yield_gpu)
+                if req.auto_yield_gpu is not None
+                else bool(ui_cfg_now.get("auto_yield_gpu", False))
             )
 
             async def _subagent_cb(sa_args: dict[str, Any]) -> dict[str, Any]:
@@ -572,6 +580,7 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                     project_root=project_root,
                     diff_policy=req.diff_policy,
                     auto_approve_readonly_cmds=req.auto_approve_readonly_cmds,
+                    auto_yield_gpu=effective_auto_yield_gpu,
                     command_policy=effective_cmd_policy,
                     allowed_prefixes_provider=_allowed_prefixes_cb,
                     reasoning_effort=req.reasoning_effort,
@@ -599,6 +608,7 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                 subagent_runner=_subagent_cb if req.mode in ("execute", "orchestrator") else None,
                 prior_done_step_titles=prior_done_step_titles,
                 gpu_yield=self.gpu_yield,
+                auto_yield_gpu=effective_auto_yield_gpu,
             )
             if req.mode == "plan":
                 active_tools = PLAN_TOOLS_SCHEMA

@@ -12,8 +12,10 @@ import {
   Film,
   Image as ImageIcon,
   Music,
+  RefreshCw,
   Rows3,
   Save,
+  Sparkles,
   X,
   XCircle,
   XSquare,
@@ -24,8 +26,16 @@ import { copyTextToClipboard, MarkdownView } from './MarkdownView';
 import { computeDiffStats, UnifiedDiffView, type DiffViewMode } from './UnifiedDiffView';
 import { EditorFindBar } from './EditorFindBar';
 import { FileTypeIcon } from './FileTypeIcon';
+import {
+  HtmlPreviewFrame,
+  PreviewGalleryView,
+  ViewportSwitcher,
+  getWebPreviewKind,
+  isWebPreviewablePath,
+  type PreviewViewport,
+} from './HtmlPreviewFrame';
 import { loadEditorPosition, saveEditorPosition } from '../utils/editorPositions';
-import type { EditorTab, Project } from '../types';
+import type { EditorTab, PreviewGalleryItem, Project } from '../types';
 
 export const DEFAULT_EDITOR_SHORTCUTS: Record<string, string> = {
   save: 'ctrl+s',
@@ -79,11 +89,39 @@ interface EditorPaneProps {
   hasFolderOpen?: boolean;
   onOpenProjectModal?: () => void;
   onSelectProject?: (projectId: string) => void;
+  previewReloadSignal?: number;
+  onUpdatePreviewTabIndex?: (tabId: string, activeIndex: number) => void;
+  onLoadPreviewFileContent?: (path: string) => Promise<string>;
+  onBuildExternalPreviewUrl?: (path: string) => string | null;
+  onChoosePreviewDesign?: (item: PreviewGalleryItem, galleryTitle: string) => void;
 }
 
 function basename(path: string): string {
   const parts = path.split(/[\\/]/);
   return parts[parts.length - 1] ?? path;
+}
+
+/** URL del endpoint /preview/ para renderizar el HTML como página real (CSS/JS externos).
+ *  Solo cuando el archivo está guardado; si hay cambios sin guardar se usa srcDoc. */
+function resolvePreviewSrcUrl(
+  tab: Extract<EditorTab, { kind: 'file' }>,
+  buildUrl?: ((path: string) => string | null) | null,
+): string | null {
+  if (getWebPreviewKind(tab.path) !== 'html') return null;
+  if (tab.content !== tab.savedContent) return null;
+  return tab.previewUrl ?? (buildUrl ? buildUrl(tab.path) : null);
+}
+
+/** Directorio base (con / final) de la URL de preview, para el <base href> del srcDoc
+ *  cuando hay cambios sin guardar: css/js relativos cargan desde el backend. */
+function resolvePreviewBaseUrl(
+  tab: Extract<EditorTab, { kind: 'file' }>,
+  buildUrl?: ((path: string) => string | null) | null,
+): string | null {
+  if (getWebPreviewKind(tab.path) !== 'html') return null;
+  const url = tab.previewUrl ?? (buildUrl ? buildUrl(tab.path) : null);
+  if (!url) return null;
+  return url.replace(/[^/]*$/, '');
 }
 
 const TOKEN_RE =
@@ -180,6 +218,9 @@ const TabIcon = memo(function TabIcon({ tab }: { tab: EditorTab }) {
   }
   if (tab.kind === 'diff') {
     return <FileDiff size={13} style={{ color: 'var(--amber)', flexShrink: 0 }} />;
+  }
+  if (tab.kind === 'preview') {
+    return <Sparkles size={13} style={{ color: 'var(--accent)', flexShrink: 0 }} />;
   }
   if (tab.fileKind === 'image') {
     return <ImageIcon size={13} style={{ color: 'var(--emerald)', flexShrink: 0 }} />;
@@ -670,10 +711,18 @@ export const EditorPane = memo(function EditorPane({
   hasFolderOpen = true,
   onOpenProjectModal,
   onSelectProject,
+  previewReloadSignal = 0,
+  onUpdatePreviewTabIndex,
+  onLoadPreviewFileContent,
+  onBuildExternalPreviewUrl,
+  onChoosePreviewDesign,
 }: EditorPaneProps) {
   const [savingId, setSavingId] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [mdPreview, setMdPreview] = useState<Record<string, boolean>>({});
+  const [webPreviewMode, setWebPreviewMode] = useState<Record<string, 'code' | 'preview' | 'split'>>({});
+  const [filePreviewViewport, setFilePreviewViewport] = useState<PreviewViewport>('desktop');
+  const [filePreviewReload, setFilePreviewReload] = useState<number>(0);
   const [showSearchIndicator, setShowSearchIndicator] = useState(false);
   const indicatorTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [findBarVisible, setFindBarVisible] = useState(false);
@@ -923,13 +972,17 @@ export const EditorPane = memo(function EditorPane({
                 ? tab.artifact.filename
                 : tab.kind === 'diff'
                   ? `${basename(tab.path)} (Cambios)`
-                  : basename(tab.path);
+                  : tab.kind === 'preview'
+                    ? tab.title
+                    : basename(tab.path);
             const fullTitle =
               tab.kind === 'artifact'
                 ? tab.artifact.title
                 : tab.kind === 'diff'
                   ? `Diff: ${tab.path}`
-                  : tab.path;
+                  : tab.kind === 'preview'
+                    ? `${tab.title} (${tab.items.length} ${tab.items.length === 1 ? 'diseño' : 'diseños'})`
+                    : tab.path;
             return (
               <div
                 key={tab.id}
@@ -1053,6 +1106,20 @@ export const EditorPane = memo(function EditorPane({
             <MarkdownView content={activeTab.artifact.content} onOpenFile={onOpenFile} />
           </div>
         </div>
+      ) : activeTab.kind === 'preview' ? (
+        <PreviewGalleryView
+          title={activeTab.title}
+          items={activeTab.items}
+          activeIndex={activeTab.activeIndex}
+          reloadSignal={previewReloadSignal}
+          onSelectIndex={(idx) => onUpdatePreviewTabIndex?.(activeTab.id, idx)}
+          onLoadFileContent={
+            onLoadPreviewFileContent ?? (async () => '')
+          }
+          onBuildExternalUrl={onBuildExternalPreviewUrl}
+          onOpenCodeFile={(p) => onOpenFile(p)}
+          onChooseDesign={onChoosePreviewDesign}
+        />
       ) : activeTab.kind === 'diff' ? (
         <div className="editor-body-wrap">
           <div className="editor-breadcrumb-bar">
@@ -1134,6 +1201,78 @@ export const EditorPane = memo(function EditorPane({
                   <span>{mdPreview[activeTab.id] ? 'Editar' : 'Vista previa'}</span>
                 </button>
               )}
+              {activeTab.fileKind === 'text' && isWebPreviewablePath(activeTab.path) && (() => {
+                const defaultMode: 'code' | 'preview' | 'split' = activeTab.path.toLowerCase().endsWith('.svg')
+                  ? 'preview'
+                  : 'code';
+                const currentMode = webPreviewMode[activeTab.id] ?? defaultMode;
+                const filePreviewUrl =
+                  activeTab.previewUrl ??
+                  (onBuildExternalPreviewUrl ? onBuildExternalPreviewUrl(activeTab.path) : null);
+                return (
+                  <>
+                    <div className="preview-mode-group" role="group" aria-label="Modo de vista web">
+                      <button
+                        type="button"
+                        className={`preview-mode-btn ${currentMode === 'code' ? 'active' : ''}`}
+                        onClick={() => setWebPreviewMode((prev) => ({ ...prev, [activeTab.id]: 'code' }))}
+                        title="Solo código"
+                      >
+                        <Code2 size={12} />
+                        <span>Código</span>
+                      </button>
+                      <button
+                        type="button"
+                        className={`preview-mode-btn ${currentMode === 'split' ? 'active' : ''}`}
+                        onClick={() => setWebPreviewMode((prev) => ({ ...prev, [activeTab.id]: 'split' }))}
+                        title="Código y vista previa en paralelo"
+                      >
+                        <Columns2 size={12} />
+                        <span>Dividido</span>
+                      </button>
+                      <button
+                        type="button"
+                        className={`preview-mode-btn ${currentMode === 'preview' ? 'active' : ''}`}
+                        onClick={() => setWebPreviewMode((prev) => ({ ...prev, [activeTab.id]: 'preview' }))}
+                        title="Vista previa interactiva"
+                      >
+                        <Eye size={12} />
+                        <span>Vista previa</span>
+                      </button>
+                    </div>
+                    {currentMode !== 'code' && (
+                      <>
+                        <ViewportSwitcher
+                          viewport={filePreviewViewport}
+                          onChange={setFilePreviewViewport}
+                        />
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          style={{ padding: '3px 7px', fontSize: '11.5px' }}
+                          onClick={() => setFilePreviewReload((n) => n + 1)}
+                          title="Recargar vista previa"
+                        >
+                          <RefreshCw size={12} />
+                        </button>
+                      </>
+                    )}
+                    {filePreviewUrl && (
+                      <a
+                        href={filePreviewUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="btn-secondary"
+                        style={{ padding: '3px 8px', fontSize: '11.5px', textDecoration: 'none' }}
+                        title="Abrir en una pestaña nueva del navegador"
+                      >
+                        <ExternalLink size={12} />
+                        <span>Externo</span>
+                      </a>
+                    )}
+                  </>
+                );
+              })()}
               {activeTab.fileKind === 'pdf' && activeTab.rawUrl && (
                 <a
                   href={activeTab.rawUrl}
@@ -1233,6 +1372,55 @@ export const EditorPane = memo(function EditorPane({
           ) : activeTab.fileKind === 'text' && mdPreview[activeTab.id] ? (
             <div className="editor-markdown-scroll markdown-body">
               <MarkdownView content={activeTab.content} onOpenFile={onOpenFile} />
+            </div>
+          ) : activeTab.fileKind === 'text' &&
+            isWebPreviewablePath(activeTab.path) &&
+            (webPreviewMode[activeTab.id] ?? (activeTab.path.toLowerCase().endsWith('.svg') ? 'preview' : 'code')) === 'preview' ? (
+            <HtmlPreviewFrame
+              content={activeTab.content}
+              kind={getWebPreviewKind(activeTab.path)}
+              title={activeTab.path}
+              viewport={filePreviewViewport}
+              reloadKey={filePreviewReload}
+              srcUrl={resolvePreviewSrcUrl(activeTab, onBuildExternalPreviewUrl)}
+              srcDocBaseUrl={resolvePreviewBaseUrl(activeTab, onBuildExternalPreviewUrl)}
+            />
+          ) : activeTab.fileKind === 'text' &&
+            isWebPreviewablePath(activeTab.path) &&
+            webPreviewMode[activeTab.id] === 'split' ? (
+            <div className="editor-web-split">
+              <div className="editor-web-split-code">
+                <CodeTextEditor
+                  key={activeTab.id}
+                  tabId={activeTab.id}
+                  path={activeTab.path}
+                  content={activeTab.content}
+                  targetLine={activeTab.line}
+                  scrollNonce={activeTab.scrollNonce}
+                  readOnly={false}
+                  onChange={handleChangeContent}
+                  matchHighlights={findBarVisible ? matchHighlights : undefined}
+                  activeMatchIdx={findBarVisible ? activeMatchIdx : undefined}
+                  initialCursorOffset={activeTab.cursorOffset}
+                  initialScrollTop={activeTab.scrollTop}
+                  onCursorChange={(offset, selectionLen) =>
+                    handleCursorChange(activeTab.id, offset, selectionLen)
+                  }
+                  onScrollChange={(top) => handleScrollChange(activeTab.id, top)}
+                  wordWrap={wordWrap}
+                />
+              </div>
+              <div className="editor-web-split-preview">
+                <HtmlPreviewFrame
+                  content={activeTab.content}
+                  kind={getWebPreviewKind(activeTab.path)}
+                  title={activeTab.path}
+                  viewport={filePreviewViewport}
+                  reloadKey={filePreviewReload}
+                  srcUrl={resolvePreviewSrcUrl(activeTab, onBuildExternalPreviewUrl)}
+                  srcDocBaseUrl={resolvePreviewBaseUrl(activeTab, onBuildExternalPreviewUrl)}
+                />
+              </div>
             </div>
           ) : (
             <>

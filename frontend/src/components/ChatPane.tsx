@@ -9,6 +9,7 @@ import {
   ChevronRight,
   Copy,
   Cpu,
+  Eye,
   FileText,
   History,
   PauseCircle,
@@ -44,6 +45,7 @@ import type {
   LocalModelInfo,
   Message,
   PendingUserQuestion,
+  PreviewGalleryPayload,
   QualityProfile,
   QuestionSubmitPayload,
   ReasoningEffort,
@@ -127,6 +129,7 @@ interface ChatPaneProps {
   onStopRun: () => void;
   onOpenProjectModal: () => void;
   onOpenFile: (path: string, line?: number) => void;
+  onOpenPreviewGallery?: (gallery: PreviewGalleryPayload) => void;
   insertTextRequest?: { text: string; nonce: number; replace?: boolean } | null;
   onReportError: (msg: string) => void;
   errorMsg: string | null;
@@ -245,6 +248,7 @@ const ToolCallCard = memo(function ToolCallCard({
   running = false,
   onOpenFile,
   onOpenDiff,
+  onOpenPreviewGallery,
 }: {
   name: string;
   argsText: string;
@@ -252,6 +256,7 @@ const ToolCallCard = memo(function ToolCallCard({
   running?: boolean;
   onOpenFile?: (path: string, line?: number) => void;
   onOpenDiff?: (relPath: string, diffText?: string) => void;
+  onOpenPreviewGallery?: (gallery: PreviewGalleryPayload) => void;
 }) {
   const [open, setOpen] = useState(false);
   // Las salidas de herramientas pueden pesar decenas de KB; desmontar el
@@ -293,10 +298,24 @@ const ToolCallCard = memo(function ToolCallCard({
   const commandLabel = String(out.summary ?? args.summary ?? '').trim() || summarizeCommandFallback(commandText);
   const exitCode = typeof out.exit_code === 'number' ? out.exit_code : null;
 
+  const previewGallery: PreviewGalleryPayload | null =
+    name === 'present_preview' &&
+    out &&
+    typeof out.preview_gallery === 'object' &&
+    out.preview_gallery !== null &&
+    Array.isArray((out.preview_gallery as PreviewGalleryPayload).items)
+      ? (out.preview_gallery as PreviewGalleryPayload)
+      : null;
+
+  const canDirectOpenPreview = Boolean(previewGallery && onOpenPreviewGallery && okState !== false);
   const canDirectOpenFile = isRead && Boolean(relPath) && Boolean(onOpenFile) && okState !== false;
   const canDirectOpenDiff = isEdit && Boolean(relPath) && Boolean(onOpenDiff || onOpenFile) && okState !== false;
 
   function handlePrimaryClick() {
+    if (canDirectOpenPreview && previewGallery && onOpenPreviewGallery) {
+      onOpenPreviewGallery(previewGallery);
+      return;
+    }
     if (canDirectOpenFile && onOpenFile) {
       onOpenFile(relPath, readStart);
       return;
@@ -347,6 +366,11 @@ const ToolCallCard = memo(function ToolCallCard({
     verb = running ? 'Guardando' : 'Guardó';
     targetText = String(args.filename ?? 'artifact.md');
     iconNode = <FileTypeIcon name={targetText} size={13} />;
+  } else if (name === 'present_preview') {
+    const count = previewGallery?.items.length ?? (Array.isArray(args.items) ? args.items.length : 0);
+    verb = running ? 'Preparando vista' : 'Presentó vista';
+    targetText = `${previewGallery?.title ?? String(args.title ?? 'Vista interactiva')}${count > 0 ? ` (${count})` : ''}`;
+    iconNode = <Eye size={12} style={{ color: 'var(--accent)', flexShrink: 0 }} />;
   } else if (name === 'run_subagent') {
     verb = running ? 'Subagente' : 'Subagente';
     targetText = String(args.role ?? 'worker');
@@ -363,14 +387,16 @@ const ToolCallCard = memo(function ToolCallCard({
       <div className="tool-step-row">
         <button
           type="button"
-          className={`tool-step-btn ${(canDirectOpenFile || canDirectOpenDiff) ? 'is-navigable' : ''}`}
+          className={`tool-step-btn ${(canDirectOpenFile || canDirectOpenDiff || canDirectOpenPreview) ? 'is-navigable' : ''}`}
           onClick={handlePrimaryClick}
           title={
-            canDirectOpenFile
-              ? `Abrir ${relPath}${lineRange ? ` (${lineRange})` : ''}`
-              : canDirectOpenDiff
-                ? `Ver cambios en ${relPath}`
-                : 'Ver detalle de ejecucion'
+            canDirectOpenPreview
+              ? `Abrir vista interactiva: ${previewGallery?.title ?? ''}`
+              : canDirectOpenFile
+                ? `Abrir ${relPath}${lineRange ? ` (${lineRange})` : ''}`
+                : canDirectOpenDiff
+                  ? `Ver cambios en ${relPath}`
+                  : 'Ver detalle de ejecucion'
           }
         >
           {isRead && <span className="tool-step-diamond" aria-hidden="true">◆</span>}
@@ -401,7 +427,7 @@ const ToolCallCard = memo(function ToolCallCard({
           {okState === false && !isCommand && (
             <span className="tool-step-exit-err">· Error</span>
           )}
-          {!canDirectOpenFile && !canDirectOpenDiff && (
+          {!canDirectOpenFile && !canDirectOpenDiff && !canDirectOpenPreview && (
             <span className="tool-step-chevron">
               {open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
             </span>
@@ -516,6 +542,8 @@ function formatActiveAction(
       }
       case 'save_artifact':
         return fname ? `Guardando ${fname}` : 'Guardando plan';
+      case 'present_preview':
+        return 'Abriendo vista interactiva';
       case 'run_subagent':
         return args.role ? `Subagente: ${String(args.role)}` : 'Ejecutando subagente';
       default:
@@ -533,6 +561,8 @@ function formatActiveAction(
         return 'Analizando archivo...';
       case 'run_command':
         return 'Preparando comando...';
+      case 'present_preview':
+        return 'Preparando vista interactiva...';
       default:
         return `Preparando ${dt.name}...`;
     }
@@ -629,6 +659,7 @@ const TaskStepsCard = memo(function TaskStepsCard({
   streamContent = '',
   onOpenFile,
   onOpenDiff,
+  onOpenPreviewGallery,
 }: {
   stepMessages: Message[];
   toolResultById: Map<string, string>;
@@ -644,6 +675,7 @@ const TaskStepsCard = memo(function TaskStepsCard({
   streamContent?: string;
   onOpenFile?: (path: string, line?: number) => void;
   onOpenDiff?: (relPath: string, diffText?: string) => void;
+  onOpenPreviewGallery?: (gallery: PreviewGalleryPayload) => void;
 }) {
   // Siempre inicia colapsado: mientras el agente trabaja solo se ve la fila
   // principal "Trabajando ..."; el timeline se monta solo si el usuario lo abre.
@@ -790,6 +822,7 @@ const TaskStepsCard = memo(function TaskStepsCard({
                       outputText={toolResultById.get(tc.id)}
                       onOpenFile={onOpenFile}
                       onOpenDiff={onOpenDiff}
+                      onOpenPreviewGallery={onOpenPreviewGallery}
                     />
                   ))}
                 </div>
@@ -822,6 +855,7 @@ const TaskStepsCard = memo(function TaskStepsCard({
                     running={lt.status === 'running'}
                     onOpenFile={onOpenFile}
                     onOpenDiff={onOpenDiff}
+                    onOpenPreviewGallery={onOpenPreviewGallery}
                   />
                 ))}
                 {activeLiveTool?.status !== 'running' && visibleDraftingTools.length === 0 && (
@@ -913,6 +947,7 @@ export const ChatPane = memo(function ChatPane({
   onStopRun,
   onOpenProjectModal,
   onOpenFile,
+  onOpenPreviewGallery,
   insertTextRequest,
   onReportError,
   errorMsg,
@@ -1524,8 +1559,62 @@ export const ChatPane = memo(function ChatPane({
                             streamContent={isActiveBlock ? streamContent : ''}
                             onOpenFile={onOpenFile}
                             onOpenDiff={onOpenPendingDiff}
+                            onOpenPreviewGallery={onOpenPreviewGallery}
                           />
                         )}
+
+                        {(() => {
+                          if (!onOpenPreviewGallery) return null;
+                          const galleries: PreviewGalleryPayload[] = [];
+                          const seenIds = new Set<string>();
+                          for (const sm of stepMsgsForCard) {
+                            for (const tc of sm.tool_calls ?? []) {
+                              if (tc.function.name !== 'present_preview') continue;
+                              const parsedOut = parseJsonObject(toolResultById.get(tc.id));
+                              const pg = parsedOut.preview_gallery as PreviewGalleryPayload | undefined;
+                              if (pg && pg.id && Array.isArray(pg.items) && pg.items.length > 0 && !seenIds.has(pg.id)) {
+                                seenIds.add(pg.id);
+                                galleries.push(pg);
+                              }
+                            }
+                          }
+                          if (galleries.length === 0) return null;
+                          return galleries.map((g) => (
+                            <div key={g.id} className="chat-preview-card">
+                              <div className="chat-preview-card-main">
+                                <div className="chat-preview-card-title">
+                                  <Sparkles size={13} style={{ color: 'var(--accent)', flexShrink: 0 }} />
+                                  <span>{g.title}</span>
+                                  <span className="pill">
+                                    {g.items.length} {g.items.length === 1 ? 'diseño' : 'diseños'}
+                                  </span>
+                                </div>
+                                <div className="chat-preview-card-chips">
+                                  {g.items.map((it, idx) => (
+                                    <button
+                                      key={`${it.path}:${idx}`}
+                                      type="button"
+                                      className="chat-preview-chip"
+                                      onClick={() => onOpenPreviewGallery({ ...g, active_index: idx })}
+                                      title={it.description || it.path}
+                                    >
+                                      <span className="chat-preview-chip-num">{idx + 1}</span>
+                                      <span>{it.title}</span>
+                                    </button>
+                                  ))}
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                className="btn-primary chat-preview-open-btn"
+                                onClick={() => onOpenPreviewGallery(g)}
+                              >
+                                <Eye size={13} />
+                                <span>Abrir vista interactiva</span>
+                              </button>
+                            </div>
+                          ));
+                        })()}
 
                         {finalMsg?.content && (
                           <>

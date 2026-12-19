@@ -19,7 +19,7 @@ from .workspace import WorkspaceSecurityError, list_all_files, read_project_rule
 _DISCOVERY_TOOLS = {"list_dir", "find_files", "grep_search", "read_file", "file_outline", "inspect_image", "render_preview", "search_memory"}
 _CONSULTATIVE_READONLY_TOOLS = frozenset(_DISCOVERY_TOOLS)
 _BROAD_DISCOVERY_TOOLS = {"list_dir", "find_files", "grep_search"}
-_PRODUCTIVE_ACTION_TOOLS = {"write_file", "edit_file", "delete_file", "run_subagent", "ask_question", "save_artifact", "remember_fact"}
+_PRODUCTIVE_ACTION_TOOLS = {"write_file", "edit_file", "delete_file", "run_subagent", "ask_question", "save_artifact", "present_preview", "remember_fact"}
 _VERIFIABLE_CODE_EXTENSIONS = frozenset({
     ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
     ".ps1", ".psm1", ".go", ".rs", ".java", ".cs", ".c", ".cpp", ".h", ".hpp",
@@ -607,7 +607,8 @@ def build_system_prefix(project_root: Path) -> str:
         "10. Si al analizar la peticion y el codigo real detectas discrepancias, reglas de negocio ambiguas o multiples arquitecturas/flujos validos (que no deban adivinarse), llama a `ask_question` con 1 a 4 preguntas y opciones concretas (marcando la recomendada con `(Recomendada)`) antes de editar. Si el usuario responde a una pregunta tuya con otra pregunta, pide tu recomendacion o expresa dudas en lugar de confirmar, NO edites ni ejecutes cambios: analiza su duda (usando solo lectura si necesitas comprobar datos), respondelo en el chat con analisis, opciones y recomendacion clara, y espera su confirmacion. Si todo es inequivoco o trivial, actua sin preguntar.\n"
         "11. Si `edit_file`/`write_file` devuelve `syntax_warning`, corrigelo de inmediato antes de seguir. Si necesitas analisis numerico o multimedia en Python (cv2, ffprobe, JSON), ejecuta UN solo script completo que imprima todas las metricas juntas en lugar de multiples llamadas cortas y no dejes scripts temporales `_tmp_*` sin borrar en el proyecto. Antes de cerrar tu respuesta final o ejecutar `git commit`, verifica sintaxis/tests en verde (`exit_code == 0`) y marca todos los pasos de `update_steps` como `done`; NUNCA hagas `git commit` si los tests fallaron o se colgaron por timeout.\n"
         "12. En modo Ejecutar, `run_subagent` admite `mode='readonly'` (solo para aislar investigacion extensa o diagnosticos pesados exigiendo rutas, lineas, simbolos y cifras exactas) y `mode='review'` (auditoria adversarial independiente con contexto limpio sobre los diffs aplicados antes de cerrar cambios complejos o en 2+ archivos criticos); aplica siempre tu mismo todas las ediciones de codigo.\n"
-        "13. Usa `remember_fact` unicamente para guardar hechos verificados utiles para futuras sesiones del proyecto (comandos de test/build confirmados en verde, restricciones estrictas del usuario o causas raiz resueltas); consulta `search_memory` cuando necesites revisar conocimiento previo del proyecto."
+        "13. Usa `remember_fact` unicamente para guardar hechos verificados utiles para futuras sesiones del proyecto (comandos de test/build confirmados en verde, restricciones estrictas del usuario o causas raiz resueltas); consulta `search_memory` cuando necesites revisar conocimiento previo del proyecto.\n"
+        "14. Cuando el usuario pida disenos web, plantillas o varias alternativas visuales (ej. 3 o 5 variantes de una pagina, landing o dashboard), crea cada alternativa como un archivo `.html` (o `.svg`) autocontenido (CSS/JS nativo inline para funcionar tambien offline) usando `write_file` y al terminar llama SIEMPRE a `present_preview` con la lista de archivos para abrir automaticamente la pestana interactiva en el IDE."
     )
     if rules_text:
         base += f"\n\nReglas del proyecto (AGENTS.md):\n{rules_text}"

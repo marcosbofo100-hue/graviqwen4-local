@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 
 from ..tools import execute_powershell_command
 from ..workspace import (
@@ -150,7 +150,7 @@ def register(app: FastAPI, st: AppState) -> None:
             raise HTTPException(status_code=404, detail="Archivo no encontrado")
         rel = target.relative_to(root).as_posix()
         ext = target.suffix.lower()
-        image_exts = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg"}
+        image_exts = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
         video_exts = {".mp4", ".webm", ".mov", ".mkv", ".avi", ".m4v"}
         audio_exts = {".mp3", ".wav", ".ogg", ".flac", ".m4a", ".aac"}
         if ext in image_exts:
@@ -213,6 +213,93 @@ def register(app: FastAPI, st: AppState) -> None:
             path=str(target),
             media_type=mime or "application/octet-stream",
             headers={"Content-Disposition": "inline"},
+        )
+
+    # Shim de almacenamiento para la previsualizacion: los iframe sandbox sin
+    # allow-same-origin tienen origen opaco y localStorage/sessionStorage lanzan
+    # SecurityError, lo que puede romper scripts de pagina (p.ej. un juego que lee
+    # su record). El shim solo se activa si el acceso real falla y sustituye el
+    # almacenamiento por uno en memoria, sin exponer nada del origen de la app.
+    _PREVIEW_STORAGE_SHIM = (
+        "<script>(function(){function shim(name){try{var s=window[name];"
+        "s.setItem('__probe__','1');s.removeItem('__probe__');return;}catch(e){}"
+        "var mem={};var api={getItem:function(k){return Object.prototype.hasOwnProperty.call(mem,k)?mem[k]:null},"
+        "setItem:function(k,v){mem[k]=String(v)},removeItem:function(k){delete mem[k]},"
+        "clear:function(){mem={}},key:function(i){var ks=Object.keys(mem);return i<ks.length?ks[i]:null}};"
+        "try{Object.defineProperty(api,'length',{get:function(){return Object.keys(mem).length}});}catch(e){}"
+        "try{Object.defineProperty(window,name,{value:api,configurable:true});}catch(e){try{window[name]=api;}catch(e2){}}}"
+        "shim('localStorage');shim('sessionStorage');})();</script>"
+    )
+
+    def _inject_preview_shim(html_text: str) -> str:
+        m = re.search(r"<head[^>]*>", html_text, re.IGNORECASE)
+        if m:
+            pos = m.end()
+        else:
+            m2 = re.search(r"<html[^>]*>", html_text, re.IGNORECASE)
+            pos = m2.end() if m2 else 0
+        return html_text[:pos] + _PREVIEW_STORAGE_SHIM + html_text[pos:]
+
+    @app.get("/api/projects/{project_id}/preview/{file_path:path}")
+    def read_project_preview(
+        project_id: str,
+        file_path: str,
+        session_id: str | None = None,
+    ) -> FileResponse:
+        """Sirve archivos HTML/CSS/JS/SVG/assets con ruta limpia para previsualizacion externa."""
+        # Los sub-recursos relativos (css/, js/, imagenes) NO heredan el query ?session_id,
+        # por lo que en modo 'Sin proyecto' se acepta el prefijo de sesion en la ruta:
+        # /preview/session_<id>/css/style.css -> raiz de la sesion + css/style.css
+        proj = storage.get_project(project_id)
+        if not proj:
+            raise HTTPException(status_code=404, detail="Proyecto no encontrado")
+        if proj.get("is_scratch") and not session_id:
+            first, _, rest = file_path.partition("/")
+            m = re.match(r"^session_([A-Za-z0-9_-]+)$", first)
+            if m and rest:
+                candidate = m.group(1)
+                sess = storage.get_session(candidate)
+                if sess and sess["project_id"] == project_id:
+                    session_id = candidate
+                    file_path = rest
+        _proj, root = _resolve_project_session_root(project_id, session_id)
+        try:
+            target = resolve_safe_path(root, file_path)
+        except WorkspaceSecurityError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        if not target.exists() or not target.is_file():
+            raise HTTPException(status_code=404, detail="Archivo no encontrado")
+        ext = target.suffix.lower()
+        mime, _ = mimetypes.guess_type(str(target))
+        if ext in (".html", ".htm"):
+            mime = "text/html; charset=utf-8"
+        elif ext == ".svg":
+            mime = "image/svg+xml"
+        elif ext == ".css":
+            mime = "text/css; charset=utf-8"
+        elif ext in (".js", ".mjs"):
+            mime = "application/javascript; charset=utf-8"
+        if ext in (".html", ".htm"):
+            try:
+                html_text = target.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                html_text = None
+            if html_text is not None:
+                return Response(
+                    content=_inject_preview_shim(html_text),
+                    media_type="text/html; charset=utf-8",
+                    headers={
+                        "Content-Disposition": "inline",
+                        "Cache-Control": "no-store",
+                    },
+                )
+        return FileResponse(
+            path=str(target),
+            media_type=mime or "application/octet-stream",
+            headers={
+                "Content-Disposition": "inline",
+                "Cache-Control": "no-store",
+            },
         )
 
     @app.post("/api/projects/{project_id}/terminal")

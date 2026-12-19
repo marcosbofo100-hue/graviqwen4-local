@@ -18,6 +18,7 @@ export interface UiSettings {
   quality_profile?: QualityProfile;
   diff_policy: DiffPolicy;
   auto_approve_readonly_cmds: boolean;
+  auto_yield_gpu?: boolean;
   command_policy: CommandPolicy;
   allowed_command_prefixes: string[];
   keep_original_image: boolean;
@@ -406,6 +407,20 @@ export type ViewerTarget =
   | { kind: 'artifact'; artifact: Artifact }
   | null;
 
+export interface PreviewGalleryItem {
+  path: string;
+  title: string;
+  description?: string;
+  kind?: 'html' | 'svg';
+}
+
+export interface PreviewGalleryPayload {
+  id: string;
+  title: string;
+  items: PreviewGalleryItem[];
+  active_index?: number;
+}
+
 export type EditorTab =
   | {
       id: string;
@@ -415,6 +430,7 @@ export type EditorTab =
       content: string;
       savedContent: string;
       rawUrl?: string;
+      previewUrl?: string;
       line?: number;
       scrollNonce?: number;
       cursorOffset?: number;
@@ -432,6 +448,13 @@ export type EditorTab =
       path: string;
       status: string;
       diffText: string;
+    }
+  | {
+      id: string;
+      kind: 'preview';
+      title: string;
+      items: PreviewGalleryItem[];
+      activeIndex: number;
     };
 
 export interface TerminalEntry {
@@ -488,6 +511,7 @@ export interface WsEvent {
   stream?: 'stdout' | 'stderr';
   chunk?: string;
   artifact?: Artifact;
+  preview_gallery?: PreviewGalleryPayload;
   tool_call_id?: string;
   name?: string;
   arguments?: Record<string, unknown>;

@@ -8,6 +8,7 @@ import json
 import os
 import re
 import subprocess
+import uuid
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
@@ -40,7 +41,7 @@ from .tools_diff import (
     extract_file_outline_sync,
     revert_diff_on_disk,
 )
-from .gpu_yield import GpuYieldManager, detect_command_needs_gpu, detect_cuda_oom_in_output
+from .gpu_yield import GpuDetectionResult, GpuYieldManager, detect_command_needs_gpu, detect_cuda_oom_in_output
 from .tools_exec import BACKEND_VENV_DIR, _clean_child_env, execute_powershell_command
 from .tools_preview import render_preview_sync
 from .tools_prompts import assistant_message_asked_question, detect_consultative_question
@@ -381,9 +382,48 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "present_preview",
+            "description": (
+                "Abre automaticamente una pestana interactiva en el IDE para mostrar uno o varios disenos "
+                "HTML/SVG renderizados (ej. alternativas de paginas web, landing pages, dashboards o prototipos). "
+                "Guarda primero cada alternativa como archivo .html/.htm/.svg autocontenido con `write_file` "
+                "(usando CSS/JS nativo inline para funcionar tambien offline) y luego llama a `present_preview`."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "title": {
+                        "type": "string",
+                        "description": "Titulo de la pestana interactiva (ej. '5 alternativas de diseno web').",
+                    },
+                    "items": {
+                        "type": "array",
+                        "description": "Lista ordenada de 1 a 12 archivos HTML/SVG del workspace para previsualizar interactivamente.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "path": {"type": "string", "description": "Ruta relativa del archivo .html, .htm o .svg."},
+                                "title": {"type": "string", "description": "Nombre corto de la alternativa (ej. 'Minimalista Editorial')."},
+                                "description": {"type": "string", "description": "Resumen breve (1 frase) del estilo o propuesta."},
+                            },
+                            "required": ["path"],
+                        },
+                    },
+                    "active_index": {
+                        "type": "integer",
+                        "description": "Indice inicial seleccionado (0 por defecto).",
+                    },
+                },
+                "required": ["items"],
+            },
+        },
+    },
 ]
 
-READONLY_TOOL_NAMES = {"list_dir", "find_files", "grep_search", "read_file", "file_outline", "inspect_image", "render_preview", "save_artifact", "update_steps", "ask_question", "search_memory", "remember_fact"}
+READONLY_TOOL_NAMES = {"list_dir", "find_files", "grep_search", "read_file", "file_outline", "inspect_image", "render_preview", "present_preview", "save_artifact", "update_steps", "ask_question", "search_memory", "remember_fact"}
 PLAN_TOOLS_SCHEMA = [t for t in TOOLS_SCHEMA if t["function"]["name"] in READONLY_TOOL_NAMES]
 SUBAGENT_REVIEW_TOOLS_SCHEMA = [
     t
@@ -457,6 +497,7 @@ class ToolExecutor:
         subagent_runner: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
         prior_done_step_titles: set[str] | None = None,
         gpu_yield: GpuYieldManager | None = None,
+        auto_yield_gpu: bool = False,
     ) -> None:
         self.project_id = project_id
         self.project_root = project_root.resolve()
@@ -472,6 +513,7 @@ class ToolExecutor:
         self.command_timeout_s = command_timeout_s
         self.subagent_runner = subagent_runner
         self.gpu_yield = gpu_yield
+        self.auto_yield_gpu = bool(auto_yield_gpu)
         self._prior_done_step_titles = {
             str(t).strip().lower() for t in (prior_done_step_titles or set()) if str(t).strip()
         }
@@ -505,6 +547,7 @@ class ToolExecutor:
             "remember_fact": self._remember_fact,
             "search_memory": self._search_memory,
             "render_preview": self._render_preview,
+            "present_preview": self._present_preview,
         }
         handler = handlers.get(name)
         if not handler:
@@ -1162,12 +1205,15 @@ class ToolExecutor:
 
         raw_needs_gpu = args.get("needs_gpu")
         explicit_needs_gpu = raw_needs_gpu if isinstance(raw_needs_gpu, bool) else None
-        gpu_detection = detect_command_needs_gpu(
-            command,
-            self.project_root,
-            cwd_rel,
-            explicit_needs_gpu=explicit_needs_gpu,
-        )
+        if self.auto_yield_gpu:
+            gpu_detection = detect_command_needs_gpu(
+                command,
+                self.project_root,
+                cwd_rel,
+                explicit_needs_gpu=explicit_needs_gpu,
+            )
+        else:
+            gpu_detection = GpuDetectionResult(False, "auto_yield_disabled")
         raw_timeout = args.get("timeout_s")
         eff_timeout_s = self.command_timeout_s
         if raw_timeout is not None:
@@ -1235,10 +1281,17 @@ class ToolExecutor:
         if gpu_yield_note:
             result["gpu_yield"] = gpu_yield_note
         if not gpu_yielded and exit_code != 0 and detect_cuda_oom_in_output(stdout, stderr):
-            result["gpu_oom_hint"] = (
-                "Se detecto un error CUDA OOM / falta de VRAM mientras el LLM ocupaba la GPU. "
-                "Reintenta este comando con needs_gpu=true para descargar el LLM automaticamente antes de ejecutarlo."
-            )
+            if self.auto_yield_gpu:
+                result["gpu_oom_hint"] = (
+                    "Se detecto un error CUDA OOM / falta de VRAM mientras el LLM ocupaba la GPU. "
+                    "Reintenta este comando con needs_gpu=true para descargar el LLM automaticamente antes de ejecutarlo."
+                )
+            else:
+                result["gpu_oom_hint"] = (
+                    "Se detecto un error CUDA OOM / falta de VRAM mientras el LLM ocupaba la GPU. "
+                    "Auto-Yield automatico esta desactivado en Ajustes: el usuario puede pulsar 'Liberar GPU' "
+                    "manualmente o activar 'Auto-Yield automatico de GPU' en Ajustes."
+                )
         return result
 
     async def _save_artifact(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -1508,3 +1561,82 @@ class ToolExecutor:
             full_page=full_page,
             wait_ms=wait_ms,
         )
+
+    async def _present_preview(self, args: dict[str, Any]) -> dict[str, Any]:
+        raw_items = args.get("items")
+        if not isinstance(raw_items, list) or not raw_items:
+            return {"ok": False, "error": "'items' debe ser una lista no vacia de archivos .html/.htm/.svg."}
+
+        allowed_exts = {".html", ".htm", ".svg"}
+        validated: list[dict[str, str]] = []
+        errors: list[str] = []
+
+        for idx, entry in enumerate(raw_items[:12]):
+            if isinstance(entry, str):
+                raw_path = entry.strip()
+                item_title = ""
+                item_desc = ""
+            elif isinstance(entry, dict):
+                raw_path = str(entry.get("path") or "").strip()
+                item_title = str(entry.get("title") or "").strip()[:100]
+                item_desc = str(entry.get("description") or "").strip()[:260]
+            else:
+                errors.append(f"Item #{idx + 1} tiene formato invalido.")
+                continue
+
+            if not raw_path:
+                errors.append(f"Item #{idx + 1} no especifica 'path'.")
+                continue
+
+            target = resolve_safe_path(self.project_root, raw_path)
+            if not target.exists() or not target.is_file():
+                errors.append(f"Archivo no encontrado: {raw_path}")
+                continue
+
+            ext = target.suffix.lower()
+            if ext not in allowed_exts:
+                errors.append(f"Extension no soportada para vista interactiva ({ext}): {raw_path}. Usa .html, .htm o .svg.")
+                continue
+
+            rel = target.relative_to(self.project_root).as_posix()
+            validated.append(
+                {
+                    "path": rel,
+                    "title": item_title or target.stem.replace("_", " ").replace("-", " ").strip() or target.name,
+                    "description": item_desc,
+                    "kind": "svg" if ext == ".svg" else "html",
+                }
+            )
+
+        if not validated:
+            return {
+                "ok": False,
+                "error": "No se pudo validar ningun archivo para la vista interactiva: " + "; ".join(errors),
+            }
+
+        raw_title = str(args.get("title") or "").strip()[:120]
+        gallery_title = raw_title or (
+            validated[0]["title"] if len(validated) == 1 else f"Vista interactiva ({len(validated)} diseños)"
+        )
+        try:
+            active_idx = int(args.get("active_index") or 0)
+        except (TypeError, ValueError):
+            active_idx = 0
+        active_idx = max(0, min(len(validated) - 1, active_idx))
+
+        preview_payload: dict[str, Any] = {
+            "id": uuid.uuid4().hex[:12],
+            "title": gallery_title,
+            "items": validated,
+            "active_index": active_idx,
+        }
+        await self.emit_event({"type": "preview_ready", "preview_gallery": preview_payload})
+
+        out: dict[str, Any] = {
+            "ok": True,
+            "preview_gallery": preview_payload,
+            "count": len(validated),
+        }
+        if errors:
+            out["warnings"] = errors
+        return out

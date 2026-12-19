@@ -23,6 +23,7 @@ DEFAULT_UI_SETTINGS: dict[str, Any] = {
     "quality_profile": "max_quality",
     "diff_policy": "auto",
     "auto_approve_readonly_cmds": True,
+    "auto_yield_gpu": False,
     "command_policy": "smart",
     "allowed_command_prefixes": [],
     "keep_original_image": False,

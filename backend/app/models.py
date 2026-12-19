@@ -225,6 +225,7 @@ class UiSettingsIn(BaseModel):
     quality_profile: QualityProfile | None = None
     diff_policy: DiffPolicy | None = None
     auto_approve_readonly_cmds: bool | None = None
+    auto_yield_gpu: bool | None = None
     command_policy: CommandPolicy | None = None
     allowed_command_prefixes: list[str] | None = None
     keep_original_image: bool | None = None
@@ -255,6 +256,7 @@ class ChatTurnRequest(BaseModel):
     quality_profile: QualityProfile = "standard"
     diff_policy: DiffPolicy = "auto"
     auto_approve_readonly_cmds: bool = True
+    auto_yield_gpu: bool | None = None
     command_policy: CommandPolicy | None = None
     attachments: list[str] = Field(default_factory=list)
     editor_context: EditorContextIn | None = None

@@ -31,11 +31,21 @@ EmitCallback = Callable[[dict[str, Any]], Awaitable[None]]
 # Comandos que nunca requieren descargar el LLM (salvo declaracion explicita needs_gpu=True).
 _NON_GPU_CMD_RE = re.compile(
     r"(?:^|\s)(?:--help|-h|--version|-V|--dry-run|--validate|--check|--status|--list|py_compile)\b"
-    r"|^\s*(?:git|npm|pnpm|yarn|npx|tsc|vite|pytest|ruff|mypy|flake8|black|"
+    r"|(?:^|\s)(?:-m\s+(?:pytest|unittest|mypy|ruff|flake8|black|pip|compileall)|uv\s+run\s+(?:--[^\s]+\s+)*(?:pytest|ruff|mypy))\b"
+    r"|^\s*(?:git|npm|pnpm|yarn|npx|tsc|vite|vitest|jest|pytest|ruff|mypy|flake8|black|"
     r"ls|dir|pwd|cd|echo|type|cat|where|which|Get-ChildItem|Get-Content|"
     r"Select-String|Test-Path|Resolve-Path|pip\s+list|pip\s+show)\b",
     re.IGNORECASE,
 )
+
+
+def _is_test_script_path(path: Path) -> bool:
+    """Identifica scripts de pruebas unitarias (mocks/fixtures) que no deben disparar Auto-Yield."""
+    parts = {p.lower() for p in path.parts}
+    if parts & {"tests", "__tests__", "test"}:
+        return True
+    name = path.name.lower()
+    return name.startswith("test_") or name.endswith("_test.py") or name == "conftest.py"
 
 # Patrones fuertes en la linea de comando que indican uso de GPU / IA local.
 _GPU_CMD_PATTERNS = re.compile(
@@ -286,7 +296,11 @@ def detect_command_needs_gpu(
                         break
             except (WorkspaceSecurityError, OSError):
                 continue
-        if candidate is not None and _inspect_python_script_for_gpu(candidate, project_root):
+        if (
+            candidate is not None
+            and not _is_test_script_path(candidate)
+            and _inspect_python_script_for_gpu(candidate, project_root)
+        ):
             rel_label = candidate.relative_to(project_root.resolve()).as_posix()
             return GpuDetectionResult(True, f"python_script_gpu_import:{rel_label}", matched_script=rel_label)
 

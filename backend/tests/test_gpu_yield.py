@@ -74,6 +74,20 @@ def test_detect_command_keywords_and_static_python_imports(tmp_path: Path) -> No
     (tmp_path / "plain.py").write_text("import json\nprint(json.dumps({'ok': True}))\n", encoding="utf-8")
     assert detect_command_needs_gpu("python plain.py", tmp_path).needs_gpu is False
 
+    # Falsos positivos corregidos: uv run pytest, python -m pytest y scripts dentro de tests/
+    tests_dir = tmp_path / "tests"
+    tests_dir.mkdir()
+    (tests_dir / "test_mock_ai.py").write_text(
+        "import torch\nURL = 'http://127.0.0.1:8188/prompt'\n",
+        encoding="utf-8",
+    )
+    assert detect_command_needs_gpu("uv run pytest tests/test_mock_ai.py -q", tmp_path).needs_gpu is False
+    assert (
+        detect_command_needs_gpu(r".\.venv\Scripts\python.exe -m pytest tests/test_mock_ai.py -q", tmp_path).needs_gpu
+        is False
+    )
+    assert detect_command_needs_gpu("python tests/test_mock_ai.py", tmp_path).needs_gpu is False
+
 
 def test_detect_cuda_oom_patterns() -> None:
     assert detect_cuda_oom_in_output("", "torch.cuda.OutOfMemoryError: CUDA out of memory") is True
@@ -253,8 +267,7 @@ async def test_tool_executor_auto_yield_and_oom_hint(
     def _fake_exec(project_root: Path, cwd_rel: str, command: str, timeout_s: int, on_output: Any) -> tuple[int, str, str]:
         if "oom_script" in command:
             return 1, "", "RuntimeError: CUDA out of memory. Tried to allocate 2.00 GiB"
-        assert timeout_s >= 1800  # timeout extendido automatico para comandos GPU
-        return 0, "done", ""
+        return 0, f"done:{timeout_s}", ""
 
     monkeypatch.setattr("app.tools.execute_powershell_command", _fake_exec)
 
@@ -263,7 +276,8 @@ async def test_tool_executor_auto_yield_and_oom_hint(
     async def _emit(ev: dict[str, Any]) -> None:
         events.append(ev)
 
-    executor = ToolExecutor(
+    # 1) Por defecto (auto_yield_gpu=False): NUNCA cede GPU automaticamente (ni por heuristica ni needs_gpu=True)
+    executor_default = ToolExecutor(
         project_id=proj["id"],
         project_root=tmp_path,
         session_id=sess["id"],
@@ -273,14 +287,43 @@ async def test_tool_executor_auto_yield_and_oom_hint(
         command_policy="workspace_auto",
         gpu_yield=_StubYieldMgr(),  # type: ignore[arg-type]
     )
+    raw_disabled = await executor_default.execute(
+        "run_command",
+        {"command": "python render_clip.py", "summary": "Render clip", "needs_gpu": True},
+    )
+    parsed_disabled = json.loads(raw_disabled)
+    assert parsed_disabled["ok"] is True
+    assert "gpu_yield" not in parsed_disabled
+    assert yield_log == []
+
+    raw_oom_off = await executor_default.execute(
+        "run_command", {"command": "python oom_script.py", "summary": "Prueba OOM OFF"}
+    )
+    parsed_oom_off = json.loads(raw_oom_off)
+    assert parsed_oom_off["ok"] is False
+    assert "Liberar GPU" in parsed_oom_off.get("gpu_oom_hint", "")
+
+    # 2) Con auto_yield_gpu=True: dispara Auto-Yield y extiende timeout a >= 1800s
+    executor = ToolExecutor(
+        project_id=proj["id"],
+        project_root=tmp_path,
+        session_id=sess["id"],
+        storage=storage,
+        approvals=approvals,
+        emit_event=_emit,
+        command_policy="workspace_auto",
+        gpu_yield=_StubYieldMgr(),  # type: ignore[arg-type]
+        auto_yield_gpu=True,
+    )
 
     raw_ok = await executor.execute("run_command", {"command": "python render_clip.py", "summary": "Render clip"})
     parsed_ok = json.loads(raw_ok)
     assert parsed_ok["ok"] is True
+    assert parsed_ok["stdout"] == "done:1800"
     assert "auto_yield" in parsed_ok.get("gpu_yield", "")
     assert yield_log == ["yield:python_script_gpu_import:render_clip.py", "restore"]
 
-    # Comando sin senales GPU que devuelve CUDA OOM -> debe incluir gpu_oom_hint
+    # Comando sin senales GPU que devuelve CUDA OOM -> debe incluir gpu_oom_hint con needs_gpu=true
     raw_oom = await executor.execute("run_command", {"command": "python oom_script.py", "summary": "Prueba OOM"})
     parsed_oom = json.loads(raw_oom)
     assert parsed_oom["ok"] is False
