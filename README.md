@@ -82,15 +82,16 @@ Entorno de desarrollo agéntico multimodal **100 % local y sin coste por token**
 | **Solo Código (`sin mmproj + cache-reuse 256`)** (`t=6, ncmoe=25, temp=0.4`) | `14.8 GB / 1.16 GB` | **`925 tok/s`** | **`49.1–50.7 tok/s`** | `100 %` | **Disponible en 1 clic** |
 | `draft-dflash Q8_0` / `--threads-batch 12` | `15.7 GB / 244 MiB` | `839–866 tok/s` | `35.6–45.4 tok/s` | — | Descartado en A/B (peor rendimiento) |
 
-- **Calibración A/B con Basalt `v0.8.0` (`Qwen4-35B-A3B-NVFP4.basalt`, `kv=int8`, `ple-io=ram`, `ctx=131072` elástico, RTX 5070 Ti 16 GB + Ryzen 5 9600X):**
-  - En piloto real: **prefill `10,200–18,113 tok/s`** y **decode `250–366 tok/s`**.
+- **Calibración A/B con Basalt `v0.9.0` (`Qwen4-35B-A3B-NVFP4.basalt`, `kv=int8`, `ple-io=ram`, `ctx=131072` elástico, RTX 5070 Ti 16 GB + Ryzen 5 9600X + 64 GB DDR5):**
+  - En benchmark formal (`basalt-bench --seed 42`, `build e013a79b3a`, 300 W): **prefill `19,102 tok/s` (16K) / `17,121 tok/s` (64K)** y **decode `322.2 tok/s` (conv) · `730.9 tok/s` (struct) · `266.6 tok/s` (prose)** (`40.0 GiB` cargados en `8 s`, listo en `13 s`). En sesiones agénticas en vivo a 50–56K ctx: **prefill `15,000–16,100 tok/s`**, **decode `230–311 tok/s`** (`93–97 %` hit VRAM, `0.0 %` spill PCIe).
   - Con `scripts/start_basalt.ps1` se activa automáticamente el **perfil de expertos persistente** (`--expert-profile-save` en `data/basalt_profiles/`, para arrancar caliente tras reinicios o *Auto-Yield*), **caché de conversaciones en RAM** (`--conversation-cache-mib 2048`), cabecera de **afinidad de sesión** (`x-session-id` desde `llm_client.py`) y **`--pool-workers 10`** en Ryzen 6C/12T (manteniendo la reserva segura de `700 MiB` para evitar paginación WDDM):
 
-| Configuración Basalt (`basalt-bench --seed 42`) | `tg conv` | `tg struct` | Resultado |
-|---|---:|---:|---|
-| Default (`vram-reserve=700`, `pool=5`) | `277.1 tok/s` | `723.1 tok/s` | Base |
-| `vram-reserve=350`, `pool=5` | `290.7 tok/s` | `535.6 tok/s` (`-26 %`) | Descartada (paginación WDDM) |
-| **`vram-reserve=700`, `pool=10` (SMT)** | **`300.0 tok/s` (`+8.3 %`)** | **`717.4 tok/s`** | **Activo en Ryzen 6C/12T** |
+| Configuración Basalt (`basalt-bench --seed 42`) | `tg conv` | `tg struct` | `tg prose` | Resultado |
+|---|---:|---:|---:|---|
+| `v0.8.0` Default (`vram-reserve=700`, `pool=5`) | `277.1 tok/s` | `723.1 tok/s` | — | Base anterior |
+| `v0.8.0` (`vram-reserve=350`, `pool=5`) | `290.7 tok/s` | `535.6 tok/s` (`-26 %`) | — | Descartada (paginación WDDM) |
+| `v0.8.0` (`vram-reserve=700`, `pool=10`) | `300.0 tok/s` (`+8.3 %`) | `717.4 tok/s` | — | Calibración SMT previa |
+| **`v0.9.0` (`vram-reserve=700`, `pool=10`)** | **`322.2 tok/s` (`+7.4 %`)** | **`730.9 tok/s` (`+1.9 %`)** | **`266.6 tok/s`** | **Activo actual (ver [BASALT_RESULTADOS.md](benchmarks/BASALT_RESULTADOS.md))** |
 
 ### 5. Auto-Yield de GPU y Broker local (`gpu_yield.py` + `broker/`)
 Permite lanzar **cualquier otro proyecto de IA local** (ComfyUI, PyTorch, Diffusers, Whisper, TTS, upscaling, etc.) desde el chat **sin cerrar el IDE ni modificar el otro proyecto**:

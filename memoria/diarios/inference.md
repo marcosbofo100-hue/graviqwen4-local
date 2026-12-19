@@ -4,18 +4,18 @@ Descubrimientos técnicos verificados y trampas semánticas del ámbito `inferen
 
 ---
 
-## [QW4-EP-001] Calibracion y benchmarks Fase 0 de Qwen4-35B-A3B (UD-IQ3_XXS) en RTX 5070 Ti
+## [QW4-EP-014] Motor principal Basalt v0.9.0 con Qwen4-35B-A3B-NVFP4.basalt en Ryzen 5 9600X + 64 GB DDR5 + RTX 5070 Ti
 - **Estado:** `VERIFIED`
-- **Fecha:** `2026-12-04`
+- **Fecha:** `2026-12-18`
 - **Ámbito:** `inference`
-- **Entorno / Herramientas:** `Windows 11 Pro, i7-14700KF, 31.76 GB RAM, RTX 5070 Ti 16 GB (Driver 621.47 / CUDA 13.5), pantalla 4K, llama.cpp b12977, Qwen4-35B-A3B-UD-IQ3_XXS + mmproj-F16.gguf`
+- **Entorno / Herramientas:** `Windows 11 Pro, AMD Ryzen 5 9600X (6C/12T), 64 GB DDR5 (61.64 GiB), RTX 5070 Ti 16 GB (Blackwell sm_120), Basalt v0.9.0 (C:\basalt\basalt-v0.9.0-windows-x64), Qwen4-35B-A3B-NVFP4.basalt (32.02 GB) + DFlash 2`
 - **Ocurrencias:** `1`
 - **Regla Promovida:** `Ninguna`
-- **Síntoma / Log Exacto:** Necesidad de calibrar reparto VRAM/RAM y validar velocidad, vision, reasoning_effort y tool calling en Fase 0 antes de construir el backend/frontend de Antigravity local.
-- **Trampa Semántica (Hipótesis Descartadas):** Asumir que --spec-type draft-mtp siempre acelera (con --n-cpu-moe 28 fue mas lento: 58.86 vs 63.51 tok/s) o que -ngl 99 sin limite cabe en 16 GB VRAM con pantalla 4K activa. Tambien evitar interpretar llamadas validas a grep_search/read_file previas a edit_file en prompts sin contexto previo como errores de formato JSON (--jinja produjo 20/20 tool_calls JSON validos).
-- **Causa Raíz:** Con escritorio 4K + navegador/apps consumiendo ~3.6-3.9 GB VRAM y ~12.9 GB RAM de partida, -ngl 99 sin --n-cpu-moe satura VRAM; ademas, con 28 capas MoE en CPU el cabezal MTP introduce sobrecarga de ancho de banda mayor que la ganancia especulativa y consume ~1.2 GB VRAM/RAM extra. Por otro lado, los archivos mmap de PLE (20.5B) van ocupando cache de RAM durante la sesion hasta dejar ~0.72 GB libres si el escritorio ya parte de 12.9 GB usados.
-- **Solución Determinista:** Usar llama.cpp b12977 CUDA 13.5 + cudart con: -np 1 --n-cpu-moe 28 -ngl 99 --load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU --flash-attn on --jinja --reasoning-format deepseek. Desactivar MTP (--spec-type draft-mtp) por defecto con offload CPU alto, ya que MTP OFF rinde 63.51 tok/s vs 58.86 tok/s y libera ~1.2 GB VRAM. Redimensionar capturas 4K a <=1280 px antes de enviarlas por image_url.
-- **Evidencia de Verificación (Provenance):** Ejecucion real de scripts/calibrate_vram.py y scripts/benchmark_qwen4.py el 2026-12-04: benchmarks/fase0_report.json, benchmarks/FASE0_RESULTADOS.md y logs/calibrate_ncmoe_28.log (exit_code=0, zero llama-server processes left).
+- **Síntoma / Log Exacto:** El motor principal de producción ya no es `llama.cpp` sino **Basalt** (`scripts/start_basalt.ps1`, `Lanzar_Servidor_Basalt_LAN.bat`). Referenciar benchmarks antiguos de `llama.cpp` (Fase 0 en i7-14700KF/32 GB o Q6_K_XL a ~50 tok/s) distorsiona cualquier análisis de rendimiento o viabilidad de nuevos modelos.
+- **Trampa Semántica (Hipótesis Descartadas):** Asumir que el sistema sigue limitado a ~50 tok/s en `llama.cpp`, o que en Windows 11 con 64 GB RAM Basalt puede fijar toda la RAM física como tier de expertos (Basalt `v0.9.0` aplica el tope WDDM de ~45–50% de RAM para copias page-locked en Windows, es decir ~28–30 GiB útiles). También descartado bajar `vram-reserve` de 700 MiB a 350 MiB (degrada `tg struct` -26% por paginación WDDM).
+- **Causa Raíz:** Basalt aprovecha kernels nativos Blackwell NVFP4 + DFlash 2 + perfil persistente de expertos (`--expert-profile-save`) + caché de conversaciones en RAM (`--conversation-cache-mib 2048`), multiplicando por ~5–6x el decode y por ~15x el prefill frente a `llama.cpp` en RTX 5070 Ti.
+- **Solución Determinista:** Usar **Basalt `v0.9.0`** con `Qwen4-35B-A3B-NVFP4.basalt`, `--max-context 131072`, `--kv int8`, `--ple-io ram`, `--vision dynamic`, `--pool-workers 10` (SMT 6C/12T), reserva VRAM 700 MiB y perfil de expertos persistente. Mantener `llama.cpp` únicamente como respaldo secundario. Para evaluar nuevos packs `.basalt` en este equipo, verificar que sus pesos residentes (excluyendo tabla PLE/Engram en `--ple-io direct`) no excedan el presupuesto VRAM + RAM page-locked WDDM (~35–42 GiB sin spill a SSD).
+- **Evidencia de Verificación (Provenance):** Benchmark formal `basalt-bench --seed 42` en Basalt `v0.9.0` (`build e013a79b3a`, 300 W, RAM `58.0 GB/s`, H2D `28.9 GB/s`): `pp16384 = 19,102 tok/s`, `pp65536 = 17,121 tok/s`, `tg conv = 322.2 tok/s` (`60.2%` acc), `tg struct = 730.9 tok/s` (`92.9%` acc), `tg prose = 266.6 tok/s` (`50.4%` acc), carga `40.0 GiB` en `8 s` (`ready 13 s`); más telemetría en vivo `logs/LLM.log` del 2026-12-18 (`pp 14,827–16,095 tok/s`, `tg 230–311 tok/s` sostenido a 50–56K ctx, `hit 93–97%`, `pcie 0.0%`) consolidado en `benchmarks/BASALT_RESULTADOS.md`.
 
 ---
 
@@ -34,7 +34,7 @@ Descubrimientos técnicos verificados y trampas semánticas del ámbito `inferen
 
 ---
 
-## [QW4-EP-013] Calibración A/B en Ryzen 5 9600X + 64 GB DDR5 + RTX 5070 Ti con Qwen4-35B-A3B-UD-Q6_K_XL
+## [QW4-EP-013] [Fallback secundario `llama.cpp`] Calibración A/B en Ryzen 5 9600X + 64 GB DDR5 + RTX 5070 Ti con Qwen4-35B-A3B-UD-Q6_K_XL
 - **Estado:** `VERIFIED`
 - **Fecha:** `2026-12-13`
 - **Ámbito:** `inference`

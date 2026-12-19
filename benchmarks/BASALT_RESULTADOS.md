@@ -1,0 +1,66 @@
+# Resultados de Referencia — Motor Principal Basalt `v0.9.0` (`Qwen4-35B-A3B-NVFP4.basalt`)
+
+- **Fecha de medición:** `2026-12-18`
+- **Hardware medido (`basalt-bench --hardware`):**
+  - **SO:** `Windows 11 Pro`
+  - **CPU:** `AMD Ryzen 5 9600X` (`6 cores / 12 hilos`)
+  - **RAM:** `64 GB DDR5` (`61.64 GiB` útiles · lectura `58.0 GB/s`)
+  - **GPU:** `NVIDIA GeForce RTX 5070 Ti 16 GB` (`Blackwell sm_120` · límite `300 W` · `PCIe 4.0 x16` · copia H2D `28.9 GB/s`)
+- **Motor principal:** **Basalt `v0.9.0`** (`build e013a79b3a`, `C:\basalt\basalt-v0.9.0-windows-x64\bin\basalt.exe`)
+- **Modelo principal:** `C:\models\basalt\Qwen4-35B-A3B-NVFP4.basalt` (`32.02 GB` en disco · `40.0 GiB` cargados en `8 s`, motor listo en `13 s` · drafter **DFlash 2** activo)
+- **Perfil de arranque (`scripts/start_basalt.ps1`):** `--max-context 131072` (elástico) · `--kv int8` · `--ple-io ram` · `--vision dynamic` · `--pool-workers 10` · `--vram-reserve-mib 700` · `--conversation-cache-mib 2048` · `--expert-profile-save`
+
+> Los antiguos resultados de Fase 0 (`FASE0_RESULTADOS.md` / `fase0_report.json`, tomados sobre `i7-14700KF + 32 GB RAM + llama.cpp + UD-IQ3_XXS`) fueron eliminados por estar obsoletos. `llama.cpp` se mantiene únicamente como motor de respaldo secundario.
+
+---
+
+## 1. Benchmark Formal `basalt-bench` en Basalt `v0.9.0` (`build e013a79b3a`)
+
+Comando exacto ejecutado con GPU libre (`--seed 42`):
+
+```powershell
+.\bin\basalt-bench.exe --model "C:\models\basalt\Qwen4-35B-A3B-NVFP4.basalt" `
+  -p 16384,65536 -t conv,struct,prose --seed 42 -- `
+  --kv int8 --ple-io ram --max-context 131072 --pool-workers 10 --vram-reserve-mib 700
+```
+
+| Prueba (`basalt-bench`, cold run 1) | Tokens | Velocidad engine | Velocidad wall | Aceptación DFlash 2 | Draft len |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| **`pp16384`** (prefill 16K) | `16,676` | **`19,102 tok/s`** | `17,565 tok/s` | — | — |
+| **`pp65536`** (prefill 64K) | `66,617` | **`17,121 tok/s`** | `16,123 tok/s` | — | — |
+| **`tg conv`** (conversación) | `914` | **`322.2 tok/s`** | — | `60.2 %` | `2.91` |
+| **`tg struct`** (código / estructurado) | `7,230` | **`730.9 tok/s`** | — | `92.9 %` | `6.89` |
+| **`tg prose`** (prosa) | `1,109` | **`266.6 tok/s`** | — | `50.4 %` | `1.98` |
+
+### Comparativa histórica A/B (`v0.8.0` → `v0.9.0`, `--seed 42`)
+
+| Versión / Configuración Basalt | `tg conv` | `tg struct` | `tg prose` | Notas |
+| :--- | ---: | ---: | ---: | :--- |
+| `v0.8.0` Default (`vram-reserve=700`, `pool=5`) | `277.1 tok/s` | `723.1 tok/s` | — | Base anterior |
+| `v0.8.0` (`vram-reserve=350`, `pool=5`) | `290.7 tok/s` | `535.6 tok/s` (`-26 %`) | — | Descartada (paginación WDDM) |
+| `v0.8.0` (`vram-reserve=700`, `pool=10`) | `300.0 tok/s` | `717.4 tok/s` | — | Calibración SMT Ryzen 6C/12T |
+| **`v0.9.0` (`vram-reserve=700`, `pool=10`)** | **`322.2 tok/s` (`+7.4 %`)** | **`730.9 tok/s` (`+1.9 %`)** | **`266.6 tok/s`** | **Activo actual (`build e013a79b3a`)** |
+
+---
+
+## 2. Telemetría Real en Vivo en Basalt `v0.9.0` (`logs/LLM.log`, 2026-12-18)
+
+Sesiones agénticas reales de desarrollo con contexto largo (`10K–56K` tokens activos, `thinking budget` activo y DFlash 2):
+
+| Escenario medido en producción | Contexto (`pp / cached`) | Prefill | Decode (`tg`) | Aceptación DFlash 2 | Acierto VRAM (`hit`) | Spill PCIe |
+| :--- | :---: | ---: | ---: | :---: | :---: | :---: |
+| Prefill frío / largo (`s2`) | `50,978 / 0c` | **`16,095 tok/s`** (`ttft 3.3 s`) | **`301.8 tok/s`** (`1,580 tok`) | `61 %` (`dl=3.0`) | `95.0 %` | `0.0 %` |
+| Turno largo sostenido (`s1`) | `48,750 / 47,839c` | `3,193 tok/s` (`ttft 0.3 s`) | **`286.0 tok/s`** (`7,187 tok`) | `61 %` (`dl=2.7`) | `96.0 %` | `0.0 %` |
+| Prefill largo tras recache (`s1`) | `53,147 / 4,808c` | **`15,083 tok/s`** (`ttft 3.2 s`) | **`311.0 tok/s`** (`2,604 tok`) | `72 %` (`dl=4.0`) | `93.7 %` | `0.0 %` |
+| Turnos cortos cacheados (`s2`) | `19K–20K` | `3,653–4,026 tok/s` (`ttft 0.3–0.4 s`) | **`373.5–385.3 tok/s`** | `79–84 %` (`dl=4.1–4.8`) | `96.3–96.4 %` | `0.0 %` |
+| Contexto profundo (`s1`) | `56,792 / 56,674c` | `ttft 0.1–0.2 s` | **`231.6 tok/s`** (`1,098 tok`) | `58 %` (`dl=2.7`) | `96.6 %` | `0.0 %` |
+
+---
+
+## 3. Límites de Memoria de Hardware en Windows 11 (Referencia para Evaluar Otros Modelos `.basalt`)
+
+- **VRAM RTX 5070 Ti (`15.9 GiB`):** ~12.1–14.5 GiB disponibles según escritorio, menos reserva WDDM (`700 MiB`).
+- **RAM *page-locked* en Windows/WDDM (Basalt `v0.9.0`):** Basalt aplica un tope de **~45–50 % de la RAM total** para la copia *page-locked* de expertos en Windows (`~28–30 GiB` útiles sobre `61.64 GiB`).
+- **Presupuesto real sin spill a SSD:** packs cuyos pesos residentes (sin contar tabla PLE/Engram en `--ple-io direct`) no superen **~35–42 GiB** combinados entre VRAM + RAM *pinned*.
+  - `Qwen4-35B-A3B-NVFP4.basalt` (`32.02 GB` en disco, `~10.7 GiB` PLE + `~21 GiB` núcleo/expertos): **encaja con holgura (`93–97 %` hit VRAM, `0 %` spill)**.
+  - Modelos gigantes como `DeepSeek-V4.1-Flash-1214-UD-IQ1_M.basalt` (`242.1 GiB` en disco, `~125–132 GiB` residentes sin Engram): **desbordan masivamente a disco (SSD)** en 64 GB RAM + 16 GB VRAM.
