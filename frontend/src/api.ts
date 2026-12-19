@@ -195,6 +195,9 @@ export const api = {
 
   listProjects: () => request<Project[]>('/api/projects'),
 
+  deleteProject: (projectId: string) =>
+    request<{ ok: boolean; deleted: string }>(`/api/projects/${projectId}`, { method: 'DELETE' }),
+
   getScratchProject: () => request<Project>('/api/projects/scratch'),
 
   openProject: (rootPath: string, name?: string) =>

@@ -1383,6 +1383,28 @@ export function App() {
     }
   }
 
+  async function handleDeleteProject(project: Project) {
+    const confirmed = window.confirm(
+      `Quitar "${project.name}" de la lista de recientes?\n\n` +
+        'No se borran los archivos del disco; solo se elimina el proyecto de la app ' +
+        '(sesiones, historial y diffs asociados).',
+    );
+    if (!confirmed) return;
+    try {
+      await api.deleteProject(project.id);
+    } catch (err) {
+      window.alert(`No se pudo quitar el proyecto: ${err instanceof Error ? err.message : String(err)}`);
+      return;
+    }
+    const list = await api.listProjects();
+    setProjects(list);
+    // Si era el proyecto activo, cambiar a 'Sin proyecto' para no dejar una sesion huerfana.
+    if (activeProject?.id === project.id) {
+      const scratch = await api.getScratchProject();
+      await loadProjectWorkspace(scratch);
+    }
+  }
+
   async function handleCreateSession() {
     if (!activeProject) return;
     const created = await api.createSession(activeProject.id, {
@@ -2572,6 +2594,7 @@ export function App() {
             hasFolderOpen={Boolean(activeProject && !activeProject.is_scratch)}
             onOpenProjectModal={stableOpenProjectModal}
             onSelectProject={stableSelectProject}
+            onDeleteProject={handleDeleteProject}
             previewReloadSignal={previewReloadSignal}
             onUpdatePreviewTabIndex={stableUpdatePreviewTabIndex}
             onLoadPreviewFileContent={stableLoadPreviewFileContent}

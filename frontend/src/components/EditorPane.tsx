@@ -89,6 +89,7 @@ interface EditorPaneProps {
   hasFolderOpen?: boolean;
   onOpenProjectModal?: () => void;
   onSelectProject?: (projectId: string) => void;
+  onDeleteProject?: (project: Project) => void;
   previewReloadSignal?: number;
   onUpdatePreviewTabIndex?: (tabId: string, activeIndex: number) => void;
   onLoadPreviewFileContent?: (path: string) => Promise<string>;
@@ -711,6 +712,7 @@ export const EditorPane = memo(function EditorPane({
   hasFolderOpen = true,
   onOpenProjectModal,
   onSelectProject,
+  onDeleteProject,
   previewReloadSignal = 0,
   onUpdatePreviewTabIndex,
   onLoadPreviewFileContent,
@@ -1068,16 +1070,28 @@ export const EditorPane = memo(function EditorPane({
                 <div className="editor-welcome-recent-title">Proyectos recientes</div>
                 <div className="editor-welcome-recent-list">
                   {projects.slice(0, 6).map((proj) => (
-                    <button
-                      key={proj.id}
-                      type="button"
-                      className="editor-welcome-recent-item"
-                      onClick={() => onSelectProject(proj.id)}
-                      title={proj.root_path}
-                    >
-                      <span className="editor-welcome-recent-name">{proj.name}</span>
-                      <span className="editor-welcome-recent-path">{proj.root_path}</span>
-                    </button>
+                    <div key={proj.id} className="editor-welcome-recent-row">
+                      <button
+                        type="button"
+                        className="editor-welcome-recent-item"
+                        onClick={() => onSelectProject(proj.id)}
+                        title={proj.root_path}
+                      >
+                        <span className="editor-welcome-recent-name">{proj.name}</span>
+                        <span className="editor-welcome-recent-path">{proj.root_path}</span>
+                      </button>
+                      {onDeleteProject && (
+                        <button
+                          type="button"
+                          className="editor-welcome-recent-remove"
+                          title="Quitar de la lista de recientes (no borra los archivos)"
+                          aria-label={`Quitar ${proj.name} de recientes`}
+                          onClick={() => onDeleteProject(proj)}
+                        >
+                          <X size={13} />
+                        </button>
+                      )}
+                    </div>
                   ))}
                 </div>
               </div>

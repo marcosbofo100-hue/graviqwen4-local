@@ -267,10 +267,20 @@ class Storage:
                 ).fetchall()
             return [self._decode_project(r) for r in rows]
 
-    def get_project(self, project_id: str) -> dict[str, Any] | None:
+    def delete_project(self, project_id: str) -> bool:
+        """Quita un proyecto de la lista (nunca el scratch).
+
+        Las sesiones, mensajes y diffs asociados se eliminan en cascada
+        (PRAGMA foreign_keys=ON + ON DELETE CASCADE). Devuelve True si se borro.
+        """
         with self._connect() as conn:
-            row = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
-            return self._decode_project(row) if row else None
+            row = conn.execute(
+                "SELECT id, is_scratch FROM projects WHERE id = ?", (project_id,)
+            ).fetchone()
+            if not row or row["is_scratch"]:
+                return False
+            conn.execute("DELETE FROM projects WHERE id = ?", (project_id,))
+            return True
 
     def resolve_workspace_root(self, project: dict[str, Any], session_id: str | None = None) -> Path:
         """Devuelve la raiz de trabajo real; en modo 'Sin proyecto' aisla cada sesion en session_<id>."""

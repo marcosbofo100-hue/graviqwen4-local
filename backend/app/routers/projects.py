@@ -74,6 +74,20 @@ def register(app: FastAPI, st: AppState) -> None:
     def list_projects() -> list[ProjectOut]:
         return [_build_project_out(proj) for proj in storage.list_projects(include_scratch=False)]
 
+    @app.delete("/api/projects/{project_id}")
+    def delete_project(project_id: str) -> dict[str, Any]:
+        """Quita el proyecto de la lista de recientes (no borra archivos del disco).
+
+        Elimina en cascada sus sesiones, mensajes y diffs de la base de datos.
+        """
+        proj = storage.get_project(project_id)
+        if not proj:
+            raise HTTPException(status_code=404, detail="Proyecto no encontrado")
+        if proj.get("is_scratch"):
+            raise HTTPException(status_code=400, detail="El proyecto 'Sin proyecto' no se puede quitar")
+        storage.delete_project(project_id)
+        return {"ok": True, "deleted": project_id}
+
     def _resolve_project_session_root(
         project_id: str,
         session_id: str | None = None,

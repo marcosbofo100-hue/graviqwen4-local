@@ -6192,6 +6192,49 @@ button:disabled {
   gap: 6px;
 }
 
+.editor-welcome-recent-row {
+  position: relative;
+  display: flex;
+  align-items: stretch;
+  width: 100%;
+}
+
+.editor-welcome-recent-row .editor-welcome-recent-item {
+  flex: 1;
+  min-width: 0;
+  padding-right: 30px;
+}
+
+.editor-welcome-recent-remove {
+  position: absolute;
+  top: 50%;
+  right: 6px;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.14s ease, background 0.14s ease, color 0.14s ease;
+}
+
+.editor-welcome-recent-row:hover .editor-welcome-recent-remove,
+.editor-welcome-recent-remove:focus-visible {
+  opacity: 1;
+}
+
+.editor-welcome-recent-remove:hover {
+  background: var(--bg-elevated);
+  color: var(--rose, #f43f5e);
+}
+
 .editor-welcome-recent-item {
   display: flex;
   flex-direction: column;
