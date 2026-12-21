@@ -7,6 +7,7 @@
 #   E      -> alternar modelo/motor (Qwen 4 <-> Muse 1.5 <-> Modo compatible)
 #   V      -> activar/desactivar imagenes (vision) al vuelo en ~5s
 #   D      -> activar/desactivar DFlash 2 (OFF libera 1.74 GiB -> Muse 128K-262K + Vision ON)
+#   K      -> alternar cache KV en Basalt (int8 <-> nvfp4 para ~2x contexto largo)
 #   L      -> alternar modo red: Solo esta PC <-> Compartir en red local (LAN)
 #   R      -> reiniciar el servicio de la pestana activa
 #   S      -> parar el servicio de la pestana activa
@@ -25,6 +26,8 @@ param(
     [switch]$AllowLan,      # Exponer LLM en 0.0.0.0:8080 con API Key para clientes remotos
     [switch]$NoVision,      # Arrancar sin soporte de imagenes (mas memoria de conversacion)
     [switch]$NoSpec,        # Arrancar Basalt sin DFlash 2 (--spec 0: libera 1.74 GiB para 128K-262K en Muse)
+    [ValidateSet("int8", "nvfp4")]
+    [string]$KvFormat = "int8",  # Formato de KV cache en Basalt (int8 o nvfp4 para ~2x contexto)
     [switch]$Reconfigure    # Reconfigurar URL/API Key cuando se elige modo cliente remoto
 )
 
@@ -150,6 +153,7 @@ $basaltMuseStatus = Test-BasaltMuseReady
 $script:lanEnabled = [bool]$AllowLan
 $script:visionEnabled = (-not $NoVision.IsPresent)
 $script:specEnabled = (-not $NoSpec.IsPresent)
+$script:kvFormat = if ($KvFormat -eq "nvfp4") { "nvfp4" } else { "int8" }
 
 function Select-InitialEngine {
     param([string]$Requested)
@@ -184,6 +188,12 @@ function Select-InitialEngine {
             "DESACTIVADO (libera 1.74 GiB -> Muse hasta 128K-262K + Vision ON)"
         }
         $specColor = if ($script:specEnabled) { "Green" } else { "Cyan" }
+        $kvLabel = if ($script:kvFormat -eq "nvfp4") {
+            "NVFP4 (~2x contexto largo, 4 bits en capas globales)"
+        } else {
+            "INT8 (maxima fidelidad recomendada)"
+        }
+        $kvColor = if ($script:kvFormat -eq "nvfp4") { "Cyan" } else { "Green" }
         $netLabel = if ($script:lanEnabled) {
             "COMPARTIR EN RED (otras PCs/laptops pueden conectarse)"
         } else {
@@ -193,6 +203,7 @@ function Select-InitialEngine {
 
         Write-Host ("  Imagenes [V]    : {0}" -f $visLabel) -ForegroundColor $visColor
         Write-Host ("  DFlash 2 [D]    : {0}" -f $specLabel) -ForegroundColor $specColor
+        Write-Host ("  Memoria KV [K]  : {0}" -f $kvLabel) -ForegroundColor $kvColor
         Write-Host ("  Red local [L]   : {0}" -f $netLabel) -ForegroundColor $netColor
         Write-Host ""
         Write-Host "  Que IA quieres usar hoy?" -ForegroundColor White
@@ -216,7 +227,7 @@ function Select-InitialEngine {
         Write-Host "  [4] Conectar a otra PC (Cliente remoto)" -ForegroundColor Magenta
         Write-Host "      Usa la IA de tu PC principal desde una laptop sin tarjeta grafica." -ForegroundColor DarkGray
         Write-Host ""
-        Write-Host "  Opciones rapidas:  [V] Imagenes  |  [D] DFlash 2 (mas memoria)  |  [L] Red LAN" -ForegroundColor DarkGray
+        Write-Host "  Opciones rapidas:  [V] Imagenes | [D] DFlash 2 | [K] KV int8/nvfp4 | [L] LAN" -ForegroundColor DarkGray
         Write-Host "-------------------------------------------------------------------------------" -ForegroundColor DarkGray
         Write-Host ("  Elige [1/2/3/4] o pulsa Enter para iniciar [{0}] ({1}): " -f $defaultNum, $defaultName) -ForegroundColor Cyan -NoNewline
 
@@ -235,6 +246,10 @@ function Select-InitialEngine {
         }
         if ($k.KeyChar -eq 'd' -or $k.KeyChar -eq 'D') {
             $script:specEnabled = -not $script:specEnabled
+            continue
+        }
+        if ($k.KeyChar -eq 'k' -or $k.KeyChar -eq 'K') {
+            $script:kvFormat = if ($script:kvFormat -eq "int8") { "nvfp4" } else { "int8" }
             continue
         }
         if ($k.KeyChar -eq '1') {
@@ -345,16 +360,17 @@ function Get-LlmServiceSpec([string]$Eng) {
     $noVisLlama = if (-not $script:visionEnabled) { " -DisableVision" } else { "" }
     $visTag = if ($script:visionEnabled) { "V:ON" } else { "V:OFF" }
     $specTag = if ($script:specEnabled) { " D:ON" } else { " D:OFF" }
+    $kvTag = if ($script:kvFormat -eq "nvfp4") { " K:FP4" } else { "" }
     if ($Eng -eq "basalt") {
         return @{
-            Description = "Basalt (Qwen 4) [$visTag$specTag$lanTag]"
-            Block       = [scriptblock]::Create("& '$basaltScript' -Pack qwen4 -Port 8080$noVisBasalt$noSpecBasalt$lanFlag")
+            Description = "Basalt (Qwen 4) [$visTag$specTag$kvTag$lanTag]"
+            Block       = [scriptblock]::Create("& '$basaltScript' -Pack qwen4 -Port 8080 -KvFormat $($script:kvFormat)$noVisBasalt$noSpecBasalt$lanFlag")
         }
     }
     if ($Eng -eq "basalt-muse") {
         return @{
-            Description = "Basalt (Muse 1.5) [$visTag$specTag$lanTag]"
-            Block       = [scriptblock]::Create("& '$basaltScript' -Pack muse -Port 8080$noVisBasalt$noSpecBasalt$lanFlag")
+            Description = "Basalt (Muse 1.5) [$visTag$specTag$kvTag$lanTag]"
+            Block       = [scriptblock]::Create("& '$basaltScript' -Pack muse -Port 8080 -KvFormat $($script:kvFormat)$noVisBasalt$noSpecBasalt$lanFlag")
         }
     }
     return @{
@@ -486,10 +502,11 @@ function Show-Header {
         if ($script:llmMetaCache.Images) { "ON" } else { "OFF" }
     } elseif ($script:visionEnabled) { "ON" } else { "OFF" }
     $specKeyState = if ($script:specEnabled) { "ON" } else { "OFF" }
+    $kvKeyState = if ($script:kvFormat -eq "nvfp4") { "FP4" } else { "I8" }
     $helpBar = if ($isRemoteMode) {
         "  1/2 tab | R reinic | S parar | I inic | A todos | H web | Q salir"
     } else {
-        "  1-4 | E modelo | V vis:$visKeyState | D dflash:$specKeyState | L red | R reinic | S/I | A | H | Q"
+        "  1-4 | E | V:$visKeyState | D:$specKeyState | K:$kvKeyState | L red | R reinic | S/I | A | H | Q"
     }
     Write-PadLine $helpBar "Gray" $WinWidth
     Write-PadLine "-------------------------------------------------------------------------------" "DarkGray" $WinWidth
@@ -589,6 +606,31 @@ function Toggle-SpecMode {
     $script:specEnabled = -not $script:specEnabled
     $sLabel = if ($script:specEnabled) { "ACTIVADO (--spec 16, rapida)" } else { "DESACTIVADO (--spec 0, +1.74 GiB para 128K-262K)" }
     Write-Host ("Cambiando DFlash 2 -> {0}..." -f $sLabel) -ForegroundColor Cyan
+
+    $llmSvc = $services[0]
+    $wasRunning = $llmSvc.IsRunning()
+    $llmSvc.Stop()
+    Start-Sleep -Milliseconds 1200
+
+    $script:llmMetaCache = @{ CheckedAt = [datetime]::MinValue; HasData = $false; Images = $false; MaxCtx = 0 }
+    $newSpec = Get-LlmServiceSpec $script:activeEngine
+    $llmSvc.Description = $newSpec.Description
+    $llmSvc.StartBlock = $newSpec.Block
+    $llmSvc.Buffer = [System.Collections.Concurrent.ConcurrentQueue[string]]::new()
+    $script:selected = 0
+    $script:lastSelected = -1
+    if ($wasRunning -or (-not $NoAutoStart)) {
+        $llmSvc.Start()
+    }
+}
+
+function Toggle-KvMode {
+    if ($script:isRemoteMode -or $script:activeEngine -eq "llama") {
+        return
+    }
+    $script:kvFormat = if ($script:kvFormat -eq "int8") { "nvfp4" } else { "int8" }
+    $kLabel = if ($script:kvFormat -eq "nvfp4") { "NVFP4 (~2x contexto largo)" } else { "INT8 (maxima fidelidad)" }
+    Write-Host ("Cambiando cache KV -> {0}..." -f $kLabel) -ForegroundColor Cyan
 
     $llmSvc = $services[0]
     $wasRunning = $llmSvc.IsRunning()
@@ -723,6 +765,8 @@ try {
                 "V" { Toggle-VisionMode }
                 "d" { Toggle-SpecMode }
                 "D" { Toggle-SpecMode }
+                "k" { Toggle-KvMode }
+                "K" { Toggle-KvMode }
                 "l" { Toggle-LanMode }
                 "L" { Toggle-LanMode }
                 "r" { Invoke-ServiceAction "restart" }

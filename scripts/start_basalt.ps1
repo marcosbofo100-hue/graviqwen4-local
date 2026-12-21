@@ -226,24 +226,41 @@ if ($isDenseMuse) {
 
     if (-not $PSBoundParameters.ContainsKey("MaxContext")) {
         if ($freeVramMiB -gt 13500) {
-            # Formula calibrada contra engine.log real de RTX 5070 Ti 16 GB (Windows 11 WDDM):
-            # - Con DFlash 2 (spec=16): FreeVRAM=14,653 MiB -> Basalt vio 1,532 MiB libres (overhead 13,121 -> 13,150 MiB).
-            # - Sin DFlash 2 (spec=0): ahorra 1.74 GiB (1,782 MiB) del drafter -> overhead ~11,370 MiB -> hasta 131K-262K con Vision ON.
-            # - Base fija exacta de planificacion: 1,050 MiB sin vision / 1,245 MiB con vision (+195 MiB).
-            # - KV int8: 55.25-56 MiB por cada 8,192 tokens (~6.9 KiB/token).
-            $baseOverhead = if ($effNoSpec) { 11370 } else { 13150 }
+            # Formula calibrada contra engine.log real de RTX 5070 Ti 16 GB (Windows 11 WDDM + iGPU offload):
+            # - Con DFlash 2 (spec=16): FreeVRAM=14,757 MiB -> Basalt vio 1,765 MiB libres (overhead ~12,992 MiB; pre-iGPU ~13,121 MiB).
+            # - Sin DFlash 2 (spec=0): ahorra 1.74 GiB (1,782 MiB) del drafter -> overhead ~11,220 MiB -> hasta 256K-512K.
+            # - Base fija de planificacion: int8 ~1,050/1,245 MiB (V:OFF/ON); nvfp4 parcheado (anillos SWA I8 en
+            #   C:\basalt\src\include\basalt\models\museglimmer\kernels.hpp:58, $kvRingExtra=0) ~1,023/1,218 MiB.
+            # - KV int8: 55.2 MiB por 8K (~6.9 KiB/tok). KV nvfp4 (I8 SWA): 29.6 MiB por 8K (~3.7 KiB/tok).
+            # - Verificado en vivo (2026-12-21): 131,072 + D:ON + V:ON + nvfp4 cargo en 6.7 s (1,081 MiB libres reales).
+            $isNvfp4Kv = ($KvFormat -eq "nvfp4")
+            $kvPer8k = if ($isNvfp4Kv) { 29.6 } elseif ($KvFormat -eq "fp8") { 53.0 } elseif ($KvFormat -eq "fp16") { 104.0 } else { 55.2 }
+            $kvRingExtra = 0
+            $baseOverhead = if ($effNoSpec) { 11220 } else { if ($isNvfp4Kv) { 13000 } else { 13080 } }
             $availForConv = $freeVramMiB - $baseOverhead
             $extraSlotsMiB = [Math]::Max(0, $effectiveMaxRunning - 1) * 235
             $tiers = if ($effNoSpec) {
-                @(262144, 196608, 131072, 98304, 65536, 49152, 32768, 24576, 16384)
+                if ($isNvfp4Kv) {
+                    @(524288, 393216, 262144, 196608, 163840, 131072, 98304, 65536, 49152, 32768, 24576, 16384)
+                } else {
+                    @(262144, 196608, 131072, 98304, 65536, 49152, 32768, 24576, 16384)
+                }
             } else {
-                @(131072, 98304, 65536, 49152, 32768, 24576, 16384)
+                if ($isNvfp4Kv) {
+                    @(262144, 196608, 163840, 131072, 98304, 65536, 49152, 32768, 24576, 16384)
+                } else {
+                    @(131072, 98304, 65536, 49152, 32768, 24576, 16384)
+                }
             }
             $picked = 0
-            $fixedBase = if ($effNoVision) { 1050 } else { 1245 }
-            $fixedBase += $extraSlotsMiB
+            $fixedBase = if ($isNvfp4Kv) {
+                if ($effNoVision) { 1023 } else { 1218 }
+            } else {
+                if ($effNoVision) { 1050 } else { 1245 }
+            }
+            $fixedBase += $kvRingExtra + $extraSlotsMiB
             foreach ($t in $tiers) {
-                $need = $fixedBase + [int][Math]::Ceiling(($t / 8192.0) * 56.0) + $effVramReserve
+                $need = $fixedBase + [int][Math]::Ceiling(($t / 8192.0) * $kvPer8k) + $effVramReserve
                 if ($need -le $availForConv) {
                     $picked = $t
                     break
@@ -252,11 +269,12 @@ if ($isDenseMuse) {
             if ($picked -eq 0 -and -not $effNoVision) {
                 # Si el escritorio/navegador ocupa >1.7 GiB VRAM, desactivar vision libera ~195 MiB y evita que Basalt falle al cargar
                 Write-Host "  Aviso VRAM : $freeVramMiB MiB libres en Windows (Muse+Vision requiere ~14,550 MiB con DFlash 2). Auto-desactivando vision." -ForegroundColor Yellow
-                Write-Host "               Tip: pulsa D para apagar DFlash 2 (128K-262K + Vision ON), o cierra Edge/Teams y pulsa V." -ForegroundColor DarkYellow
+                Write-Host "               Tip: pulsa D para apagar DFlash 2 (128K-262K + Vision ON), o pulsa K para KV nvfp4." -ForegroundColor DarkYellow
                 $effNoVision = $true
-                $fixedBase = 1050 + $extraSlotsMiB
+                $fixedBase = if ($isNvfp4Kv) { 1023 } else { 1050 }
+                $fixedBase += $kvRingExtra + $extraSlotsMiB
                 foreach ($t in $tiers) {
-                    $need = $fixedBase + [int][Math]::Ceiling(($t / 8192.0) * 56.0) + $effVramReserve
+                    $need = $fixedBase + [int][Math]::Ceiling(($t / 8192.0) * $kvPer8k) + $effVramReserve
                     if ($need -le $availForConv) {
                         $picked = $t
                         break

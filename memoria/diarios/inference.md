@@ -4,6 +4,21 @@ Descubrimientos técnicos verificados y trampas semánticas del ámbito `inferen
 
 ---
 
+## [QW4-EP-017] Offload a iGPU + `--kv nvfp4` con parche SWA `I8`: Muse STQ 3.00bpw a 128K con DFlash 2 y Visión ON en 16 GB (Windows 11)
+- **Estado:** `VERIFIED`
+- **Fecha:** `2026-12-21`
+- **Ámbito:** `inference`
+- **Entorno / Herramientas:** `Windows 11 Pro, Ryzen 5 9600X (AMD Radeon iGPU) + 64 GB DDR5, RTX 5070 Ti 16 GB (sm_120), jesdga95/basalt main @ f4f4a07 + parche local 1 linea en kernels.hpp:58, Muse-Glimmer-1.5-30B-STQ-3.00bpw-Attn3.50.basalt`
+- **Ocurrencias:** `1`
+- **Regla Promovida:** `Ninguna`
+- **Síntoma / Log Exacto:** Antes de optimizar Windows 11, el escritorio + 2.o monitor + apps (`PhoneExperienceHost`, `Comfy Desktop`, Edge/WebView2, Teams) dejaban solo `14,277–14,457 MiB` libres en la RTX 5070 Ti, causando que `start_basalt.ps1` auto-desactivara Visión (`16K–24K` `int8`) y el panel `SupervisorUI.ps1` no mostraba el estado real de `/health`. Además, en upstream Basalt, `--kv nvfp4` mantenía los 39 anillos SWA en `fp16` (`+~73 MiB` fijos).
+- **Trampa Semántica (Hipótesis Descartadas):** Asumir que el drafter DFlash 2 (`1.74 GiB`) puede ejecutarse en RAM DDR5 (`58 GB/s`) o PCIe (`28.9 GB/s`) para liberar VRAM (tarda `~55–80 ms`/ventana, más lento que `--spec 0`), o que mover el monitor principal a la iGPU es obligatorio (mover solo el 2.o monitor + 18 apps de escritorio a `AMD Radeon` preserva 0% pérdida en juegos y G-SYNC nativo).
+- **Causa Raíz:** El overhead WDDM del escritorio y apps residentes en la dGPU reducía el margen crítico de `1.5–1.8 GiB` sobre los `12.21 GiB` de pesos de Muse + DFlash 2; y `layer_kv()` devolvía `KvType::F16` para capas con ventana bajo `KvType::N4`.
+- **Solución Determinista:** (1) `scripts/set_igpu_apps.ps1` (reversible con `-Revert`, respaldo en `data/gpu_prefs_backup.json`) asigna 17+ apps a `GpuPreference=1;` (`AMD Radeon`) manteniendo `wow.exe` en `2` (`RTX 5070 Ti`); 2.o monitor conectado a placa madre y principal en GPU -> `FreeVRAM` subió de `14,277` a `14,757–14,812 MiB` (`+~535 MiB`). (2) `SupervisorUI.ps1` muestra `[V:ON/OFF D:ON/OFF K:FP4/I8 LAN]` en vivo desde `/health` y agrega teclas `V` (`-NoVision`), `D` (`-NoSpec`) y `K` (`--kv int8|nvfp4`) con espera WDDM de `1.2 s`. (3) Parche de 1 línea en `C:\basalt\src\include\basalt\models\museglimmer\kernels.hpp:58` (`KvType::F16` -> `KvType::I8` para `N4 && window`), compilado incrementalmente (`30/30` targets en `12.4 s`, documentado en `docs/COMPILAR_BASALT_WINDOWS.md`). (4) `scripts/start_basalt.ps1` calibrado sin `$kvRingExtra` (`nvfp4`: `baseOverhead=13000`, `fixedBase=1023/1218`, `kvPer8k=29.6 MiB`).
+- **Evidencia de Verificación (Provenance):** `basalt.exe doctor` -> `no problems found`; prueba en vivo con `FreeVRAM=14,776 MiB` (`ctx=98304`, `D:ON`, `V:ON`, `nvfp4`) -> carga `2.2 s`, `217.4 tok/s` (`acc=46%`, `dl=5.3`), `1,063 MiB` libres; prueba techo (`FreeVRAM=14,757 MiB`) -> `ctx=131072` **OK** en `6.7 s` (`KV pool: 1.04 GiB / 296,981 pos @ 3.7 KiB`, **`1,081 MiB` libres reales**), mientras `ctx=163840` rechaza con `needs 1874 MiB, 1765 MiB available`.
+
+---
+
 ## [QW4-EP-016] Compilación reproducible de Basalt `main` (CUDA 13.5 + MSVC + Ninja) y Muse-Glimmer-1.5-30B-STQ-3.00bpw en RTX 5070 Ti 16 GB
 - **Estado:** `VERIFIED`
 - **Fecha:** `2026-12-21`

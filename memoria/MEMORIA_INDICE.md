@@ -6,11 +6,12 @@
 | :--- | :---: | :--- |
 | `backend` | 6 (6 VERIFIED / 0 PROVISIONAL) | [`backend.md`](diarios/backend.md) |
 | `frontend` | 3 (3 VERIFIED / 0 PROVISIONAL) | [`frontend.md`](diarios/frontend.md) |
-| `inference` | 4 activas + 1 retirada (`QW4-EP-015`) | [`inference.md`](diarios/inference.md) |
+| `inference` | 5 activas + 1 retirada (`QW4-EP-015`) | [`inference.md`](diarios/inference.md) |
 | `infra` | 1 (1 VERIFIED / 0 PROVISIONAL) | [`infra.md`](diarios/infra.md) |
 | `tools` | 0 (0 VERIFIED / 0 PROVISIONAL) | [`tools.md`](diarios/tools.md) |
 
 ## Mapa Compacto de Entradas Activas
+- `QW4-EP-017` [V x1] Offload iGPU (+535 MiB) + teclas V/D/K + parche SWA I8 bajo `--kv nvfp4`: Muse STQ a 128K con D:ON+V:ON (1,081 MiB libres, 217 tok/s)...
 - `QW4-EP-016` [V x1] Compilación reproducible de Basalt main (CUDA 13.5 + MSVC + Ninja) y Muse STQ 3.00bpw (170/594/116 tok/s, 3 s carga, Visión ON + tecla V)...
 - `QW4-EP-015` [RETIRADO] Motor ExLlamaV3 (TabbyAPI) eliminado del disco y código (reemplazado por Basalt main STQ `QW4-EP-016`)...
 - `QW4-EP-014` [V x1] Motor principal Basalt v0.9.0 + Qwen4-35B-A3B-NVFP4 (pp 19.1K/17.1K, tg 322/731/267, límite WDDM Windows)...
