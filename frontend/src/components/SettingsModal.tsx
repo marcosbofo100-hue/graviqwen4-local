@@ -36,6 +36,7 @@ interface SettingsModalProps {
   settingsPath: string;
   onUpdateSettings: (updates: Partial<UiSettings>) => Promise<void>;
   onClose: () => void;
+  activeModelLabel?: string | null;
 }
 
 type SettingsTabId = 'agent' | 'security' | 'appearance' | 'media' | 'atajos';
@@ -111,7 +112,9 @@ export function SettingsModal({
   settingsPath,
   onUpdateSettings,
   onClose,
+  activeModelLabel = null,
 }: SettingsModalProps) {
+  const modelName = activeModelLabel || 'el modelo activo';
   const [activeTab, setActiveTab] = useState<SettingsTabId>('agent');
   const [savedNotice, setSavedNotice] = useState(false);
   const [copiedPath, setCopiedPath] = useState(false);
@@ -267,7 +270,7 @@ export function SettingsModal({
                 <div className="settings-panel-head">
                   <h3>Perfil de calidad y razonamiento</h3>
                   <p>
-                    Controla el rigor con el que Qwen4 resuelve, verifica y audita tus cambios de
+                    Controla el rigor con el que {modelName} resuelve, verifica y audita tus cambios de
                     código.
                   </p>
                 </div>
@@ -630,15 +633,15 @@ export function SettingsModal({
 
                   <div className="settings-row">
                     <div className="settings-row-info">
-                      <div className="settings-row-label">Pulir dictado con Qwen4</div>
+                      <div className="settings-row-label">Pulir dictado con {modelName}</div>
                       <div className="settings-row-desc">
-                        Al detener el micrófono, Qwen4 corrige puntuación, muletillas y nombres
+                        Al detener el micrófono, {modelName} corrige puntuación, muletillas y nombres
                         técnicos automáticamente.
                       </div>
                     </div>
                     <SettingSwitch
                       checked={settings.auto_refine_voice}
-                      label="Pulir dictado con Qwen4"
+                      label={`Pulir dictado con ${modelName}`}
                       onChange={(next) => void applyUpdate({ auto_refine_voice: next })}
                     />
                   </div>

@@ -4,6 +4,21 @@ Descubrimientos técnicos verificados y trampas semánticas del ámbito `inferen
 
 ---
 
+## [QW4-EP-018] Mistral 5 Nano (`95B-A7B MXFP4`, `55.15 GiB`) en Basalt sobre Windows 11 + 64 GB RAM: calibración A/B y guardia `ERR RAM low`
+- **Estado:** `VERIFIED`
+- **Fecha:** `2026-12-21`
+- **Ámbito:** `inference`
+- **Entorno / Herramientas:** `Windows 11 Pro, Ryzen 5 9600X (6C/12T), 61.64 GiB DDR5-4800 (~45.6 GiB libres), RTX 5070 Ti 16 GB (14,815 MiB libres), jesdga95/basalt main @ f4f4a07 (qwen4exp;museglimmer;mistral5 + parche SWA I8 Muse), Mistral-5-Nano-Preview-MXFP4.basalt (59,214,119,810 B)`
+- **Ocurrencias:** `1`
+- **Regla Promovida:** `Ninguna`
+- **Síntoma / Log Exacto:** Con `hf download` la descarga quedó en `0 bytes` (mismo bloqueo `hf_xet` de `QW4-EP-002`). Al arrancar `basalt-bench` con presupuesto automático, cargó `42.7 GiB` (`2,987` expertos / `9.3 GiB` en SSD) y `struct` falló con `ERR RAM low (1332 MiB free < 2048 MiB guard): request stopped; lower --resident-budget-gib`. Con `budget=36` (`7.8 GiB` SSD) y `pool=5`, `pp16384` cayó a `888–1,284 tok/s`.
+- **Trampa Semántica (Hipótesis Descartadas):** Asumir que `--spec 0` acelera Mistral 5 Nano al quitar 512 expertos MTP (`struct` cayó `164 -> 78 tok/s`, `-52%`), o que `--pool-workers 12` ayuda (`pp16384` cayó `2,706 -> 1,627 tok/s`, `-40%`), o que `--kv nvfp4` es válido en `mistral5` (`memory_plan.cpp` solo acepta `fp8` o `int8`), o que `--prefill-cpu-share` existe en este build (`unknown argument`), o que `mistral5` acepta `--expert-profile-save` (`unknown argument: --expert-profile-save`).
+- **Causa Raíz:** El pack de `55.15 GiB` + SO + apps deja `4.7–9.3 GiB` de expertos en SSD cuando hay `~45.6 GiB` RAM libres, y Basalt conserva `~4.2 GiB` libres en VRAM (`prompt reserve`) dejando solo `56/512` expertos/capa en GPU. Además, compartir un único `KvFormat` en `SupervisorUI.ps1` mezclaría `nvfp4` de Muse con Mistral 5 o Qwen 4.
+- **Solución Determinista:** (1) Descarga por HTTP Range (`http2=False`, 6 hilos × `32 MiB`, `32.4 MB/s` sostenidos). (2) Compilación incremental `qwen4exp;museglimmer;mistral5` con `-SkipPull` (`54/54` en `25.4 s`, preserva `kernels.hpp:58`). (3) Perfiles independientes en `SupervisorUI.ps1` (`[1] Qwen 4`: `INT8/131K/D:ON`; `[2] Muse 1.5`: `NVFP4/128K/D:ON`; `[3] Mistral 5`: `FP8/64K/spec=4/pool=10`). (4) `start_basalt.ps1 -Pack mistral` auto-calcula `--resident-budget-gib` (`FreeRAM - 11.5` sin visión / `- 14.6` con visión, acotado `28–40 GiB`), `ConvCache=1024 MiB`, `--pool-workers 10`, `--spec 4`, `--kv fp8`.
+- **Evidencia de Verificación (Provenance):** `basalt.exe doctor` -> `no problems found`; `basalt-bench` ganador (`budget=39, pool=10, spec=4, fp8, ctx=59375`, `4.7 GiB` SSD): **`pp16384 = 2,706 tok/s`, `tg conv = 53.7 tok/s`, `tg struct = 163.7 tok/s`, `tg prose = 65.8 tok/s`** (vs `pool=5`: `1,284 / 45.7 / 128.0 / 52.8`); `AST: 0 errores · 0 no-ASCII` en ambos scripts. Consolidado en `benchmarks/BASALT_RESULTADOS.md` secc. 5.
+
+---
+
 ## [QW4-EP-017] Offload a iGPU + `--kv nvfp4` con parche SWA `I8`: Muse STQ 3.00bpw a 128K con DFlash 2 y Visión ON en 16 GB (Windows 11)
 - **Estado:** `VERIFIED`
 - **Fecha:** `2026-12-21`

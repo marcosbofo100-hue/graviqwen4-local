@@ -5,7 +5,7 @@ Arranca Basalt (motor nativo optimizado para NVIDIA Blackwell / RTX 50) para Gra
 param(
     [string]$BasaltDir = "",
     [string]$ModelPath = "",
-    [ValidateSet("", "qwen4", "muse")]
+    [ValidateSet("", "qwen4", "muse", "mistral")]
     [string]$Pack = "",
     [string]$ListenHost = "127.0.0.1",
     [int]$Port = 8080,
@@ -84,6 +84,23 @@ function Resolve-BasaltModel([string]$Explicit, [string]$PackHint) {
         }
         foreach ($dir in @((Join-Path $modelsRoot "basalt"), $modelsRoot) | Where-Object { Test-Path $_ }) {
             $found = Get-ChildItem $dir -Filter "*Muse*STQ*.basalt" -File -ErrorAction SilentlyContinue |
+                Where-Object { $_.Length -gt 0 } |
+                Sort-Object Length -Descending |
+                Select-Object -First 1
+            if ($found) { return $found.FullName }
+        }
+        return ""
+    }
+    if ($PackHint -eq "mistral") {
+        $mistralPreferred = @(
+            (Join-Path $modelsRoot "basalt\Mistral-5-Nano-Preview-MXFP4.basalt"),
+            (Join-Path $modelsRoot "Mistral-5-Nano-Preview-MXFP4.basalt")
+        )
+        foreach ($p in $mistralPreferred) {
+            if ((Test-Path $p) -and (Get-Item $p).Length -gt 0) { return (Resolve-Path $p).Path }
+        }
+        foreach ($dir in @((Join-Path $modelsRoot "basalt"), $modelsRoot) | Where-Object { Test-Path $_ }) {
+            $found = Get-ChildItem $dir -Filter "*Mistral*5*Nano*.basalt" -File -ErrorAction SilentlyContinue |
                 Where-Object { $_.Length -gt 0 } |
                 Sort-Object Length -Descending |
                 Select-Object -First 1
@@ -175,6 +192,7 @@ $safeStem = $modelStem -replace "[^a-zA-Z0-9._-]", "_"
 $profileFile = Join-Path $profilesDir "$safeStem.prof"
 
 $isDenseMuse = ($modelName -match "muse[-_]?glimmer")
+$isMistral5 = ($modelName -match "mistral[-_]?5|nemochonk")
 $effectiveHost = $ListenHost
 $effectiveApiKeyFile = $ApiKeyFile
 $effectiveMaxRunning = $MaxRunning
@@ -183,9 +201,9 @@ $defaultKeyFile = Join-Path $configDir "basalt_api_key.txt"
 
 if ($AllowLan) {
     $effectiveHost = "0.0.0.0"
-    # En modelos densos 30B (Muse) sobre 16 GB VRAM, 2 slots simultaneos cuestan ~230 MiB extra de VRAM;
-    # mantener 1 slot + ConvCache=2048MiB permite atender clientes LAN en cola sin fallar por falta de VRAM.
-    if (-not $isDenseMuse -and $effectiveMaxRunning -lt 2) { $effectiveMaxRunning = 2 }
+    # En modelos densos 30B (Muse) y MoE 95B (Mistral 5) sobre 16 GB VRAM, mantener 1 slot + ConvCache
+    # preserva VRAM para contexto/cache de expertos y atiende clientes LAN en cola sin OOM.
+    if (-not $isDenseMuse -and -not $isMistral5 -and $effectiveMaxRunning -lt 2) { $effectiveMaxRunning = 2 }
     if (-not $effectiveApiKeyFile) {
         if (-not (Test-Path $configDir)) { New-Item -ItemType Directory -Path $configDir -Force | Out-Null }
         if (-not (Test-Path $defaultKeyFile)) {
@@ -204,6 +222,37 @@ $effNoVision = [bool]$NoVision
 $effNoSpec = [bool]$NoSpec
 $effMaxContext = $MaxContext
 $effVramReserve = $VramReserveMiB
+$effKvFormat = $KvFormat
+
+$effResidentBudgetGiB = 0
+if ($isMistral5) {
+    # Mistral 5 Nano (95B-A7B MXFP4): solo soporta --kv fp8 (nativo KLD 0.006) o int8 (mismo tamano 6.4 KB/tok).
+    # Por defecto 64K para maximizar cache de expertos en 16 GB VRAM (64K cuesta ~400 MiB; 128K ~820 MiB).
+    if (-not $PSBoundParameters.ContainsKey("KvFormat") -or $effKvFormat -notin @("fp8", "int8")) {
+        $effKvFormat = "fp8"
+    }
+    if (-not $PSBoundParameters.ContainsKey("MaxContext")) {
+        $effMaxContext = 65536
+    }
+    if ($ConversationCacheMiB -eq 2048 -and -not $PSBoundParameters.ContainsKey("ConversationCacheMiB")) {
+        # En 64 GB RAM con pack de 55 GiB, limitar ConvCache a 1024 MiB deja mas RAM pinned para expertos.
+        $ConversationCacheMiB = 1024
+    }
+    # Auto-presupuesto seguro de RAM residente para evitar "ERR RAM low (< 2048 MiB guard)" en Windows 11:
+    # token_embd (~1.5 GiB) + tablas de pagina + checkpoint pool (~302 MiB) + ConvCache (1 GiB) + SO/apps
+    # consumen ~6-9 GiB extra; reservar 11.5 GiB (V:OFF) / 14.6 GiB (V:ON) deja ~5-6 GiB libres en reposo
+    # y mantiene activo el checkpoint pool sin disparar el guardia de 2048 MiB.
+    try {
+        $osInfo = Get-CimInstance Win32_OperatingSystem -ErrorAction Stop
+        $freeRamGiB = $osInfo.FreePhysicalMemory / 1MB
+        $ramGuardGiB = if ($effNoVision) { 11.5 } else { 14.6 }
+        $effResidentBudgetGiB = [int][Math]::Floor($freeRamGiB - $ramGuardGiB)
+        if ($effResidentBudgetGiB -lt 28) { $effResidentBudgetGiB = 28 }
+        if ($effResidentBudgetGiB -gt 40) { $effResidentBudgetGiB = 40 }
+    } catch {
+        $effResidentBudgetGiB = if ($effNoVision) { 36 } else { 33 }
+    }
+}
 
 if ($isDenseMuse) {
     $freeVramMiB = 0
@@ -294,12 +343,18 @@ $argsList = @(
     "--host", $effectiveHost,
     "--port", "$Port",
     "--max-context", "$effMaxContext",
-    "--kv", $KvFormat,
+    "--kv", $effKvFormat,
     "--health-loading", "503"
 )
 
 if ($isDenseMuse) {
     $argsList += @("--spec", $(if ($effNoSpec) { "0" } else { "16" }))
+} elseif ($isMistral5) {
+    # MTP nativo de Mistral 5 Nano: --spec 4 (anchor + 3 drafts, default optimo; --spec 0 hunde struct -52%).
+    $argsList += @("--spec", $(if ($effNoSpec) { "0" } else { "4" }))
+    if ($effResidentBudgetGiB -gt 0) {
+        $argsList += @("--resident-budget-gib", "$effResidentBudgetGiB")
+    }
 } else {
     $argsList += @("--ple-io", $PleIo)
     if ($effNoSpec) {
@@ -323,9 +378,9 @@ if (-not $effNoVision) {
     $argsList += @("--vision", "dynamic")
 }
 
-# Persistir perfil de expertos aprendido solo en modelos MoE (Qwen4 / DeepSeek)
-$profileTag = if ($isDenseMuse) { "dense" } else { "default" }
-if (-not $NoExpertProfileSave -and -not $isDenseMuse) {
+# Persistir perfil de expertos aprendido solo en modelos MoE que lo soportan (Qwen4 / DeepSeek; no Muse ni Mistral 5)
+$profileTag = if ($isDenseMuse) { "dense" } elseif ($isMistral5) { "none" } else { "default" }
+if (-not $NoExpertProfileSave -and -not $isDenseMuse -and -not $isMistral5) {
     if (-not (Test-Path $profilesDir)) {
         New-Item -ItemType Directory -Path $profilesDir -Force | Out-Null
     }
@@ -377,11 +432,15 @@ $poolTag = if ($effPoolWorkers -gt 0) { " | Pool=$effPoolWorkers" } else { "" }
 $slotsTag = if ($effectiveMaxRunning -gt 1) { " | Slots=$effectiveMaxRunning" } else { "" }
 $pleTag = if ($isDenseMuse) {
     if ($effNoSpec) { " | Spec=0 (no drafter)" } else { " | Spec=16" }
+} elseif ($isMistral5) {
+    $specStr = if ($effNoSpec) { " | Spec=0 (no MTP)" } else { " | Spec=4 (MTP)" }
+    $budStr = if ($effResidentBudgetGiB -gt 0) { " | RamBudget=${effResidentBudgetGiB}GiB" } else { "" }
+    "$specStr$budStr"
 } else {
     if ($effNoSpec) { " | PLE=$PleIo | Spec=0" } else { " | PLE=$PleIo" }
 }
 $vramTag = if ($isDenseMuse -and $freeVramMiB -gt 0) { " | FreeVRAM=${freeVramMiB}MiB" } else { "" }
-Write-Host "  Contexto   : $effMaxContext (elastico) | KV=$KvFormat$pleTag | Profile=$profileTag$cacheTag$resTag$poolTag$slotsTag$vramTag | Vision=$(if ($effNoVision) { 'off' } else { 'dynamic' })$idleTag"
+Write-Host "  Contexto   : $effMaxContext (elastico) | KV=$effKvFormat$pleTag | Profile=$profileTag$cacheTag$resTag$poolTag$slotsTag$vramTag | Vision=$(if ($effNoVision) { 'off' } else { 'dynamic' })$idleTag"
 if ($AllowLan) {
     $lanIps = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object {
         $_.IPAddress -notlike "127.*" -and $_.IPAddress -notlike "169.254.*" -and $_.PrefixOrigin -ne "WellKnown"

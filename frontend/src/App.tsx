@@ -2764,6 +2764,7 @@ export function App() {
             settingsPath={settingsPath}
             onUpdateSettings={persistUiSettings}
             onClose={() => setSettingsModalOpen(false)}
+            activeModelLabel={telemetry?.active_model_label}
           />
         )}
 

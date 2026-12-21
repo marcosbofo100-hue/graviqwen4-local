@@ -326,7 +326,7 @@ export function ModelManagerModal({
               <div style={{ minWidth: 0 }}>
                 <div style={{ fontSize: '12px', fontWeight: 600 }}>
                   {isBasaltActive
-                    ? `Motor activo: Basalt (${activeEngineModel || 'Qwen4-35B-A3B'})`
+                    ? `Motor activo: Basalt (${activeEngineModel || 'modelo activo'})`
                     : 'Motor activo: llama-server (GGUF)'}
                 </div>
                 <div className="mono-inline" style={{ fontSize: '11px', color: 'var(--text-muted)' }}>

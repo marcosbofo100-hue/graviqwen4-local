@@ -233,7 +233,7 @@ export const ChatComposer = memo(function ChatComposer({
   const activeBasaltPack = basaltPacks.find((p) => p.is_active) ?? null;
   const activeGgufModel = !isBasalt ? (localModels.find((m) => m.is_active) ?? null) : null;
   const rawActiveModelName = isBasalt
-    ? (activeModelLabel || activeBasaltPack?.name || 'Qwen4-35B-A3B-NVFP4')
+    ? (activeModelLabel || activeBasaltPack?.name || 'Modelo local')
     : (activeGgufModel?.name ?? activeModelLabel ?? 'Modelo local');
   const shortModelName = formatShortModelName(rawActiveModelName);
   const activeQuantLabel = formatDynamicQuant(rawActiveModelName, activeBasaltPack?.quant ?? activeGgufModel?.quant);
@@ -395,7 +395,7 @@ export const ChatComposer = memo(function ChatComposer({
         });
         if (res.text) {
           handleDictationTranscript(joinDraftText(baseDraftRef.current, res.text));
-          setDictationNote(res.refined ? 'Dictado corregido con Qwen4' : 'Dictado local (Whisper)');
+          setDictationNote(res.refined ? `Dictado corregido con ${shortModelName}` : 'Dictado local (Whisper)');
           window.setTimeout(() => setDictationNote(null), 3500);
         }
       } catch (err) {
@@ -746,7 +746,7 @@ export const ChatComposer = memo(function ChatComposer({
                 <Loader2 size={12} className="spin" style={{ color: 'var(--violet)' }} />
                 <span>
                   {autoRefineVoice
-                    ? 'Transcribiendo y puliendo con Qwen4...'
+                    ? `Transcribiendo y puliendo con ${shortModelName}...`
                     : 'Transcribiendo audio...'}
                 </span>
               </>
@@ -1211,7 +1211,7 @@ export const ChatComposer = memo(function ChatComposer({
                 dictationState === 'recording'
                   ? `Detener dictado (${dictationSec}s)`
                   : dictationState === 'refining'
-                    ? 'Transcribiendo y puliendo...'
+                    ? `Transcribiendo y puliendo con ${shortModelName}...`
                     : 'Dictar por voz (local)'
               }
               aria-label="Dictar por voz"

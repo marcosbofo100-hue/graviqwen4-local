@@ -1333,7 +1333,7 @@ export const ChatPane = memo(function ChatPane({
             <h2 style={{ margin: '0 0 8px', fontSize: '18px' }}>GraviQwen 4: Agente local</h2>
             <p style={{ margin: '0 0 16px', color: 'var(--text-secondary)', fontSize: '13px' }}>
               Abre una carpeta de proyecto local para empezar a inspeccionar codigo, aprobar diffs y
-              analizar capturas o videos con Qwen4-35B-A3B 100 % en local.
+              analizar capturas o videos con {activeModelLabel || 'el modelo local'} 100 % en local.
             </p>
             <button type="button" className="btn-primary" onClick={onOpenProjectModal}>
               Abrir carpeta de proyecto
@@ -1374,7 +1374,7 @@ export const ChatPane = memo(function ChatPane({
                   </h3>
                   <p style={{ margin: 0, color: 'var(--text-secondary)', fontSize: '12.5px' }}>
                     Describe la tarea, pega una captura con Ctrl+V o arrastra un video corto para que
-                    Qwen4 inspeccione el proyecto.
+                    {activeModelLabel || 'el modelo local'} inspeccione el proyecto.
                   </p>
                 </div>
               )
@@ -1952,7 +1952,7 @@ export const ChatPane = memo(function ChatPane({
       </div>
 
       {pendingQuestion && onAnswerQuestion && (
-        <AskQuestionCard pendingQuestion={pendingQuestion} onSubmit={onAnswerQuestion} />
+        <AskQuestionCard pendingQuestion={pendingQuestion} onSubmit={onAnswerQuestion} modelLabel={activeModelLabel} />
       )}
 
       <FloatingApprovalCard

@@ -49,7 +49,17 @@ $targetExeNames = @(
     "Comfy Desktop.exe",
     "rustdesk.exe",
     "RtkUWP.exe",
-    "olk.exe"
+    "olk.exe",
+    # Componentes del shell de Windows (reiniciables; nunca dwm.exe ni csrss.exe).
+    "explorer.exe",
+    "ShellHost.exe",
+    "SearchHost.exe",
+    "StartMenuExperienceHost.exe",
+    "ApplicationFrameHost.exe",
+    "CrossDeviceResume.exe",
+    "CrossDeviceService.exe",
+    "Taskmgr.exe",
+    "vgtray.exe"
 )
 
 if (-not (Test-Path $regPath)) {
@@ -124,7 +134,12 @@ $knownExtras = @(
     "C:\Program Files\Mozilla Firefox\firefox.exe",
     (Join-Path $env:LOCALAPPDATA "Programs\Antigravity IDE\Antigravity IDE.exe"),
     (Join-Path $env:LOCALAPPDATA "Programs\Microsoft VS Code\Code.exe"),
-    "C:\Windows\System32\mstsc.exe"
+    "C:\Windows\System32\mstsc.exe",
+    "C:\Windows\Explorer.exe",
+    "C:\Windows\System32\ShellHost.exe",
+    "C:\Windows\System32\ApplicationFrameHost.exe",
+    "C:\Windows\System32\Taskmgr.exe",
+    "C:\Program Files\Riot Vanguard\vgtray.exe"
 )
 foreach ($kp in $knownExtras) {
     if ($kp -and (Test-Path $kp)) {
@@ -180,13 +195,32 @@ foreach ($exe in $sortedPaths) {
     $applied++
 }
 
-if (-not $DryRun -and (-not (Test-Path $backupFile)) -and $backupEntries.Count -gt 0) {
+if (-not $DryRun -and $backupEntries.Count -gt 0) {
     if (-not (Test-Path $dataDir)) {
         New-Item -ItemType Directory -Path $dataDir -Force | Out-Null
     }
+    $mergedEntries = @()
+    if (Test-Path $backupFile) {
+        try {
+            $existingBackup = Get-Content $backupFile -Raw | ConvertFrom-Json
+            if ($existingBackup.Entries) {
+                $mergedEntries = @($existingBackup.Entries)
+            }
+        } catch {}
+    }
+    $knownPaths = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($entry in $mergedEntries) {
+        if ($entry.Path) { [void]$knownPaths.Add([string]$entry.Path) }
+    }
+    foreach ($entry in $backupEntries) {
+        if (-not $knownPaths.Contains([string]$entry.Path)) {
+            $mergedEntries += $entry
+            [void]$knownPaths.Add([string]$entry.Path)
+        }
+    }
     $payload = [PSCustomObject]@{
         CreatedAt = (Get-Date).ToString("o")
-        Entries   = $backupEntries
+        Entries   = $mergedEntries
     }
     $payload | ConvertTo-Json -Depth 4 | Set-Content -Path $backupFile -Encoding UTF8
     Write-Host "Respaldo guardado en: $backupFile" -ForegroundColor DarkGray

@@ -4,6 +4,7 @@ import type { PendingUserQuestion, QuestionAnswerPayload, QuestionSubmitPayload 
 
 interface AskQuestionCardProps {
   pendingQuestion: PendingUserQuestion | null;
+  modelLabel?: string | null;
   onSubmit: (
     questionId: string,
     payload: QuestionSubmitPayload,
@@ -13,6 +14,7 @@ interface AskQuestionCardProps {
 export const AskQuestionCard = memo(function AskQuestionCard({
   pendingQuestion,
   onSubmit,
+  modelLabel = null,
 }: AskQuestionCardProps) {
   const [currentIdx, setCurrentIdx] = useState(0);
   const [selectedByIdx, setSelectedByIdx] = useState<Record<number, string[]>>({});
@@ -157,7 +159,7 @@ export const AskQuestionCard = memo(function AskQuestionCard({
         <div className="floating-approval-header">
           <span className="floating-approval-title">
             <HelpCircle size={15} style={{ color: 'var(--accent)', flexShrink: 0 }} />
-            <span>Qwen4 necesita confirmar antes de continuar</span>
+            <span>{modelLabel || 'El agente'} necesita confirmar antes de continuar</span>
           </span>
           <span className="pill" style={{ padding: '1px 7px', fontSize: '10.5px' }}>
             {qIdx + 1} / {total}

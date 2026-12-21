@@ -88,3 +88,24 @@ Comando ejecutado con GPU libre (`--seed 42`):
 | **`tg conv`** (conversación / código) | `1,200` | **`169.8 tok/s`** | `21.8 %` | `14.88` | `76–125 tok/s` en ExLlamaV3 (`+35%` a `+123%`) |
 | **`tg struct`** (código / JSON repetitivo) | `6,160` | **`593.9 tok/s`** | `97.4 %` | `14.91` | Hasta `180.5 tok/s` en ExLlamaV3 (`~3.3×`) |
 | **`tg prose`** (prosa creativa) | `770` | **`115.6 tok/s`** | `12.7 %` | `14.81` | — |
+
+---
+
+## 5. Benchmark Formal `Mistral-5-Nano-Preview-MXFP4.basalt` (Basalt `main` @ `f4f4a07`, 2026-12-21)
+
+Compilado con `-Models "qwen4exp;museglimmer;mistral5"` (`MSVC 19.44 + Ninja + CUDA 13.5.79`, `sm_120`, preservando el parche SWA `I8` de Muse). Peso en disco: **`55.15 GiB`** (`59,214,119,810 bytes`).
+
+Hardware durante la prueba: `RTX 5070 Ti 16 GB` (`14,815 MiB` libres) + `Ryzen 5 9600X (6C/12T)` + **`45.6 GiB` RAM libres** de `61.64 GiB` (`DDR5-4800`, 4×16 GB).
+
+| Configuración A/B (`basalt-bench --seed 42`) | Spill SSD | `pp16384` | `tg conv` | `tg struct` | `tg prose` | Notas |
+| :--- | :---: | ---: | ---: | ---: | ---: | :--- |
+| Auto budget, `pool=10`, `spec=4`, `fp8`, `ctx=64K` | `9.3 GiB` | — | `62.3 tok/s` | `ERR RAM low` | — | `1,332 < 2,048 MiB` guard |
+| `budget=36`, `pool=10`, `spec=4`, `fp8`, `ctx=64K` | `7.8 GiB` | `888 tok/s` | `52.7 tok/s` | `166.4 tok/s` | `57.4 tok/s` | `398` RAM + `56` VRAM / capa |
+| `budget=39`, `pool=5` (auto), `spec=4`, `fp8`, `ctx=59K` | `4.7 GiB` | `1,284 tok/s` | `45.7 tok/s` | `128.0 tok/s` | `52.8 tok/s` | 1/29 capas no *pinned* |
+| **`budget=39`, `pool=10`, `spec=4`, `fp8`, `ctx=59K`** | **`4.7 GiB`** | **`2,706 tok/s`** | **`53.7 tok/s`** | **`163.7 tok/s`** | **`65.8 tok/s`** | **Ganador A/B (`+111% pp`, `+18–28% tg`)** |
+| `budget=39`, `pool=10`, `spec=0` (sin MTP), `fp8` | `2.7 GiB` | `2,498 tok/s` | `62.5 tok/s` | `78.0 tok/s` | `67.8 tok/s` | Descartada (`struct -52%`) |
+| `budget=39`, `pool=12`, `vram-res=256`, `spec=4` | `4.4 GiB` | `1,627 tok/s` | `56.7 tok/s` | `154.4 tok/s` | `67.6 tok/s` | Descartada (`pp -40%`) |
+| `budget=37`, `pool=10`, `spec=4`, `fp8`, `ctx=64K` | `6.8 GiB` | `2,214 tok/s` | `51.3 tok/s` | `148.3 tok/s` | `58.7 tok/s` | Todo *pinned*, pero +2.1 GiB SSD |
+
+- **Nota práctica:** en `scripts/start_basalt.ps1`, `-Pack mistral` calcula automáticamente `--resident-budget-gib` (`FreeRAM_GiB - 11.5` sin visión o `- 14.6` con visión, acotado `28–40 GiB`) con `--pool-workers 10`, `--spec 4`, `--kv fp8`, `--max-context 65536` y `ConvCache=1024 MiB` para evitar `ERR RAM low` (`< 2,048 MiB` guard), mantener el `checkpoint pool` activo y aprovechar automáticamente más RAM si cierras navegador/apps.
+- **Hallazgo clave:** `--prefill-cpu-share` no existe en `basalt` `f4f4a07` (devuelve `unknown argument`).
