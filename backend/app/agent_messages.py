@@ -188,6 +188,7 @@ class MessageBuildingMixin:
         attachment_cache: dict[str, dict[str, Any] | None] | None = None,
         is_scratch: bool = False,
         prune_tools_before_rowid: int = 0,
+        include_media: bool = True,
     ) -> list[dict[str, Any]]:
         messages: list[dict[str, Any]] = [{"role": "system", "content": build_system_prefix(project_root)}]
         turn_note = self._build_turn_context_note(
@@ -232,7 +233,9 @@ class MessageBuildingMixin:
         user_media_indices = [
             i for i, m in enumerate(recent) if m["role"] == "user" and (m.get("attachments") or [])
         ]
-        keep_user_media_indices = set(user_media_indices[-2:])
+        # Gate de vision: sin soporte real de imagenes, ninguna media se hidrata
+        # (todo pasa a referencia textual recuperable) para evitar 400 de llama-server.
+        keep_user_media_indices = set(user_media_indices[-2:]) if include_media else set()
         tool_media_indices = [
             i
             for i, m in enumerate(recent)
@@ -240,7 +243,7 @@ class MessageBuildingMixin:
         ]
         # Mantener hidratada solo la captura de inspect_image mas reciente para evitar
         # acumular multiples capturas de varias franjas y disparar compactacion prematura.
-        keep_tool_media_indices = set(tool_media_indices[-1:])
+        keep_tool_media_indices = set(tool_media_indices[-1:]) if include_media else set()
 
         hydrated_user_att_ids: set[str] = {
             str(aid)
@@ -248,7 +251,7 @@ class MessageBuildingMixin:
             for aid in (recent[idx].get("attachments") or [])
             if aid
         }
-        reinject_include_media = len(user_media_indices) < 2
+        reinject_include_media = include_media and len(user_media_indices) < 2
         if reinjected_user is not None and reinject_include_media:
             hydrated_user_att_ids.update(str(aid) for aid in (reinjected_user.get("attachments") or []) if aid)
 

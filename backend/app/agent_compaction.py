@@ -318,6 +318,7 @@ class CompactionMixin:
         reason: str,
         iterations: int,
         emit_event: Callable[[dict[str, Any]], Awaitable[None]],
+        include_media: bool = True,
     ) -> dict[str, Any]:
         """Genera y persiste un resumen final cuando el turno alcanza max_iterations o loop_detected."""
         history = self.storage.list_recent_llm_messages(
@@ -329,6 +330,7 @@ class CompactionMixin:
             session=session,
             history=history,
             mode=mode,
+            include_media=include_media,
         )
         reason_desc = (
             f"el limite de {iterations} iteraciones"

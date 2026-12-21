@@ -205,6 +205,25 @@ class LlamaClient:
             self._llama_props_ts = 0.0
             return {"online": False, "details": {}}
 
+    async def vision_supported(self) -> bool:
+        """True solo si el servidor activo declara soporte de imagenes.
+
+        Si la capacidad es desconocida (health sin `images` ni cache de /props),
+        se conserva el comportamiento previo (True) para no romper Basalt ni
+        servidores que no exponen la modalidad; solo un `images: False`
+        explicito desactiva la hidratacion de media.
+        """
+        try:
+            health = await self.health()
+        except Exception:
+            return True
+        details = health.get("details") if isinstance(health, dict) else None
+        if isinstance(details, dict) and isinstance(details.get("images"), bool):
+            return bool(details["images"])
+        if self._llama_vision_supported is not None:
+            return bool(self._llama_vision_supported)
+        return True
+
     def observe_runtime_ctx_size(self, ctx_size: int | None) -> None:
         """Registra un limite real de contexto observado en respuestas o errores del motor LLM."""
         if ctx_size is None:

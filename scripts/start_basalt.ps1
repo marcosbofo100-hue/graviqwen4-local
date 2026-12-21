@@ -218,21 +218,22 @@ if ($isDenseMuse) {
     }
 
     if ($effVramReserve -le 0) {
-        # Basalt aplica una comprobacion conservadora en planificacion (~800 MiB libres reales tras cargar)
-        $effVramReserve = if ($effNoVision) { 128 } else { 64 }
+        # Basalt aplica una comprobacion conservadora en planificacion (~700+ MiB libres reales tras cargar)
+        $effVramReserve = 64
     }
 
     if (-not $PSBoundParameters.ContainsKey("MaxContext")) {
         if ($freeVramMiB -gt 13500) {
-            # Formula calibrada directamente contra museglimmer/model.cpp y engine.log en RTX 5070 Ti 16 GB:
-            # - Pesos STQ 3.00bpw (12,500 MiB) + contexto CUDA (~350 MiB) + colchon jitter WDDM (100 MiB) = 12,950 MiB
-            # - Base fija de planificacion (shared_bytes + kSessionOwn + ring SWA): 1,055 MiB sin vision / 1,250 MiB con vision (+195 MiB)
-            # - KV int8: 55.25 MiB por cada 8,192 tokens (~6.9 KiB/token)
-            $availForConv = $freeVramMiB - 12950
+            # Formula calibrada contra engine.log real de RTX 5070 Ti 16 GB (Windows 11 WDDM):
+            # - Medido 2026-12-21: FreeVRAM=14,653 MiB -> Basalt vio 1,532 MiB disponibles (delta = 13,121 MiB).
+            # - Usar 13,150 MiB deja margen conservador frente a jitter de escritorio/navegador.
+            # - Base fija exacta de planificacion: 1,050 MiB sin vision / 1,245 MiB con vision (+195 MiB).
+            # - KV int8: 55.25-56 MiB por cada 8,192 tokens (~6.9 KiB/token).
+            $availForConv = $freeVramMiB - 13150
             $extraSlotsMiB = [Math]::Max(0, $effectiveMaxRunning - 1) * 235
             $tiers = @(131072, 98304, 65536, 49152, 32768, 24576, 16384)
             $picked = 0
-            $fixedBase = if ($effNoVision) { 1055 } else { 1250 }
+            $fixedBase = if ($effNoVision) { 1050 } else { 1245 }
             $fixedBase += $extraSlotsMiB
             foreach ($t in $tiers) {
                 $need = $fixedBase + [int][Math]::Ceiling(($t / 8192.0) * 56.0) + $effVramReserve
@@ -245,7 +246,7 @@ if ($isDenseMuse) {
                 # Si el escritorio/navegador ocupa mucha VRAM, desactivar vision libera ~195 MiB y asegura arranque con contexto amplio
                 Write-Host "  Aviso VRAM : $freeVramMiB MiB libres en Windows; desactivando vision dinamica para dar margen al contexto." -ForegroundColor Yellow
                 $effNoVision = $true
-                $fixedBase = 1055 + $extraSlotsMiB
+                $fixedBase = 1050 + $extraSlotsMiB
                 foreach ($t in $tiers) {
                     $need = $fixedBase + [int][Math]::Ceiling(($t / 8192.0) * 56.0) + $effVramReserve
                     if ($need -le $availForConv) {

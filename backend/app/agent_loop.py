@@ -69,6 +69,16 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
         self._cancel_events: dict[str, asyncio.Event] = {}
         self._running_sessions: set[str] = set()
 
+    async def _resolve_vision_supported(self) -> bool:
+        """Capacidad real de vision del servidor activo (fallback True si desconocida)."""
+        fn = getattr(self.llama, "vision_supported", None)
+        if not callable(fn):
+            return True
+        try:
+            return bool(await fn())
+        except Exception:
+            return True
+
     def is_running(self, session_id: str) -> bool:
         return session_id in self._running_sessions
 
@@ -670,6 +680,7 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
             turn_base_effort: str | None = None
             escalated_turn_effort = False
             effective_ctx_size = await self._resolve_effective_ctx_size()
+            vision_supported = await self._resolve_vision_supported()
             compaction_trigger = self._resolve_compaction_threshold(effective_ctx_size)
             soft_prune_trigger = int(0.70 * compaction_trigger)
             prune_tools_before_rowid = 0
@@ -709,6 +720,7 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                     attachment_cache=attachment_cache,
                     is_scratch=bool(project.get("is_scratch")),
                     prune_tools_before_rowid=prune_tools_before_rowid,
+                    include_media=vision_supported,
                 )
 
                 est_tokens = 0
@@ -744,6 +756,7 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                                 attachment_cache=attachment_cache,
                                 is_scratch=bool(project.get("is_scratch")),
                                 prune_tools_before_rowid=prune_tools_before_rowid,
+                                include_media=vision_supported,
                             )
                             last_prompt_tokens = 0
                             est_tokens = _estimate_payload_tokens(llm_messages, active_tools)
@@ -784,6 +797,7 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                             attachment_cache=attachment_cache,
                             is_scratch=bool(project.get("is_scratch")),
                             prune_tools_before_rowid=prune_tools_before_rowid,
+                            include_media=vision_supported,
                         )
                         est_tokens = self._estimate_session_prompt_tokens(
                             history=history,
@@ -1048,6 +1062,7 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                             mode=req.mode,
                             attachment_cache=attachment_cache,
                             is_scratch=bool(project.get("is_scratch")),
+                            include_media=vision_supported,
                         )
                         active_payload = _fit_messages_to_context(rebuilt, aggressive=(attempt >= 1))
                         if effective_ctx_size >= 2048:
@@ -1091,6 +1106,7 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                                 attachment_cache=attachment_cache,
                                 is_scratch=bool(project.get("is_scratch")),
                                 prune_tools_before_rowid=prune_tools_before_rowid,
+                                include_media=vision_supported,
                             )
                             pruned_est = _estimate_payload_tokens(pruned_msgs, active_tools)
                             await emit_event(
@@ -1542,6 +1558,7 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                         reason="loop_detected",
                         iterations=iteration,
                         emit_event=emit_event,
+                        include_media=vision_supported,
                     )
             else:
                 return await self._finalize_interrupted_turn(
@@ -1552,6 +1569,7 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                     reason="max_iterations",
                     iterations=self.settings.max_iterations,
                     emit_event=emit_event,
+                    include_media=vision_supported,
                 )
 
             return {"status": "cancelled", "message": final_assistant}
