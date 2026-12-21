@@ -97,7 +97,7 @@ try {
     Write-Host "  Conectado a $svc$mdl en $targetUrl" -ForegroundColor Green
 } catch {
     Write-Host "  AVISO: No respondio $targetUrl/health todavia ($($_.Exception.Message))." -ForegroundColor Yellow
-    Write-Host "  Verifica que Lanzar_Servidor_Basalt_LAN.bat este activo y el puerto 8080 abierto en el firewall." -ForegroundColor DarkGray
+    Write-Host "  Verifica que el servidor en tu PC principal este activo en modo LAN (Lanzar_Qwen4_Local.bat con tecla L o parametro LAN) y el puerto 8080 abierto en el firewall." -ForegroundColor DarkGray
     Write-Host "  El cliente se abrira de todos modos y se conectara automaticamente en cuanto responda." -ForegroundColor DarkGray
     Start-Sleep -Seconds 2
 }

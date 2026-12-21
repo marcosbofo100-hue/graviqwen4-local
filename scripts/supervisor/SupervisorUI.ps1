@@ -4,7 +4,9 @@
 # broker de recursos) en una sola ventana con pestanas conmutables, logs en vivo y teclas de control:
 #
 #   1/2/3/4 -> cambiar de pestana (servicio)
-#   E      -> alternar motor LLM entre Basalt (RTX 50) y llama-server (GGUF)
+#   E      -> alternar modelo/motor (Qwen 4 <-> Muse 1.5 <-> Modo compatible)
+#   V      -> activar/desactivar imagenes (vision) al vuelo en ~5s
+#   L      -> alternar modo red: Solo esta PC <-> Compartir en red local (LAN)
 #   R      -> reiniciar el servicio de la pestana activa
 #   S      -> parar el servicio de la pestana activa
 #   I      -> iniciar el servicio de la pestana activa
@@ -12,14 +14,16 @@
 #   H      -> abrir la URL del frontend en el navegador
 #   Q      -> salir (para todos los servicios y cierra)
 #
-# Uso:  powershell -ExecutionPolicy Bypass -File scripts\supervisor\SupervisorUI.ps1 [-Engine basalt|llama]
+# Uso:  powershell -ExecutionPolicy Bypass -File scripts\supervisor\SupervisorUI.ps1 [-Engine basalt|basalt-muse|llama|remote] [-AllowLan] [-NoVision] [-Reconfigure]
 #       (o directamente desde Lanzar_Qwen4_Local.bat)
 
 param(
     [switch]$NoAutoStart,   # No arrancar servicios automaticamente al abrir
-    [ValidateSet("", "basalt", "llama", "remote")]
+    [ValidateSet("", "basalt", "basalt-muse", "llama", "remote")]
     [string]$Engine = "",   # Preseleccionar motor sin mostrar el menu inicial
-    [switch]$AllowLan       # Exponer Basalt en 0.0.0.0:8080 con API Key para clientes remotos
+    [switch]$AllowLan,      # Exponer LLM en 0.0.0.0:8080 con API Key para clientes remotos
+    [switch]$NoVision,      # Arrancar sin soporte de imagenes (mas memoria de conversacion)
+    [switch]$Reconfigure    # Reconfigurar URL/API Key cuando se elige modo cliente remoto
 )
 
 $ErrorActionPreference = "Stop"
@@ -119,12 +123,34 @@ function Test-BasaltReady {
     }
 }
 
+function Test-BasaltMuseReady {
+    $b = Test-BasaltReady
+    $modelsRoot = if ($env:QWEN4_MODELS_DIR) { $env:QWEN4_MODELS_DIR } else { "C:\models" }
+    $hasMuseStq = $false
+    foreach ($dir in @((Join-Path $modelsRoot "basalt"), $modelsRoot)) {
+        if (Test-Path $dir) {
+            $pack = Get-ChildItem $dir -Filter "*Muse*STQ*.basalt" -File -ErrorAction SilentlyContinue |
+                Where-Object { $_.Length -gt 0 } |
+                Select-Object -First 1
+            if ($pack) { $hasMuseStq = $true; break }
+        }
+    }
+    return [PSCustomObject]@{
+        Ready   = ($b.HasExe -and $hasMuseStq)
+        HasExe  = $b.HasExe
+        HasPack = $hasMuseStq
+    }
+}
+
 $gpuInfo = Get-LocalGpuSummary
 $basaltStatus = Test-BasaltReady
+$basaltMuseStatus = Test-BasaltMuseReady
+$script:lanEnabled = [bool]$AllowLan
+$script:visionEnabled = (-not $NoVision.IsPresent)
 
 function Select-InitialEngine {
     param([string]$Requested)
-    if ($Requested -in @("basalt", "llama", "remote")) {
+    if ($Requested -in @("basalt", "basalt-muse", "llama", "remote")) {
         return $Requested
     }
     $recommended = if ($gpuInfo.IsBlackwell -and $basaltStatus.Ready) { "basalt" } else { "llama" }
@@ -132,50 +158,76 @@ function Select-InitialEngine {
         return $recommended
     }
 
-    try { Clear-Host } catch {}
-    Write-Host "===============================================================================" -ForegroundColor Cyan
-    Write-Host "  GraviQwen 4 Local - Seleccion de Motor LLM" -ForegroundColor Cyan
-    Write-Host "===============================================================================" -ForegroundColor Cyan
-    $vramLabel = if ($gpuInfo.VramMiB -gt 0) { " ($([Math]::Round($gpuInfo.VramMiB / 1024, 1)) GB VRAM)" } else { "" }
-    $archTag = if ($gpuInfo.IsBlackwell) { " [NVIDIA Blackwell / RTX 50]" } elseif ($gpuInfo.ComputeCap -gt 0) { " [Compute $($gpuInfo.ComputeCap)]" } else { "" }
-    Write-Host ("  GPU detectada : {0}{1}{2}" -f $gpuInfo.Name, $vramLabel, $archTag) -ForegroundColor White
-
-    if ($gpuInfo.IsBlackwell) {
-        if ($basaltStatus.Ready) {
-            Write-Host "  Sugerencia    : Usa Basalt para aprovechar Tensor Cores NVFP4 + DFlash 2 de tu RTX 50 (~5-7x mas rapido)." -ForegroundColor Green
-        } else {
-            Write-Host "  Sugerencia    : Tienes una RTX 50 compatible con Basalt, pero falta instalar basalt.exe o el pack .basalt." -ForegroundColor Yellow
-        }
-    } else {
-        Write-Host "  Sugerencia    : Usa llama.cpp (Basalt requiere GPU NVIDIA serie RTX 50 / Blackwell)." -ForegroundColor Yellow
-    }
-
-    Write-Host ""
-    $bTag = if ($gpuInfo.IsBlackwell -and $basaltStatus.Ready) { " (Recomendado - RTX 50)" } elseif (-not $basaltStatus.Ready) { " (Requiere instalar Basalt + .basalt)" } else { " (Solo RTX 50 / Blackwell)" }
-    $lTag = if ($recommended -eq "llama") { " (Recomendado)" } else { "" }
-
-    Write-Host ("  [1] Basalt{0}" -f $bTag) -ForegroundColor $(if ($recommended -eq "basalt") { "Green" } else { "Gray" })
-    Write-Host "      Motor nativo Blackwell: NVFP4 calibrado, DFlash 2 y vision dinamica" -ForegroundColor DarkGray
-    Write-Host ("  [2] llama.cpp / llama-server{0}" -f $lTag) -ForegroundColor $(if ($recommended -eq "llama") { "Green" } else { "Gray" })
-    Write-Host "      Motor universal GGUF (UD-Q6_K_XL / Q4_K_M / etc.) para cualquier GPU o CPU" -ForegroundColor DarkGray
-    Write-Host "  [3] Cliente remoto (sin GPU local)" -ForegroundColor Cyan
-    Write-Host "      Conecta esta PC al servidor Basalt/llama de tu equipo principal (LAN o Tailscale)" -ForegroundColor DarkGray
-    Write-Host ""
-    $defaultNum = if ($recommended -eq "basalt") { "1" } else { "2" }
-    Write-Host ("Elige motor [1/2/3] o pulsa Enter para usar [{0}] ({1}): " -f $defaultNum, $recommended) -ForegroundColor Cyan -NoNewline
+    $vramLabel = if ($gpuInfo.VramMiB -gt 0) { " ($([Math]::Round($gpuInfo.VramMiB / 1024, 1)) GB)" } else { "" }
+    $defaultNum = if ($recommended -eq "basalt") { "1" } else { "3" }
+    $defaultName = if ($recommended -eq "basalt") { "Qwen 4" } else { "Modo Compatible" }
 
     while ($true) {
+        try { Clear-Host } catch {}
+        Write-Host "===============================================================================" -ForegroundColor Cyan
+        Write-Host "  GraviQwen 4 Local - Elige tu asistente de IA" -ForegroundColor Cyan
+        Write-Host "===============================================================================" -ForegroundColor Cyan
+        Write-Host ("  Tarjeta grafica : {0}{1}" -f $gpuInfo.Name, $vramLabel) -ForegroundColor White
+
+        $visLabel = if ($script:visionEnabled) {
+            "ACTIVADA (puedes subir imagenes y capturas)"
+        } else {
+            "DESACTIVADA (mas memoria para chats largos, sin imagenes)"
+        }
+        $visColor = if ($script:visionEnabled) { "Green" } else { "Yellow" }
+        $netLabel = if ($script:lanEnabled) {
+            "COMPARTIR EN RED (otras PCs/laptops pueden conectarse)"
+        } else {
+            "Solo esta computadora (privado)"
+        }
+        $netColor = if ($script:lanEnabled) { "Yellow" } else { "DarkCyan" }
+
+        Write-Host ("  Imagenes [V]    : {0}" -f $visLabel) -ForegroundColor $visColor
+        Write-Host ("  Red local [L]   : {0}" -f $netLabel) -ForegroundColor $netColor
+        Write-Host ""
+        Write-Host "  Que IA quieres usar hoy?" -ForegroundColor White
+        Write-Host ""
+
+        $qTag = if ($gpuInfo.IsBlackwell -and $basaltStatus.Ready) { " (Recomendado)" } elseif (-not $basaltStatus.Ready) { " (No instalado)" } else { " (Requiere RTX 50)" }
+        Write-Host ("  [1] Qwen 4 - Uso general, muy rapido y memoria gigante{0}" -f $qTag) -ForegroundColor $(if ($recommended -eq "basalt") { "Green" } else { "Gray" })
+        Write-Host "      Ideal para proyectos grandes, conversaciones largas y subir imagenes." -ForegroundColor DarkGray
+        Write-Host ""
+
+        $mTag = if ($gpuInfo.IsBlackwell -and $basaltMuseStatus.Ready) { " (Listo)" } else { " (No instalado)" }
+        Write-Host ("  [2] Muse Glimmer 1.5 - Especialista en programacion{0}" -f $mTag) -ForegroundColor $(if ($basaltMuseStatus.Ready) { "Cyan" } else { "DarkGray" })
+        Write-Host "      Mas preciso escribiendo y corrigiendo codigo. Pulsa V si necesitas mas memoria." -ForegroundColor DarkGray
+        Write-Host ""
+
+        $lTag = if ($recommended -eq "llama") { " (Recomendado para esta PC)" } else { " (Respaldo)" }
+        Write-Host ("  [3] Modo Compatible - Funciona en cualquier PC{0}" -f $lTag) -ForegroundColor $(if ($recommended -eq "llama") { "Green" } else { "Gray" })
+        Write-Host "      Alternativa universal (llama.cpp) si no tienes tarjeta RTX 50." -ForegroundColor DarkGray
+        Write-Host ""
+
+        Write-Host "  [4] Conectar a otra PC (Cliente remoto)" -ForegroundColor Magenta
+        Write-Host "      Usa la IA de tu PC principal desde una laptop sin tarjeta grafica." -ForegroundColor DarkGray
+        Write-Host ""
+        Write-Host "  Opciones rapidas:  [V] Activar/desactivar imagenes   |   [L] Compartir en red LAN" -ForegroundColor DarkGray
+        Write-Host "-------------------------------------------------------------------------------" -ForegroundColor DarkGray
+        Write-Host ("  Elige [1/2/3/4] o pulsa Enter para iniciar [{0}] ({1}): " -f $defaultNum, $defaultName) -ForegroundColor Cyan -NoNewline
+
         $k = [Console]::ReadKey($true)
         if ($k.Key -eq [ConsoleKey]::Enter) {
             Write-Host $defaultNum -ForegroundColor Green
             return $recommended
         }
+        if ($k.KeyChar -eq 'l' -or $k.KeyChar -eq 'L') {
+            $script:lanEnabled = -not $script:lanEnabled
+            continue
+        }
+        if ($k.KeyChar -eq 'v' -or $k.KeyChar -eq 'V') {
+            $script:visionEnabled = -not $script:visionEnabled
+            continue
+        }
         if ($k.KeyChar -eq '1') {
             Write-Host "1" -ForegroundColor Green
             if (-not $basaltStatus.Ready) {
                 Write-Host ""
-                Write-Host "  AVISO: Basalt no esta completo en este equipo (exe=$($basaltStatus.HasExe), pack=$($basaltStatus.HasPack))." -ForegroundColor Yellow
-                Write-Host "  Arrancando con llama.cpp para evitar fallos. Instala Basalt en C:\basalt y el .basalt en C:\models\basalt." -ForegroundColor Yellow
+                Write-Host "  AVISO: Falta instalar Basalt o el modelo Qwen 4. Arrancando en Modo Compatible..." -ForegroundColor Yellow
                 Start-Sleep -Seconds 2
                 return "llama"
             }
@@ -183,10 +235,20 @@ function Select-InitialEngine {
         }
         if ($k.KeyChar -eq '2') {
             Write-Host "2" -ForegroundColor Green
-            return "llama"
+            if (-not $basaltMuseStatus.Ready) {
+                Write-Host ""
+                Write-Host "  AVISO: Falta instalar Muse Glimmer 1.5 en C:\models\basalt. Arrancando opcion recomendada..." -ForegroundColor Yellow
+                Start-Sleep -Seconds 2
+                return $recommended
+            }
+            return "basalt-muse"
         }
         if ($k.KeyChar -eq '3') {
             Write-Host "3" -ForegroundColor Green
+            return "llama"
+        }
+        if ($k.KeyChar -eq '4') {
+            Write-Host "4" -ForegroundColor Green
             return "remote"
         }
     }
@@ -195,19 +257,38 @@ function Select-InitialEngine {
 $activeEngine = Select-InitialEngine -Requested $Engine
 $isRemoteMode = ($activeEngine -eq "remote")
 
-# Si el usuario eligio modo servidor LAN en la PC principal, asegurar API key y compartirla con el backend local
-if ($AllowLan -and $activeEngine -eq "basalt") {
-    $cfgDir = Join-Path $root "config"
-    $keyFile = Join-Path $cfgDir "basalt_api_key.txt"
-    if (-not (Test-Path $cfgDir)) { New-Item -ItemType Directory -Path $cfgDir -Force | Out-Null }
-    if (-not (Test-Path $keyFile)) {
-        $bytes = New-Object byte[] 24
-        [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
-        $genKey = "gq4_" + ([Convert]::ToBase64String($bytes) -replace '[+/=]', '')
-        [System.IO.File]::WriteAllText($keyFile, $genKey, [System.Text.Encoding]::ASCII)
+# Si el usuario eligio modo cliente remoto directamente desde el menu/lanzador unificado,
+# delegar a start_remote_client.ps1 (que aprovisiona .venv ligero, guarda config y relanza SupervisorUI con QWEN4_LLAMA_URL).
+if ($isRemoteMode -and -not $env:QWEN4_LLAMA_URL) {
+    $remoteHelper = Join-Path $scriptsDir "start_remote_client.ps1"
+    if (Test-Path $remoteHelper) {
+        if ($Reconfigure) {
+            & $remoteHelper -Reconfigure
+        } else {
+            & $remoteHelper
+        }
+        exit $LASTEXITCODE
     }
-    $env:QWEN4_LLM_API_KEY = (Get-Content $keyFile -Raw).Trim()
 }
+
+function Sync-LanApiKeyEnv {
+    if ($script:lanEnabled -and -not $script:isRemoteMode) {
+        $cfgDir = Join-Path $root "config"
+        $keyFile = Join-Path $cfgDir "basalt_api_key.txt"
+        if (-not (Test-Path $cfgDir)) { New-Item -ItemType Directory -Path $cfgDir -Force | Out-Null }
+        if (-not (Test-Path $keyFile)) {
+            $bytes = New-Object byte[] 24
+            [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+            $genKey = "gq4_" + ([Convert]::ToBase64String($bytes) -replace '[+/=]', '')
+            [System.IO.File]::WriteAllText($keyFile, $genKey, [System.Text.Encoding]::ASCII)
+        }
+        $env:QWEN4_LLM_API_KEY = (Get-Content $keyFile -Raw).Trim()
+    } elseif (-not $script:isRemoteMode) {
+        Remove-Item Env:QWEN4_LLM_API_KEY -ErrorAction SilentlyContinue
+    }
+}
+
+Sync-LanApiKeyEnv
 
 # Si se entro en modo remote directo desde el menu [3], cargar/pedir URL y API key
 if ($isRemoteMode -and -not $env:QWEN4_LLAMA_URL) {
@@ -243,17 +324,26 @@ $frontendScript = (Join-Path $scriptsDir "start_frontend.ps1") -replace "'", "''
 $brokerScript = (Join-Path $scriptsDir "start_broker.ps1") -replace "'", "''"
 
 function Get-LlmServiceSpec([string]$Eng) {
+    $lanFlag = if ($script:lanEnabled) { " -AllowLan" } else { "" }
+    $lanTag = if ($script:lanEnabled) { " [LAN]" } else { "" }
+    $noVisBasalt = if (-not $script:visionEnabled) { " -NoVision" } else { "" }
+    $noVisLlama = if (-not $script:visionEnabled) { " -DisableVision" } else { "" }
+    $visTag = if (-not $script:visionEnabled) { " [SinImg]" } else { "" }
     if ($Eng -eq "basalt") {
-        $lanFlag = if ($AllowLan) { " -AllowLan" } else { "" }
-        $lanTag = if ($AllowLan) { " [LAN]" } else { "" }
         return @{
-            Description = "Basalt (Qwen4 35B NVFP4)$lanTag"
-            Block       = [scriptblock]::Create("& '$basaltScript' -Port 8080$lanFlag")
+            Description = "Basalt (Qwen 4)$visTag$lanTag"
+            Block       = [scriptblock]::Create("& '$basaltScript' -Pack qwen4 -Port 8080$noVisBasalt$lanFlag")
+        }
+    }
+    if ($Eng -eq "basalt-muse") {
+        return @{
+            Description = "Basalt (Muse 1.5)$visTag$lanTag"
+            Block       = [scriptblock]::Create("& '$basaltScript' -Pack muse -Port 8080$noVisBasalt$lanFlag")
         }
     }
     return @{
-        Description = "llama-server (Qwen4 35B GGUF)"
-        Block       = [scriptblock]::Create("& '$llamaScript'")
+        Description = "llama-server (Compatible)$visTag$lanTag"
+        Block       = [scriptblock]::Create("& '$llamaScript' -Port 8080$noVisLlama$lanFlag")
     }
 }
 
@@ -331,9 +421,9 @@ function Show-Header {
     }
     Write-PadLine "-------------------------------------------------------------------------------" "DarkGray" $WinWidth
     $helpBar = if ($isRemoteMode) {
-        "  1/2 pestana | R reiniciar | S parar | I iniciar | A todos | H web | Q salir"
+        "  1/2 tab | R reinic | S parar | I inic | A todos | H web | Q salir"
     } else {
-        "  1/2/3/4 pestana | E motor | R reiniciar | S parar | I iniciar | A todos | H web | Q salir"
+        "  1-4 tab | E modelo | V vision | L red | R reinic | S parar | I inic | A todos | H web | Q salir"
     }
     Write-PadLine $helpBar "Gray" $WinWidth
     Write-PadLine "-------------------------------------------------------------------------------" "DarkGray" $WinWidth
@@ -364,14 +454,16 @@ function Switch-LlmEngine {
     if ($script:isRemoteMode) {
         return
     }
-    $nextEngine = if ($script:activeEngine -eq "basalt") { "llama" } else { "basalt" }
-    if ($nextEngine -eq "basalt") {
-        $st = Test-BasaltReady
-        if (-not $st.Ready) {
-            Write-Host "No se puede cambiar a Basalt: falta basalt.exe o archivo .basalt." -ForegroundColor Red
-            Start-Sleep -Milliseconds 1200
-            return
-        }
+    $order = @()
+    if ((Test-BasaltReady).Ready) { $order += "basalt" }
+    if ((Test-BasaltMuseReady).Ready) { $order += "basalt-muse" }
+    $order += "llama"
+    $idx = [Array]::IndexOf($order, $script:activeEngine)
+    $nextEngine = if ($idx -ge 0) { $order[($idx + 1) % $order.Count] } else { $order[0] }
+    if ($nextEngine -eq $script:activeEngine) {
+        Write-Host "No hay otro motor LLM listo para alternar." -ForegroundColor Yellow
+        Start-Sleep -Milliseconds 900
+        return
     }
     $llmSvc = $services[0]
     $wasRunning = $llmSvc.IsRunning()
@@ -389,6 +481,59 @@ function Switch-LlmEngine {
     if ($wasRunning -or (-not $NoAutoStart)) {
         $llmSvc.Start()
     }
+}
+
+function Toggle-VisionMode {
+    if ($script:isRemoteMode) {
+        return
+    }
+    $script:visionEnabled = -not $script:visionEnabled
+    $vLabel = if ($script:visionEnabled) { "ACTIVADA (imagenes ON)" } else { "DESACTIVADA (mas memoria de contexto)" }
+    Write-Host ("Cambiando vision del modelo -> {0}..." -f $vLabel) -ForegroundColor Cyan
+
+    $llmSvc = $services[0]
+    $wasRunning = $llmSvc.IsRunning()
+    $llmSvc.Stop()
+    Start-Sleep -Milliseconds 700
+
+    $newSpec = Get-LlmServiceSpec $script:activeEngine
+    $llmSvc.Description = $newSpec.Description
+    $llmSvc.StartBlock = $newSpec.Block
+    $llmSvc.Buffer = [System.Collections.Concurrent.ConcurrentQueue[string]]::new()
+    $script:selected = 0
+    $script:lastSelected = -1
+    if ($wasRunning -or (-not $NoAutoStart)) {
+        $llmSvc.Start()
+    }
+}
+
+function Toggle-LanMode {
+    if ($script:isRemoteMode) {
+        return
+    }
+    $script:lanEnabled = -not $script:lanEnabled
+    Sync-LanApiKeyEnv
+    $modeLabel = if ($script:lanEnabled) { "SERVIDOR LAN (0.0.0.0:8080 + API Key)" } else { "SOLO LOCAL (127.0.0.1:8080)" }
+    Write-Host ("Cambiando acceso de red LLM -> {0}..." -f $modeLabel) -ForegroundColor Cyan
+
+    $llmSvc = $services[0]
+    $backendSvc = if ($services.Count -ge 2) { $services[1] } else { $null }
+    $llmWasRunning = $llmSvc.IsRunning()
+    $backendWasRunning = if ($backendSvc) { $backendSvc.IsRunning() } else { $false }
+
+    $llmSvc.Stop()
+    if ($backendSvc -and $backendWasRunning) { $backendSvc.Stop() }
+    Start-Sleep -Milliseconds 700
+
+    $newSpec = Get-LlmServiceSpec $script:activeEngine
+    $llmSvc.Description = $newSpec.Description
+    $llmSvc.StartBlock = $newSpec.Block
+    $llmSvc.Buffer = [System.Collections.Concurrent.ConcurrentQueue[string]]::new()
+    $script:selected = 0
+    $script:lastSelected = -1
+
+    if ($llmWasRunning -or (-not $NoAutoStart)) { $llmSvc.Start() }
+    if ($backendSvc -and ($backendWasRunning -or (-not $NoAutoStart))) { $backendSvc.Start() }
 }
 
 function Invoke-ServiceAction {
@@ -473,6 +618,10 @@ try {
                 "4" { if ($services.Count -ge 4) { $selected = 3 } }
                 "e" { Switch-LlmEngine }
                 "E" { Switch-LlmEngine }
+                "v" { Toggle-VisionMode }
+                "V" { Toggle-VisionMode }
+                "l" { Toggle-LanMode }
+                "L" { Toggle-LanMode }
                 "r" { Invoke-ServiceAction "restart" }
                 "R" { Invoke-ServiceAction "restart" }
                 "s" { Invoke-ServiceAction "stop" }

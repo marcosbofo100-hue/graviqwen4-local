@@ -36,8 +36,47 @@ def test_classify_model_fit_rtx5070ti_64gb() -> None:
     fit_dense, _ = classify_model_fit("jesdga/Qwen3.8-27B-Basalt", 19.7, vram_total_mib=16303, ram_total_gb=61.6)
     assert fit_dense == "too_large"
 
+    fit_muse_16gb, label_muse = classify_model_fit(
+        "jesdga/Muse-Glimmer-1.5-Basalt", 17.98, vram_total_mib=16303, ram_total_gb=61.6
+    )
+    assert fit_muse_16gb == "too_large"
+    assert "sin offload MoE" in label_muse
+
+    fit_muse_32gb, _ = classify_model_fit(
+        "jesdga/Muse-Glimmer-1.5-Basalt", 17.98, vram_total_mib=32768, ram_total_gb=64.0
+    )
+    assert fit_muse_32gb == "compatible"
+
     fit_huge, _ = classify_model_fit("jesdga/DeepSeek-V4.1-Flash-1214-Basalt", 206.7, vram_total_mib=16303, ram_total_gb=61.6)
     assert fit_huge == "too_large"
+
+
+def test_detect_installed_basalt_prefers_semver_0_10_over_0_9(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.updates_radar import detect_installed_basalt
+
+    tools_basalt = tmp_path / "tools" / "basalt"
+    for name in ("basalt-v0.9.0-windows-x64", "basalt-v0.10.0-windows-x64"):
+        bin_dir = tools_basalt / name / "bin"
+        bin_dir.mkdir(parents=True)
+        (bin_dir / "basalt.exe").write_bytes(b"")
+
+    monkeypatch.delenv("BASALT_DIR", raising=False)
+    monkeypatch.setattr("app.updates_radar.subprocess.check_output", lambda *a, **kw: (_ for _ in ()).throw(OSError()))
+    # Aislar C:\basalt real de la maquina durante la prueba
+    orig_is_dir = Path.is_dir
+    monkeypatch.setattr(
+        Path,
+        "is_dir",
+        lambda self: False if str(self).lower() == r"c:\basalt" else orig_is_dir(self),
+    )
+
+    info = detect_installed_basalt(tmp_path)
+    assert info["installed"] is True
+    assert info["version"] == "v0.10.0"
+    assert "basalt-v0.10.0-windows-x64" in str(info["path"])
 
 
 @pytest.mark.asyncio

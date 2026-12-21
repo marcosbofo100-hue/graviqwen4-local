@@ -129,6 +129,8 @@ class LlamaClient:
         self.last_prompt_tps: float | None = None
         self._runtime_ctx_size: int | None = None
         self._runtime_ctx_ts: float = 0.0
+        self._llama_vision_supported: bool | None = None
+        self._llama_props_ts: float = 0.0
         self._client: httpx.AsyncClient | None = None
         self._client_loop: asyncio.AbstractEventLoop | None = None
 
@@ -167,6 +169,8 @@ class LlamaClient:
             if not isinstance(data, dict):
                 data = {}
             if r.status_code != 200:
+                self._llama_vision_supported = None
+                self._llama_props_ts = 0.0
                 return {"online": False, "status_code": r.status_code, "details": data}
             raw_ctx = data.get("max_context") or data.get("n_ctx")
             if raw_ctx is not None:
@@ -178,8 +182,27 @@ class LlamaClient:
                 except (TypeError, ValueError):
                     pass
             online = bool(data.get("loaded", True))
+            # En llama-server, consultar /props (con cache 30s) para saber si realmente arranco con vision (mmproj).
+            if online and str(data.get("service") or "").lower() != "basalt" and "images" not in data:
+                now = time.monotonic()
+                if self._llama_vision_supported is None or (now - self._llama_props_ts) >= 30.0:
+                    try:
+                        pr = await client.get(f"{self.base_url}/props", headers=self._auth_headers(), timeout=1.5)
+                        if pr.status_code == 200:
+                            pdata = pr.json() if pr.content else {}
+                            if isinstance(pdata, dict):
+                                modalities = pdata.get("modalities")
+                                if isinstance(modalities, dict) and "vision" in modalities:
+                                    self._llama_vision_supported = bool(modalities.get("vision"))
+                                    self._llama_props_ts = now
+                    except (httpx.HTTPError, ValueError):
+                        pass
+                if self._llama_vision_supported is not None:
+                    data = {**data, "images": self._llama_vision_supported}
             return {"online": online, "status_code": r.status_code, "details": data}
         except httpx.HTTPError:
+            self._llama_vision_supported = None
+            self._llama_props_ts = 0.0
             return {"online": False, "details": {}}
 
     def observe_runtime_ctx_size(self, ctx_size: int | None) -> None:
@@ -206,13 +229,13 @@ class LlamaClient:
         client = self._get_client()
         try:
             r = await client.get(f"{self.base_url}/slots", headers=self._auth_headers(), timeout=2.0)
-            if r.status_code != 200:
-                return {"is_processing": False, "slots": []}
-            slots = r.json()
-            if not isinstance(slots, list):
-                return {"is_processing": False, "slots": []}
-            processing = any(bool(s.get("is_processing")) for s in slots if isinstance(s, dict))
-            return {"is_processing": processing, "slots": slots}
+            if r.status_code == 200:
+                slots = r.json()
+                if not isinstance(slots, list):
+                    return {"is_processing": False, "slots": []}
+                processing = any(bool(s.get("is_processing")) for s in slots if isinstance(s, dict))
+                return {"is_processing": processing, "slots": slots}
+            return {"is_processing": False, "slots": []}
         except (httpx.HTTPError, ValueError):
             return {"is_processing": False, "slots": []}
 

@@ -314,7 +314,7 @@ export function ModelManagerModal({
               <div className="settings-panel">
                 <div className="settings-panel-head">
                   <h3>Motor activo</h3>
-                  <p>Motor LLM en ejecucion y paquetes .basalt detectados en disco.</p>
+                  <p>Motor LLM en ejecucion y paquetes nativos Basalt (.basalt) detectados en disco.</p>
                 </div>
           <div className="settings-json-banner" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
@@ -331,8 +331,8 @@ export function ModelManagerModal({
                 </div>
                 <div className="mono-inline" style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
                   {isBasaltActive
-                    ? 'NVIDIA Blackwell · NVFP4 + DFlash 2 + Visión dinámica · Pulsa E en el Panel para cambiar a llama.cpp'
-                    : `${modelsDir} · Pulsa E en el Panel de Servicios para cambiar a Basalt (RTX 50)`}
+                    ? 'NVIDIA Blackwell · NVFP4/STQ + DFlash 2 + Visión dinámica · Pulsa E en el Panel para cambiar de motor'
+                    : `${modelsDir} · Pulsa E en el Panel de Servicios para cambiar a Basalt`}
                 </div>
               </div>
             </div>

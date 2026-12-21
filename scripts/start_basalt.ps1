@@ -5,6 +5,8 @@ Arranca Basalt (motor nativo optimizado para NVIDIA Blackwell / RTX 50) para Gra
 param(
     [string]$BasaltDir = "",
     [string]$ModelPath = "",
+    [ValidateSet("", "qwen4", "muse")]
+    [string]$Pack = "",
     [string]$ListenHost = "127.0.0.1",
     [int]$Port = 8080,
     [int]$MaxContext = 131072,
@@ -23,6 +25,19 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+function Sort-BasaltVersionDirs($Dirs) {
+    return $Dirs | Sort-Object -Property @(
+        @{ Expression = {
+            if ($_.Name -match 'v?(\d+)\.(\d+)\.(\d+)') {
+                [version]::new([int]$Matches[1], [int]$Matches[2], [int]$Matches[3])
+            } else {
+                [version]::new(0, 0, 0)
+            }
+        }; Descending = $true },
+        @{ Expression = { $_.Name }; Descending = $true }
+    )
+}
+
 function Resolve-BasaltDir([string]$Explicit) {
     if ($Explicit -and (Test-Path (Join-Path $Explicit "bin\basalt.exe"))) {
         return (Resolve-Path $Explicit).Path
@@ -33,7 +48,7 @@ function Resolve-BasaltDir([string]$Explicit) {
     $candidates = @()
     if (Test-Path "C:\basalt") {
         if (Test-Path "C:\basalt\bin\basalt.exe") { $candidates += "C:\basalt" }
-        $subs = Get-ChildItem "C:\basalt" -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending
+        $subs = Sort-BasaltVersionDirs (Get-ChildItem "C:\basalt" -Directory -ErrorAction SilentlyContinue)
         foreach ($d in $subs) {
             if (Test-Path (Join-Path $d.FullName "bin\basalt.exe")) { $candidates += $d.FullName }
         }
@@ -41,7 +56,7 @@ function Resolve-BasaltDir([string]$Explicit) {
     $repoTools = Join-Path (Split-Path -Parent $PSScriptRoot) "tools\basalt"
     if (Test-Path $repoTools) {
         if (Test-Path (Join-Path $repoTools "bin\basalt.exe")) { $candidates += $repoTools }
-        $subs = Get-ChildItem $repoTools -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending
+        $subs = Sort-BasaltVersionDirs (Get-ChildItem $repoTools -Directory -ErrorAction SilentlyContinue)
         foreach ($d in $subs) {
             if (Test-Path (Join-Path $d.FullName "bin\basalt.exe")) { $candidates += $d.FullName }
         }
@@ -50,24 +65,44 @@ function Resolve-BasaltDir([string]$Explicit) {
     return ""
 }
 
-function Resolve-BasaltModel([string]$Explicit) {
+function Resolve-BasaltModel([string]$Explicit, [string]$PackHint) {
     if ($Explicit -and (Test-Path $Explicit)) {
         return (Resolve-Path $Explicit).Path
     }
-    if ($env:BASALT_MODEL_PATH -and (Test-Path $env:BASALT_MODEL_PATH)) {
+    if ($env:BASALT_MODEL_PATH -and (Test-Path $env:BASALT_MODEL_PATH) -and (-not $PackHint)) {
         return (Resolve-Path $env:BASALT_MODEL_PATH).Path
     }
     $modelsRoot = if ($env:QWEN4_MODELS_DIR) { $env:QWEN4_MODELS_DIR } else { "C:\models" }
+    if ($PackHint -eq "muse") {
+        $musePreferred = @(
+            (Join-Path $modelsRoot "basalt\Muse-Glimmer-1.5-30B-STQ-3.00bpw-Attn3.50.basalt"),
+            (Join-Path $modelsRoot "Muse-Glimmer-1.5-30B-STQ-3.00bpw-Attn3.50.basalt")
+        )
+        foreach ($p in $musePreferred) {
+            if ((Test-Path $p) -and (Get-Item $p).Length -gt 0) { return (Resolve-Path $p).Path }
+        }
+        foreach ($dir in @((Join-Path $modelsRoot "basalt"), $modelsRoot) | Where-Object { Test-Path $_ }) {
+            $found = Get-ChildItem $dir -Filter "*Muse*STQ*.basalt" -File -ErrorAction SilentlyContinue |
+                Where-Object { $_.Length -gt 0 } |
+                Sort-Object Length -Descending |
+                Select-Object -First 1
+            if ($found) { return $found.FullName }
+        }
+        return ""
+    }
     $preferred = @(
         (Join-Path $modelsRoot "basalt\Qwen4-35B-A3B-NVFP4.basalt"),
         (Join-Path $modelsRoot "Qwen4-35B-A3B-NVFP4.basalt")
     )
     foreach ($p in $preferred) {
-        if (Test-Path $p) { return (Resolve-Path $p).Path }
+        if ((Test-Path $p) -and (Get-Item $p).Length -gt 0) { return (Resolve-Path $p).Path }
     }
     $searchDirs = @((Join-Path $modelsRoot "basalt"), $modelsRoot) | Where-Object { Test-Path $_ }
     foreach ($dir in $searchDirs) {
-        $found = Get-ChildItem $dir -Filter "*.basalt" -File -ErrorAction SilentlyContinue | Sort-Object Length -Descending | Select-Object -First 1
+        $found = Get-ChildItem $dir -Filter "*.basalt" -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.Length -gt 0 } |
+            Sort-Object Length -Descending |
+            Select-Object -First 1
         if ($found) { return $found.FullName }
     }
     return ""
@@ -78,9 +113,9 @@ if (-not $resolvedDir) {
     throw "No se encontro basalt.exe (busca en C:\basalt\basalt-*-windows-x64 o define BASALT_DIR). Descargalo desde https://github.com/jesdga95/basalt/releases"
 }
 
-$resolvedModel = Resolve-BasaltModel $ModelPath
+$resolvedModel = Resolve-BasaltModel $ModelPath $Pack
 if (-not $resolvedModel) {
-    throw "No se encontro ningun pack .basalt en C:\models\basalt. Descarga Qwen4-35B-A3B-NVFP4.basalt desde https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt"
+    throw "No se encontro ningun pack .basalt valido (Pack='$Pack') en C:\models\basalt."
 }
 
 $exe = Join-Path $resolvedDir "bin\basalt.exe"
@@ -138,6 +173,7 @@ $profilesDir = Join-Path $repoRoot "data\basalt_profiles"
 $safeStem = $modelStem -replace "[^a-zA-Z0-9._-]", "_"
 $profileFile = Join-Path $profilesDir "$safeStem.prof"
 
+$isDenseMuse = ($modelName -match "muse[-_]?glimmer")
 $effectiveHost = $ListenHost
 $effectiveApiKeyFile = $ApiKeyFile
 $effectiveMaxRunning = $MaxRunning
@@ -146,7 +182,9 @@ $defaultKeyFile = Join-Path $configDir "basalt_api_key.txt"
 
 if ($AllowLan) {
     $effectiveHost = "0.0.0.0"
-    if ($effectiveMaxRunning -lt 2) { $effectiveMaxRunning = 2 }
+    # En modelos densos 30B (Muse) sobre 16 GB VRAM, 2 slots simultaneos cuestan ~230 MiB extra de VRAM;
+    # mantener 1 slot + ConvCache=2048MiB permite atender clientes LAN en cola sin fallar por falta de VRAM.
+    if (-not $isDenseMuse -and $effectiveMaxRunning -lt 2) { $effectiveMaxRunning = 2 }
     if (-not $effectiveApiKeyFile) {
         if (-not (Test-Path $configDir)) { New-Item -ItemType Directory -Path $configDir -Force | Out-Null }
         if (-not (Test-Path $defaultKeyFile)) {
@@ -159,16 +197,78 @@ if ($AllowLan) {
     }
 }
 
+# Vision ON por defecto en todos los packs Basalt (pasa -NoVision o pulsa V en el panel
+# para liberar ~200+ MiB de VRAM y subir Muse STQ de 16K-24K a 48K-64K cuando no uses imagenes).
+$effNoVision = [bool]$NoVision
+$effMaxContext = $MaxContext
+$effVramReserve = $VramReserveMiB
+
+if ($isDenseMuse) {
+    $freeVramMiB = 0
+    try {
+        $rawFree = & nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits 2>$null
+        if ($LASTEXITCODE -eq 0 -and $rawFree) {
+            [void][int]::TryParse(($rawFree | Select-Object -First 1).ToString().Trim(), [ref]$freeVramMiB)
+        }
+    } catch {}
+
+    if ($effVramReserve -le 0) {
+        # Basalt aplica una comprobacion conservadora en planificacion (~1.2 GiB libres reales en reposo tras cargar)
+        $effVramReserve = if ($effNoVision) { 128 } else { 64 }
+    }
+
+    if (-not $PSBoundParameters.ContainsKey("MaxContext")) {
+        if ($freeVramMiB -gt 13500) {
+            # Formula calibrada sobre RTX 5070 Ti 16 GB (Windows 11 WDDM):
+            # pesos STQ 3.00bpw + DFlash-2 + contexto CUDA ~13,380 MiB (+100 MiB colchon jitter WDDM)
+            $availForConv = $freeVramMiB - 13480
+            $extraSlotsMiB = [Math]::Max(0, $effectiveMaxRunning - 1) * 235
+            $tiers = @(98304, 65536, 49152, 32768, 24576, 16384)
+            $picked = 0
+            $fixedBase = if ($effNoVision) { 1055 } else { 1250 }
+            $fixedBase += $extraSlotsMiB
+            foreach ($t in $tiers) {
+                $need = $fixedBase + [int][Math]::Ceiling(($t / 8192.0) * 58.0) + $effVramReserve
+                if ($need -le $availForConv) {
+                    $picked = $t
+                    break
+                }
+            }
+            if ($picked -eq 0 -and -not $effNoVision) {
+                # Si el escritorio/navegador ocupa >1.1 GiB VRAM, desactivar vision libera ~200 MiB y asegura arranque con contexto amplio
+                Write-Host "  Aviso VRAM : $freeVramMiB MiB libres en Windows; desactivando vision dinamica para dar margen al contexto." -ForegroundColor Yellow
+                $effNoVision = $true
+                $fixedBase = 1055 + $extraSlotsMiB
+                foreach ($t in $tiers) {
+                    $need = $fixedBase + [int][Math]::Ceiling(($t / 8192.0) * 58.0) + $effVramReserve
+                    if ($need -le $availForConv) {
+                        $picked = $t
+                        break
+                    }
+                }
+            }
+            $effMaxContext = if ($picked -gt 0) { $picked } else { 16384 }
+        } else {
+            $effMaxContext = if ($effNoVision) { 49152 } else { 24576 }
+        }
+    }
+}
+
 $argsList = @(
     "serve",
     $resolvedModel,
     "--host", $effectiveHost,
     "--port", "$Port",
-    "--max-context", "$MaxContext",
+    "--max-context", "$effMaxContext",
     "--kv", $KvFormat,
-    "--ple-io", $PleIo,
     "--health-loading", "503"
 )
+
+if ($isDenseMuse) {
+    $argsList += @("--spec", "16")
+} else {
+    $argsList += @("--ple-io", $PleIo)
+}
 
 if ($effectiveMaxRunning -gt 1) {
     $argsList += @("--max-running", "$effectiveMaxRunning")
@@ -182,13 +282,13 @@ if ($effectiveApiKeyFile -and (Test-Path $effectiveApiKeyFile)) {
     $argsList += @("--cors-origin", "*")
 }
 
-if (-not $NoVision) {
+if (-not $effNoVision) {
     $argsList += @("--vision", "dynamic")
 }
 
-# Persistir perfil de expertos aprendido para arrancar caliente (~95% hit rate) tras reinicios o Auto-Yield
-$profileTag = "default"
-if (-not $NoExpertProfileSave) {
+# Persistir perfil de expertos aprendido solo en modelos MoE (Qwen4 / DeepSeek)
+$profileTag = if ($isDenseMuse) { "dense" } else { "default" }
+if (-not $NoExpertProfileSave -and -not $isDenseMuse) {
     if (-not (Test-Path $profilesDir)) {
         New-Item -ItemType Directory -Path $profilesDir -Force | Out-Null
     }
@@ -206,12 +306,12 @@ if ($ConversationCacheMiB -gt 0) {
     $argsList += @("--conversation-cache-mib", "$ConversationCacheMiB")
 }
 
-if ($VramReserveMiB -ge 256) {
-    $argsList += @("--vram-reserve-mib", "$VramReserveMiB")
+if ($effVramReserve -gt 0) {
+    $argsList += @("--vram-reserve-mib", "$effVramReserve")
 }
 
 $effPoolWorkers = $PoolWorkers
-if ($effPoolWorkers -le 0 -and ($env:PROCESSOR_IDENTIFIER -match "AMD") -and [Environment]::ProcessorCount -eq 12) {
+if (-not $isDenseMuse -and $effPoolWorkers -le 0 -and ($env:PROCESSOR_IDENTIFIER -match "AMD") -and [Environment]::ProcessorCount -eq 12) {
     # Calibrado A/B con basalt-bench en Ryzen 5 9600X (6C/12T): 10 workers SMT sube conv +8.3% a +15.8% sin perder struct
     $effPoolWorkers = 10
 }
@@ -235,10 +335,11 @@ Write-Host "  Motor      : Basalt ($resolvedDir)"
 Write-Host "  Modelo     : $modelName"
 $idleTag = if ($effIdleUnload -gt 0) { " | IdleUnload=${effIdleUnload}s" } else { "" }
 $cacheTag = if ($ConversationCacheMiB -gt 0) { " | ConvCache=${ConversationCacheMiB}MiB" } else { "" }
-$resTag = if ($VramReserveMiB -ge 256) { " | VramRes=${VramReserveMiB}MiB" } else { "" }
+$resTag = if ($effVramReserve -gt 0) { " | VramRes=${effVramReserve}MiB" } else { "" }
 $poolTag = if ($effPoolWorkers -gt 0) { " | Pool=$effPoolWorkers" } else { "" }
 $slotsTag = if ($effectiveMaxRunning -gt 1) { " | Slots=$effectiveMaxRunning" } else { "" }
-Write-Host "  Contexto   : $MaxContext (elastico) | KV=$KvFormat | PLE=$PleIo | Profile=$profileTag$cacheTag$resTag$poolTag$slotsTag | Vision=$(if ($NoVision) { 'off' } else { 'dynamic' })$idleTag"
+$pleTag = if ($isDenseMuse) { " | Spec=16" } else { " | PLE=$PleIo" }
+Write-Host "  Contexto   : $effMaxContext (elastico) | KV=$KvFormat$pleTag | Profile=$profileTag$cacheTag$resTag$poolTag$slotsTag | Vision=$(if ($effNoVision) { 'off' } else { 'dynamic' })$idleTag"
 if ($AllowLan) {
     $lanIps = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object {
         $_.IPAddress -notlike "127.*" -and $_.IPAddress -notlike "169.254.*" -and $_.PrefixOrigin -ne "WellKnown"

@@ -20,6 +20,7 @@ import { UnifiedDiffView } from './UnifiedDiffView';
 interface TaskSummaryCardProps {
   files: DiffProposal[];
   onFileClick?: (diff: DiffProposal) => void;
+  onReviewAll?: () => void;
 }
 
 interface DiffStats {
@@ -73,16 +74,23 @@ function dirname(relPath: string): string {
 }
 
 // Fase 1: memoizado para evitar re-renders de la tarjeta de resumen de tarea.
-export const TaskSummaryCard = memo(function TaskSummaryCard({ files, onFileClick }: TaskSummaryCardProps) {
+export const TaskSummaryCard = memo(function TaskSummaryCard({
+  files,
+  onFileClick,
+  onReviewAll,
+}: TaskSummaryCardProps) {
   const [cardOpen, setCardOpen] = useState(false);
   const [expandedPath, setExpandedPath] = useState<string | null>(null);
 
+  const hasUnreviewed = useMemo(
+    () => files.some((d) => d.status === 'approved' && d.review_status === 'unreviewed'),
+    [files],
+  );
+
   const groups = useMemo(() => {
-    // Estilo Antigravity: el resumen en el chat solo aparece tras aceptar los cambios;
-    // mientras estan sin revisar se muestran unicamente en el dock sobre el compositor.
-    const accepted = files.filter(
-      (d) => d.status === 'approved' && d.review_status !== 'unreviewed',
-    );
+    // Estilo Antigravity: muestra inmediatamente el resumen de archivos modificados del turno
+    // con boton Revisar directo a la derecha.
+    const accepted = files.filter((d) => d.status === 'approved');
     const byPath = new Map<string, GroupedFileDiff>();
     for (const d of accepted) {
       const stats = computeStats(d.diff_text);
@@ -143,15 +151,17 @@ export const TaskSummaryCard = memo(function TaskSummaryCard({ files, onFileClic
 
         <button
           type="button"
-          className="task-summary-review-btn"
+          className={`task-summary-review-btn ${hasUnreviewed ? 'has-pending' : ''}`}
           onClick={() => {
-            if (!cardOpen) {
-              setCardOpen(true);
+            if (onReviewAll && hasUnreviewed) {
+              onReviewAll();
             } else if (onFileClick && groups[0]) {
               onFileClick(groups[0].latest);
+            } else {
+              setCardOpen((prev) => !prev);
             }
           }}
-          title="Revisar cambios aceptados"
+          title={hasUnreviewed ? 'Revisar cambios del turno' : 'Abrir diff en el visor'}
         >
           <FileDiff size={12} />
           <span>Revisar</span>

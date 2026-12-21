@@ -120,3 +120,31 @@ def test_delete_session_removes_row(storage: Storage, project: dict):
     session = storage.create_session(project["id"], "Borrar", "execute", "medium")
     assert storage.delete_session(session["id"]) is True
     assert storage.get_session(session["id"]) is None
+
+
+
+def test_get_project_and_delete_project_preserves_scratch(tmp_path: Path) -> None:
+    storage = Storage(tmp_path / "test_del.sqlite")
+    proj_dir = tmp_path / "demo_proj"
+    proj_dir.mkdir()
+    scratch_dir = tmp_path / "scratch"
+    scratch_dir.mkdir()
+
+    proj = storage.create_or_get_project(str(proj_dir), "Demo")
+    scratch = storage.create_or_get_project(str(scratch_dir), "Sin proyecto", is_scratch=True)
+
+    assert storage.get_project(proj["id"]) is not None
+    assert storage.get_project(proj["id"])["name"] == "Demo"
+    assert storage.get_project(scratch["id"])["is_scratch"] is True
+    assert storage.get_project("nonexistent") is None
+
+    # Nunca borra el proyecto scratch
+    assert storage.delete_project(scratch["id"]) is False
+    assert storage.get_project(scratch["id"]) is not None
+
+    # Borra proyecto normal y en cascada sus sesiones
+    sess = storage.create_session(proj["id"], "S1", "execute", "auto")
+    assert storage.delete_project(proj["id"]) is True
+    assert storage.get_project(proj["id"]) is None
+    assert storage.get_session(sess["id"]) is None
+    storage.close()

@@ -63,4 +63,28 @@ Sesiones agénticas reales de desarrollo con contexto largo (`10K–56K` tokens 
 - **RAM *page-locked* en Windows/WDDM (Basalt `v0.9.0`):** Basalt aplica un tope de **~45–50 % de la RAM total** para la copia *page-locked* de expertos en Windows (`~28–30 GiB` útiles sobre `61.64 GiB`).
 - **Presupuesto real sin spill a SSD:** packs cuyos pesos residentes (sin contar tabla PLE/Engram en `--ple-io direct`) no superen **~35–42 GiB** combinados entre VRAM + RAM *pinned*.
   - `Qwen4-35B-A3B-NVFP4.basalt` (`32.02 GB` en disco, `~10.7 GiB` PLE + `~21 GiB` núcleo/expertos): **encaja con holgura (`93–97 %` hit VRAM, `0 %` spill)**.
+  - `Muse-Glimmer-1.5-30B-STQ-3.00bpw-Attn3.50.basalt` (`13.86 GiB` en disco, `12.2 GiB` cargados en VRAM con DFlash 2 + Visión en RAM): **100 % residente en VRAM de 16 GB sin spill**.
   - Modelos gigantes como `DeepSeek-V4.1-Flash-1214-UD-IQ1_M.basalt` (`242.1 GiB` en disco, `~125–132 GiB` residentes sin Engram): **desbordan masivamente a disco (SSD)** en 64 GB RAM + 16 GB VRAM.
+
+---
+
+## 4. Benchmark Formal `Muse-Glimmer-1.5-30B-STQ-3.00bpw-Attn3.50.basalt` (Basalt `main` @ `6abc13f`, 2026-12-21)
+
+Compilado desde `jesdga95/basalt` `main` (incluyendo PR `#3637` STQ denso) mediante `scripts/build_basalt_source.ps1` (`MSVC 19.44 + Ninja + CUDA 13.5.79`, `sm_120`, instalado en `C:\basalt\basalt-v0.10.1-dev-6abc13f-windows-x64`).
+
+Comando ejecutado con GPU libre (`--seed 42`):
+
+```powershell
+& "C:\basalt\basalt-v0.10.1-dev-6abc13f-windows-x64\bin\basalt-bench.exe" `
+  --model "C:\models\basalt\Muse-Glimmer-1.5-30B-STQ-3.00bpw-Attn3.50.basalt" `
+  --kv int8 --spec 16 --vram-reserve-mib 400 --seed 42
+```
+
+- **Carga de pesos:** `12.2 / 12.2 GiB` en **`2 s`** · motor listo en **`3 s`** (vs. `31.6 s` en ExLlamaV3/TabbyAPI).
+
+| Prueba (`basalt-bench`, RTX 5070 Ti 300 W) | Tokens | Velocidad | Aceptación DFlash 2 | Draft len | Comparativa vs. ExLlamaV3 `3.0bpw` |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| **`pp16384`** (prefill 16K) | `16,546` | **`2,583 tok/s`** | — | — | `2,400 tok/s` en ExLlamaV3 |
+| **`tg conv`** (conversación / código) | `1,200` | **`169.8 tok/s`** | `21.8 %` | `14.88` | `76–125 tok/s` en ExLlamaV3 (`+35%` a `+123%`) |
+| **`tg struct`** (código / JSON repetitivo) | `6,160` | **`593.9 tok/s`** | `97.4 %` | `14.91` | Hasta `180.5 tok/s` en ExLlamaV3 (`~3.3×`) |
+| **`tg prose`** (prosa creativa) | `770` | **`115.6 tok/s`** | `12.7 %` | `14.81` | — |

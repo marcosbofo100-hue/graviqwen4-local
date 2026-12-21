@@ -137,7 +137,8 @@ async def collect_telemetry(
     gb = 1024**3
     vram_used, vram_free, vram_total = gpu_mem
     details = health.get("details") if isinstance(health.get("details"), dict) else {}
-    is_basalt = str(details.get("service") or "").lower() == "basalt"
+    service_name = str(details.get("service") or "").lower()
+    is_basalt = service_name == "basalt"
     load_obj = details.get("load") if isinstance(details.get("load"), dict) else {}
     llm_loading = bool(details.get("loading", False)) or bool(load_obj)
     raw_pct = load_obj.get("percent")
@@ -187,8 +188,15 @@ async def collect_telemetry(
     model_path = settings.profile.get("model_path")
     model_label = Path(model_path).stem if isinstance(model_path, str) and model_path else None
     prev_engine = getattr(gpu_yield, "previous_engine", None) if gpu_yield is not None else None
-    engine_id = "basalt" if prev_engine == "basalt" else "llama.cpp"
-    engine_label = "Basalt" if prev_engine == "basalt" else "llama-server"
+    if prev_engine == "basalt":
+        engine_id, engine_label = "basalt", "Basalt"
+    else:
+        engine_id, engine_label = "llama.cpp", "llama-server"
+    llama_has_vision = (
+        bool(details["images"])
+        if "images" in details
+        else (bool(settings.profile.get("mmproj_path")) and bool(settings.profile.get("enable_vision", True)))
+    )
     return TelemetryOut(
         llama_server_online=bool(health["online"]),
         llama_is_processing=bool(slots.get("is_processing", False)),
@@ -196,7 +204,7 @@ async def collect_telemetry(
         llm_engine=engine_id,
         llm_engine_label=engine_label,
         active_model_label=model_label,
-        vision_mode="on" if settings.profile.get("mmproj_path") else "off",
+        vision_mode="on" if llama_has_vision else "off",
         drafter="MTP" if settings.profile.get("mtp_enabled") else None,
         vram_used_mib=vram_used,
         vram_free_mib=vram_free,

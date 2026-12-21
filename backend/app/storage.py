@@ -267,6 +267,11 @@ class Storage:
                 ).fetchall()
             return [self._decode_project(r) for r in rows]
 
+    def get_project(self, project_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+            return self._decode_project(row) if row else None
+
     def delete_project(self, project_id: str) -> bool:
         """Quita un proyecto de la lista (nunca el scratch).
 

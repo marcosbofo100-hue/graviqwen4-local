@@ -11,11 +11,13 @@ export interface ComposerTrigger {
 }
 
 export const SLASH_COMMANDS: SlashCommandItem[] = [
-  { command: '/ejecutar', description: 'Cambiar a modo Ejecutar (edicion directa)' },
+  { command: '/ejecutar', description: 'Cambiar a modo Ejecutar (edición directa)' },
   { command: '/orquestador', description: 'Cambiar a modo Orquestador (subagentes)' },
   { command: '/plan', description: 'Cambiar a modo Plan (solo lectura)' },
-  { command: '/nuevo', description: 'Iniciar nueva conversacion' },
-  { command: '/modelos', description: 'Abrir gestor de modelos GGUF locales' },
+  { command: '/revisar', description: 'Auditar cambios recientes y detectar errores' },
+  { command: '/pruebas', description: 'Ejecutar tests y verificación del proyecto' },
+  { command: '/modelos', description: 'Abrir gestor de motores y modelos locales' },
+  { command: '/nuevo', description: 'Iniciar nueva conversación' },
   { command: '/limpiar', description: 'Limpiar el borrador actual' },
 ];
 

@@ -714,6 +714,10 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                 est_tokens = 0
                 req_max_tokens = self.settings.max_output_tokens
                 if effective_ctx_size >= 2048:
+                    if effective_ctx_size <= 24576:
+                        req_max_tokens = min(req_max_tokens, 4096)
+                    elif effective_ctx_size <= 36864:
+                        req_max_tokens = min(req_max_tokens, 6144)
                     est_tokens = self._estimate_session_prompt_tokens(
                         history=history,
                         llm_messages=llm_messages,
@@ -751,7 +755,7 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                                 }
                             )
 
-                    preflight_limit = min(int(0.88 * effective_ctx_size), effective_ctx_size - 2048)
+                    preflight_limit = min(int(0.85 * effective_ctx_size), effective_ctx_size - 2048)
                     if est_tokens >= preflight_limit:
                         prev_rowid = int(session.get("compacted_before_rowid") or 0)
                         session = await self._maybe_compact(
@@ -796,7 +800,8 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                             est_tokens = _estimate_payload_tokens(llm_messages, active_tools)
 
                     if est_tokens > 0:
-                        available_out = max(512, effective_ctx_size - est_tokens - 128)
+                        safe_prompt_est = int(est_tokens * 1.15) + 512
+                        available_out = max(512, effective_ctx_size - safe_prompt_est)
                         req_max_tokens = min(req_max_tokens, available_out)
 
                 if turn_base_effort is None:
@@ -891,7 +896,21 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                         "esperando su confirmacion antes de modificar nada.]"
                     )
                 elif req.mode in ("execute", "orchestrator"):
-                    if consecutive_read_iters >= 14:
+                    if consecutive_read_iters >= 20:
+                        filtered = [
+                            t
+                            for t in active_tools
+                            if t.get("function", {}).get("name") not in _DISCOVERY_TOOLS
+                        ]
+                        if filtered:
+                            iter_tools = filtered
+                        extra_ephemeral_notes.append(
+                            f"[FRENO ESTRICTO DE LECTURA ACTIVO: llevas {consecutive_read_iters} iteraciones ({consecutive_read_calls} llamadas) "
+                            "seguidas solo leyendo sin actuar. Las herramientas de lectura quedan pausadas temporalmente en este paso: "
+                            "aplica ahora tus ediciones (`edit_file`/`write_file`), ejecuta verificacion (`run_command`), delega, pregunta con `ask_question`, "
+                            "o entrega ya tu respuesta final.]"
+                        )
+                    elif consecutive_read_iters >= 14:
                         filtered = [
                             t
                             for t in active_tools

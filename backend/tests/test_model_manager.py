@@ -76,3 +76,4 @@ def test_curated_catalog_shape():
     for entry in CURATED_HF_CATALOG:
         assert set(entry.keys()) >= {"repo", "name", "description"}
         assert "/" in entry["repo"]  # formato owner/repo de HF
+

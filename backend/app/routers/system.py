@@ -94,9 +94,15 @@ def register(app: FastAPI, st: AppState) -> None:
         cur_profile = load_llama_profile(profile_path) if profile_path.exists() else app.state.settings.profile
         health = await llama.health()
         details = health.get("details") if isinstance(health.get("details"), dict) else {}
-        is_basalt = bool(health.get("online")) and str(details.get("service") or "").lower() == "basalt"
-        active_engine = "basalt" if is_basalt else "llama.cpp"
-        active_engine_model = str(details.get("model") or "") if is_basalt else None
+        svc = str(details.get("service") or "").lower()
+        is_online = bool(health.get("online"))
+        is_basalt = is_online and svc == "basalt"
+        if is_basalt:
+            active_engine = "basalt"
+            active_engine_model = str(details.get("model") or "") or None
+        else:
+            active_engine = "llama.cpp"
+            active_engine_model = None
         local_gguf = discover_local_models(cfg.models_dir, cur_profile)
         if is_basalt:
             for item in local_gguf:
@@ -108,7 +114,7 @@ def register(app: FastAPI, st: AppState) -> None:
             "basalt_packs": discover_basalt_packs(
                 cfg.models_dir,
                 is_basalt_running=is_basalt,
-                active_model_name=active_engine_model,
+                active_model_name=active_engine_model if is_basalt else None,
             ),
             "active_engine": active_engine,
             "active_engine_model": active_engine_model,

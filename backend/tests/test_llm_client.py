@@ -137,3 +137,4 @@ def test_runtime_ctx_size_caching_and_observe():
     assert second == 131072
     assert third == 98304
     assert calls == 1  # segunda y tercera lectura vienen de cache sin golpear /health
+

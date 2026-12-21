@@ -111,8 +111,8 @@ Permite lanzar **cualquier otro proyecto de IA local** (ComfyUI, PyTorch, Diffus
 
 ### 7. Modo Cliente Remoto (otra PC sin GPU) y Servidor LAN
 Permite ejecutar el LLM únicamente en tu PC principal (con GPU) y trabajar de forma nativa sobre las carpetas, terminal y `git` de otra laptop o PC **sin GPU ni modelos de 34 GB**:
-- **En la PC principal (servidor):** ejecuta **`Lanzar_Servidor_Basalt_LAN.bat`**. Genera automáticamente una API Key en `config/basalt_api_key.txt` (ignorada por Git), expone Basalt en `0.0.0.0:8080` con `--api-key-file` y `--max-running 2`, e imprime la URL remota y la clave.
-- **En la laptop remota (cliente):** clona el repo y ejecuta **`Lanzar_Cliente_Remoto.bat`** (o elige **`[3] Cliente remoto`** en `Lanzar_Qwen4_Local.bat`). Crea `backend\.venv` automáticamente si no existe, guarda la URL/clave en `config/remote_client.json` (ignorado por Git; pasa `-Reconfigure` para cambiarla) y arranca solo **Backend + Frontend** (sin LLM local, sin Broker, sin precargar Whisper y con *Auto-Yield* deshabilitado).
+- **En la PC principal (servidor):** ejecuta **`Lanzar_Qwen4_Local.bat`** y pulsa **`L`** en el menú inicial (o dentro del panel) para activar el modo **Servidor LAN** sobre cualquier motor local (**Basalt Qwen 4**, **Basalt Muse 1.5** o **llama.cpp**), o arranca directo con `Lanzar_Qwen4_Local.bat Qwen4 LAN` / `Lanzar_Qwen4_Local.bat Muse LAN`. Genera automáticamente una API Key en `config/basalt_api_key.txt` (ignorada por Git) y expone el motor elegido en `0.0.0.0:8080`.
+- **En la laptop remota (cliente):** clona el repo y ejecuta **`Lanzar_Cliente_Remoto.bat`** (o elige **`[4] Cliente remoto`** en `Lanzar_Qwen4_Local.bat`). Crea `backend\.venv` automáticamente si no existe, guarda la URL/clave en `config/remote_client.json` (ignorado por Git; pasa `-Reconfigure` para cambiarla) y arranca solo **Backend + Frontend** (sin LLM local, sin Broker, sin precargar Whisper y con *Auto-Yield* deshabilitado).
 - **Acceso fuera de casa:** instala **Tailscale** en ambos equipos y usa la IP privada `100.x.y.z` sin abrir puertos en tu router. Para red local, abre el puerto `8080` si Windows Firewall lo bloquea:
   ```powershell
   New-NetFirewallRule -DisplayName 'Basalt LLM 8080' -Direction Inbound -Protocol TCP -LocalPort 8080 -Action Allow
@@ -150,10 +150,10 @@ Este script automatiza la instalación de `ripgrep` (`winget`), la descarga de `
 ```
 
 ### 3. Arranque en 1 clic (`Lanzar_Qwen4_Local.bat`)
-Haz doble clic en [Lanzar_Qwen4_Local.bat](Lanzar_Qwen4_Local.bat). El **Panel de Supervisión** te pregunta qué motor LLM quieres usar (con sugerencia automática según tu GPU) y lanza los 4 servicios (`LLM`, `Backend`, `Frontend` y `Broker`) en una sola ventana con pestañas conmutables (`1/2/3/4`):
-- **Selector de motor inicial:** pulsa `1` para **Basalt** (RTX 50 / Blackwell), `2` para **llama.cpp** (cualquier GPU/CPU) o `3` para **Cliente remoto** (sin GPU local); `Enter` acepta el recomendado. También puedes saltarte el menú: `Lanzar_Qwen4_Local.bat Basalt`, `Lanzar_Qwen4_Local.bat Llama`.
-- **Otros lanzadores directos:** `Lanzar_Servidor_Basalt_LAN.bat` (expone Basalt en la red con API Key) y `Lanzar_Cliente_Remoto.bat` (conecta otra PC ligera a tu servidor Basalt).
-- **Tecla `E` en el Panel:** cambia en caliente entre Basalt y llama.cpp sin reiniciar backend ni frontend.
+Haz doble clic en [Lanzar_Qwen4_Local.bat](Lanzar_Qwen4_Local.bat). El **Panel de Supervisión** unificado te permite elegir motor y modo de red antes de arrancar los 4 servicios (`LLM`, `Backend`, `Frontend` y `Broker`) en una sola ventana con pestañas conmutables (`1/2/3/4`):
+- **Selector inicial claro y unificado:** pulsa `1` para **Qwen 4** (*Recomendado: veloz y con gran memoria*), `2` para **Muse Glimmer 1.5** (*Creativo y con muy buena redacción*), `3` para **Modo Compatible** (*llama.cpp / GGUF*), `4` para **Conectar a otra PC** (*Cliente remoto*), **`V`** para activar/desactivar **leer imágenes** (activado por defecto) o **`L`** para activar/desactivar **red local (`0.0.0.0:8080` + API Key)**; `Enter` acepta el recomendado.
+- **Arranque directo por argumento:** `Lanzar_Qwen4_Local.bat Qwen4` (o `Basalt`), `Lanzar_Qwen4_Local.bat Muse`, `Lanzar_Qwen4_Local.bat Llama`, añadiendo `LAN` al final si quieres exponer el motor en red (p. ej. `Lanzar_Qwen4_Local.bat Qwen4 LAN` o `Lanzar_Qwen4_Local.bat Muse LAN`). Para laptops secundarias sin GPU sigue disponible `Lanzar_Cliente_Remoto.bat`.
+- **Teclas `E`, `V` y `L` en el Panel:** `E` cambia en caliente entre los motores/modelos locales instalados (`Basalt Qwen4 → Basalt Muse 1.5 → llama.cpp`); `V` alterna imágenes ON/OFF (en Muse 1.5, apagar visión libera VRAM para ampliar el contexto a 48K–64K); `L` activa o desactiva el modo Servidor LAN en caliente.
 - `scripts/start_llama.ps1` autodetecta el mejor `.gguf` disponible en `C:\models` si la ruta de `config/llama_profile.json` no existe en tu máquina.
 - `scripts/start_frontend.ps1` instala `node_modules` automáticamente si faltan antes de iniciar Vite.
 - `scripts/start_backend.ps1` limpia instancias previas colgadas en el puerto `8000` y levanta FastAPI + WebSockets con `uv run`.
@@ -180,6 +180,7 @@ Con Basalt activo, la UI lo detecta automáticamente: la barra de telemetría mu
   ```powershell
   powershell -ExecutionPolicy Bypass -File .\scripts\enable_large_pages.ps1
   ```
+- **Compilar Basalt desde `main` (opcional, para nuevos modelos/STQ antes del release):** consulta [docs/COMPILAR_BASALT_WINDOWS.md](docs/COMPILAR_BASALT_WINDOWS.md) o ejecuta `powershell -ExecutionPolicy Bypass -File .\scripts\build_basalt_source.ps1`.
 
 ---
 
@@ -208,10 +209,9 @@ Push-Location .\frontend; npx tsc --noEmit; if ($LASTEXITCODE -eq 0) { npm run b
 ├── config/                       # llama_profile.json (los secretos remote_client.json y basalt_api_key.txt están en .gitignore)
 ├── frontend/                     # Interfaz IDE en React 18 + Vite + TypeScript + xterm.js
 ├── memoria/                      # Diario técnico persistente del proyecto (AGENTS.md + diarios por ámbito)
-├── scripts/                      # Aprovisionamiento CUDA/GGUF, lanzadores Basalt/Remoto, Large Pages y SupervisorUI
-├── Lanzar_Qwen4_Local.bat        # Arranque en 1 clic (Panel de Supervisión + navegador)
-├── Lanzar_Servidor_Basalt_LAN.bat# Arranque como servidor Basalt en red (0.0.0.0:8080 + API Key)
-├── Lanzar_Cliente_Remoto.bat     # Arranque ligero en otra PC sin GPU conectada al servidor Basalt
+├── scripts/                      # Aprovisionamiento CUDA/GGUF, lanzadores Basalt/llama.cpp/Remoto, compilación Basalt y SupervisorUI
+├── Lanzar_Qwen4_Local.bat        # Lanzador unificado en 1 clic (Qwen 4 / Muse 1.5 / llama.cpp + visión + LAN)
+├── Lanzar_Cliente_Remoto.bat     # Arranque ligero en otra PC sin GPU conectada al servidor LLM en LAN/Tailscale
 └── LICENSE                       # Licencia MIT
 ```
 

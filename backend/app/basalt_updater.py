@@ -66,6 +66,9 @@ class BasaltUpdateJob:
         }
 
 
+from .updates_radar import parse_version_tuple
+
+
 def _find_installed_dir(repo_root: Path) -> Path | None:
     """Localiza la carpeta de instalacion activa (misma logica que start_basalt.ps1)."""
     import os
@@ -78,7 +81,11 @@ def _find_installed_dir(repo_root: Path) -> Path | None:
         if base.is_dir():
             candidates.append(base)
             try:
-                for sub in sorted(base.iterdir(), key=lambda p: p.name, reverse=True):
+                for sub in sorted(
+                    base.iterdir(),
+                    key=lambda p: (parse_version_tuple(p.name) or (-1, -1, -1), p.name),
+                    reverse=True,
+                ):
                     if sub.is_dir():
                         candidates.append(sub)
             except OSError:

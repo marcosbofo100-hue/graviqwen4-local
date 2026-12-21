@@ -269,7 +269,9 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                 "(3 a 8 pasos cortos). Cada nueva peticion del usuario empieza un checklist NUEVO desde cero "
                 "(NUNCA incluyas ni arrastres pasos 'done' de peticiones o turnos anteriores). "
                 "Llamalo al inicio del turno en paralelo con tus primeras herramientas y CADA VEZ que cambies "
-                "de etapa dentro de ese mismo turno, conservando sus titulos hasta marcar todo 'done'."
+                "de etapa dentro de ese mismo turno, conservando sus titulos hasta marcar todo 'done'. "
+                "Cuando marques un paso como 'done', incluye 1-2 frases breves de avance para el usuario; "
+                "en el resto de llamadas intermedias (sin completar paso), llama a las herramientas en silencio sin narrar cada paso."
             ),
             "parameters": {
                 "type": "object",

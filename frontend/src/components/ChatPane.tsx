@@ -38,6 +38,7 @@ import type {
   Attachment,
   BasaltPackInfo,
   CommandApproval,
+  CommandPolicy,
   DecisionType,
   DictationLanguage,
   DiffProposal,
@@ -71,6 +72,9 @@ interface ChatPaneProps {
   lastVerificationSummary?: TurnVerificationSummary | null;
   qualityProfile?: QualityProfile;
   onChangeQualityProfile?: (profile: QualityProfile) => void;
+  commandPolicy?: CommandPolicy;
+  onChangeCommandPolicy?: (policy: CommandPolicy) => void;
+  projectName?: string | null;
   mode: AgentMode;
   onChangeMode: (mode: AgentMode) => void;
   messages: Message[];
@@ -107,6 +111,7 @@ interface ChatPaneProps {
   llmEngine?: string;
   activeModelLabel?: string | null;
   llmBaseUrl?: string | null;
+  visionMode?: string | null;
   activatingModelPath: string | null;
   onActivateModel: (modelPath: string) => Promise<void>;
   onOpenModelManager: () => void;
@@ -581,6 +586,20 @@ function formatActiveAction(
   }
 }
 
+function formatRelativeTime(iso?: string | null): string {
+  if (!iso) return '';
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return '';
+  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diffSec < 45) return 'ahora';
+  const mins = Math.floor(diffSec / 60);
+  if (mins < 60) return `hace ${mins} min`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return `hace ${hours} h`;
+  const days = Math.floor(hours / 24);
+  return `hace ${days} d`;
+}
+
 function extractBlockTaskSteps(stepMessages: Message[], liveTools: LiveToolEvent[]): TaskStepItem[] {
   let latest: TaskStepItem[] = [];
   for (const m of stepMessages) {
@@ -601,6 +620,47 @@ function extractBlockTaskSteps(stepMessages: Message[], liveTools: LiveToolEvent
     }
   }
   return latest;
+}
+
+/**
+ * Estilo Antigravity: solo promueve al flujo principal del chat notas breves de avance
+ * emitidas en el momento exacto en que `update_steps` marca al menos un paso nuevo como `done`.
+ * Toda la narracion intermedia de herramientas (`read_file`, `grep_search`, `write_file`, etc.)
+ * permanece recogida dentro del cajon colapsable "Trabajando ... >".
+ */
+function extractMilestoneProgressNotes(stepMessages: Message[]): Message[] {
+  const milestones: Message[] = [];
+  let prevDoneCount = 0;
+  let lastText = '';
+
+  for (const sm of stepMessages) {
+    const tcs = sm.tool_calls ?? [];
+    let nextDoneCount = prevDoneCount;
+    let hasUpdateSteps = false;
+
+    for (const tc of tcs) {
+      if (tc.function.name !== 'update_steps') continue;
+      hasUpdateSteps = true;
+      try {
+        const parsed = JSON.parse(tc.function.arguments) as { steps?: TaskStepItem[] };
+        if (Array.isArray(parsed.steps)) {
+          nextDoneCount = parsed.steps.filter((st) => st.status === 'done').length;
+        }
+      } catch {
+        // Ignorar JSON incompleto
+      }
+    }
+
+    const text = (sm.content ?? '').trim();
+    if (hasUpdateSteps && nextDoneCount > prevDoneCount && text && text !== lastText) {
+      milestones.push(sm);
+      lastText = text;
+    }
+    if (hasUpdateSteps) {
+      prevDoneCount = nextDoneCount;
+    }
+  }
+  return milestones;
 }
 
 const TaskChecklistCard = memo(function TaskChecklistCard({
@@ -791,7 +851,7 @@ const TaskStepsCard = memo(function TaskStepsCard({
             <ChevronRight size={13} style={{ flexShrink: 0, color: 'var(--text-muted)' }} />
           )
         )}
-        {!isRunning && checklistCounter && (
+        {checklistCounter && (
           <>
             <span className="task-steps-meta-dot" aria-hidden="true">·</span>
             <span className="task-steps-progress-pill">{checklistCounter}</span>
@@ -805,14 +865,15 @@ const TaskStepsCard = memo(function TaskStepsCard({
           <div className="task-steps-body">
             {stepMessages.map((sm) => {
               const visibleCalls = (sm.tool_calls ?? []).filter((tc) => tc.function.name !== 'update_steps');
-              if (!sm.reasoning_content && !(sm.content && visibleCalls.length > 0) && visibleCalls.length === 0) {
+              const noteText = (sm.content ?? '').trim();
+              if (!sm.reasoning_content && !(noteText && visibleCalls.length > 0) && visibleCalls.length === 0) {
                 return null;
               }
               return (
                 <div key={sm.id} className="task-step-item">
                   {sm.reasoning_content && <ThinkingBlock text={sm.reasoning_content} />}
-                  {sm.content && visibleCalls.length > 0 && (
-                    <div className="task-step-note">{sm.content}</div>
+                  {noteText && visibleCalls.length > 0 && (
+                    <div className="step-thought-text">{noteText}</div>
                   )}
                   {visibleCalls.map((tc) => (
                     <ToolCallCard
@@ -896,6 +957,9 @@ export const ChatPane = memo(function ChatPane({
   lastVerificationSummary = null,
   qualityProfile = 'max_quality',
   onChangeQualityProfile,
+  commandPolicy = 'smart',
+  onChangeCommandPolicy,
+  projectName = null,
   mode,
   onChangeMode,
   messages,
@@ -929,6 +993,7 @@ export const ChatPane = memo(function ChatPane({
   llmEngine = 'llama.cpp',
   activeModelLabel = null,
   llmBaseUrl = null,
+  visionMode = null,
   activatingModelPath,
   onActivateModel,
   onOpenModelManager,
@@ -1115,10 +1180,16 @@ export const ChatPane = memo(function ChatPane({
     setCopiedMsgId(null);
   }, [projectId, sessionId]);
 
+  const visionSupported = visionMode !== 'off';
+
   async function handleDrop(e: React.DragEvent<HTMLElement>) {
     e.preventDefault();
     setDragging(false);
     if (!hasProject) return;
+    if (!visionSupported) {
+      onReportError('El modelo actual arrancó sin visión. Pulsa V en el Panel de Servicios para adjuntar imágenes o archivos visuales.');
+      return;
+    }
     const dropped = Array.from(e.dataTransfer.files);
     const supported = dropped.filter(isSupportedChatFile);
     const rejected = dropped.filter((f) => !isSupportedChatFile(f));
@@ -1213,9 +1284,15 @@ export const ChatPane = memo(function ChatPane({
       {dragging && (
         <div className="drop-overlay">
           <UploadCloud size={34} />
-          <strong>Suelta imagenes, videos o PDFs para analizarlos con Qwen4</strong>
+          <strong>
+            {visionSupported
+              ? 'Suelta imágenes, videos o PDFs para analizarlos'
+              : 'Visión desactivada en el modelo actual'}
+          </strong>
           <span style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>
-            Las capturas se optimizan y los PDFs extraen texto + paginas clave
+            {visionSupported
+              ? 'Las capturas se optimizan y los PDFs extraen texto y páginas clave'
+              : 'Pulsa V en el Panel de Servicios para activar imágenes y archivos visuales'}
           </span>
         </div>
       )}
@@ -1532,15 +1609,11 @@ export const ChatPane = memo(function ChatPane({
                       <div className="msg-assistant">
                         {!isActiveBlock && !showStepsCard && finalMsg?.usage?.timings?.predicted_per_second != null && (
                           <div className="msg-header">
-                            <span>Qwen4-35B-A3B</span>
+                            <span>{activeModelLabel || 'Modelo local'}</span>
                             <span style={{ fontFamily: 'var(--font-mono)' }}>
                               {finalMsg.usage.timings.predicted_per_second.toFixed(1)} tok/s
                             </span>
                           </div>
-                        )}
-
-                        {blockChecklist.length > 0 && (
-                          <TaskChecklistCard steps={blockChecklist} isActive={isActiveBlock} />
                         )}
 
                         {showStepsCard && (
@@ -1562,6 +1635,16 @@ export const ChatPane = memo(function ChatPane({
                             onOpenPreviewGallery={onOpenPreviewGallery}
                           />
                         )}
+
+                        {blockChecklist.length > 0 && (
+                          <TaskChecklistCard steps={blockChecklist} isActive={isActiveBlock} />
+                        )}
+
+                        {extractMilestoneProgressNotes(stepMsgsForCard).map((sm) => (
+                          <div key={`prog-${sm.id}`} className="markdown-body turn-progress-note">
+                            <MarkdownView content={sm.content ?? ''} onOpenFile={onOpenFile} />
+                          </div>
+                        ))}
 
                         {(() => {
                           if (!onOpenPreviewGallery) return null;
@@ -1650,10 +1733,23 @@ export const ChatPane = memo(function ChatPane({
                                 ) : (
                                   <Copy size={13} />
                                 )}
-                                <span>
-                                  {copiedMsgId === finalMsg.id ? 'Copiado' : 'Copiar'}
-                                </span>
                               </button>
+                              {!isRunning && blk.userMsg?.content && (
+                                <button
+                                  type="button"
+                                  className="msg-footer-btn"
+                                  onClick={() => onSendMessage(blk.userMsg?.content ?? '')}
+                                  title="Reintentar esta petición"
+                                  aria-label="Reintentar esta petición"
+                                >
+                                  <RotateCcw size={12} />
+                                </button>
+                              )}
+                              {finalMsg.created_at && (
+                                <span className="msg-footer-time" title={new Date(finalMsg.created_at).toLocaleString()}>
+                                  {formatRelativeTime(finalMsg.created_at)}
+                                </span>
+                              )}
                               {finalMsg.usage?.timings?.predicted_per_second != null && (
                                 <span className="msg-footer-meta">
                                   {finalMsg.usage.timings.predicted_per_second.toFixed(1)} tok/s
@@ -1705,7 +1801,25 @@ export const ChatPane = memo(function ChatPane({
                   {blockDiffs.length > 0 && (
                     <div className="msg-row">
                       <div className="turn-summary-stack">
-                        <TaskSummaryCard files={blockDiffs} onFileClick={onDiffFileClick} />
+                        <TaskSummaryCard
+                          files={blockDiffs}
+                          onFileClick={onDiffFileClick}
+                          onReviewAll={
+                            onDiffFileClick
+                              ? () => {
+                                  const firstUnreviewed = blockDiffs.find(
+                                    (d) => d.status === 'approved' && d.review_status === 'unreviewed',
+                                  );
+                                  if (firstUnreviewed) {
+                                    onDiffFileClick(firstUnreviewed);
+                                  } else {
+                                    const firstApproved = blockDiffs.find((d) => d.status === 'approved');
+                                    if (firstApproved) onDiffFileClick(firstApproved);
+                                  }
+                                }
+                              : undefined
+                          }
+                        />
                         {isLatestBlock &&
                           !isRunning &&
                           onRevertLastTurn &&
@@ -1723,6 +1837,30 @@ export const ChatPane = memo(function ChatPane({
                       </div>
                     </div>
                   )}
+
+                  {isActiveBlock && (() => {
+                    const runningToolsCount = liveTools.filter(
+                      (lt) => lt.status === 'running' && lt.name !== 'update_steps',
+                    ).length;
+                    const activeSub = subagentStatus ? 1 : 0;
+                    const totalRunning = runningToolsCount + activeSub;
+                    if (totalRunning === 0) return null;
+                    const activeLabel =
+                      activeSub > 0 && subagentStatus
+                        ? `Subagente ${subagentStatus.role}`
+                        : liveTools.find((lt) => lt.status === 'running' && lt.name !== 'update_steps')?.name ?? '';
+                    return (
+                      <div className="msg-row">
+                        <div className="turn-running-tasks" role="status" aria-live="polite">
+                          <span className="pulse-dot" />
+                          <span>
+                            {totalRunning} {totalRunning === 1 ? 'tarea en ejecución' : 'tareas en ejecución'}
+                            {activeLabel ? ` · ${activeLabel}` : ''}
+                          </span>
+                        </div>
+                      </div>
+                    );
+                  })()}
 
                   {showInterruptCard && (
                     <div className="msg-row">
@@ -1858,11 +1996,15 @@ export const ChatPane = memo(function ChatPane({
         onChangeReasoningEffort={onChangeReasoningEffort}
         qualityProfile={qualityProfile}
         onChangeQualityProfile={onChangeQualityProfile}
+        commandPolicy={commandPolicy}
+        onChangeCommandPolicy={onChangeCommandPolicy}
+        projectName={projectName}
         localModels={localModels}
         basaltPacks={basaltPacks}
         llmEngine={llmEngine}
         activeModelLabel={activeModelLabel}
         llmBaseUrl={llmBaseUrl}
+        visionMode={visionMode}
         activatingModelPath={activatingModelPath}
         onActivateModel={onActivateModel}
         onOpenModelManager={onOpenModelManager}

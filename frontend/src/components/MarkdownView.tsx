@@ -1,7 +1,8 @@
 import { memo, useMemo, useState, type ReactNode } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { Check, Copy, FileCode2 } from 'lucide-react';
+import { Check, Copy } from 'lucide-react';
+import { FileTypeIcon } from './FileTypeIcon';
 
 const KNOWN_FILE_EXTS = new Set([
   'py',
@@ -192,6 +193,12 @@ interface MarkdownViewProps {
   onOpenFile?: (path: string, line?: number) => void;
 }
 
+function formatFileChipLabel(path: string, line?: number): string {
+  const parts = path.split(/[\\/]/);
+  const base = parts[parts.length - 1] || path;
+  return line ? `${base}:${line}` : base;
+}
+
 // Fase 1: memoizado para evitar re-renders costosos de ReactMarkdown.
 export const MarkdownView = memo(function MarkdownView({ content, onOpenFile }: MarkdownViewProps) {
   const components = useMemo(
@@ -208,6 +215,7 @@ export const MarkdownView = memo(function MarkdownView({ content, onOpenFile }: 
         if (!isBlock && !text.includes('\n') && onOpenFile) {
           const ref = parseFileReference(text);
           if (ref) {
+            const chipLabel = formatFileChipLabel(ref.path, ref.line);
             return (
               <button
                 type="button"
@@ -215,8 +223,8 @@ export const MarkdownView = memo(function MarkdownView({ content, onOpenFile }: 
                 onClick={() => onOpenFile(ref.path, ref.line)}
                 title={`Abrir ${ref.path}${ref.line ? ` (L${ref.line})` : ''}`}
               >
-                <FileCode2 size={11} />
-                <span>{text}</span>
+                <FileTypeIcon name={ref.path} size={13} />
+                <span>{chipLabel}</span>
               </button>
             );
           }
@@ -240,6 +248,12 @@ export const MarkdownView = memo(function MarkdownView({ content, onOpenFile }: 
             // Mantener cadena original si contiene % suelto
           }
           const ref = parseFileReference(cleanHref) ?? { path: cleanHref };
+          const rawLabel = extractText(children).trim();
+          const showBase =
+            !rawLabel ||
+            rawLabel.includes('/') ||
+            rawLabel.includes('\\');
+          const displayLabel = showBase ? formatFileChipLabel(ref.path, ref.line) : children;
           return (
             <button
               type="button"
@@ -247,8 +261,8 @@ export const MarkdownView = memo(function MarkdownView({ content, onOpenFile }: 
               onClick={() => onOpenFile(ref.path, ref.line)}
               title={`Abrir ${ref.path}${ref.line ? ` (L${ref.line})` : ''}`}
             >
-              <FileCode2 size={11} />
-              <span>{children}</span>
+              <FileTypeIcon name={ref.path} size={13} />
+              <span>{displayLabel}</span>
             </button>
           );
         }

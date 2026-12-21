@@ -219,6 +219,8 @@ def discover_basalt_packs(
             continue
         seen.add(key)
         fsize = bpath.stat().st_size
+        if fsize <= 0:
+            continue
         stem = bpath.stem
         qm = BASALT_QUANT_RE.search(stem)
         quant = qm.group(1).upper() if qm else "BASALT"

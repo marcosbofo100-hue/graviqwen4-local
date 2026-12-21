@@ -1,20 +1,27 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
-  ArrowUp,
+  ArrowRight,
+  AtSign,
   Check,
   ChevronDown,
-  Cpu,
+  Compass,
+  ExternalLink,
   Film,
   FileText,
+  FolderOpen,
   Image as ImageIcon,
   Loader2,
+  Lock,
   Mic,
   MicOff,
+  Paperclip,
   Plus,
   Settings2,
   Shield,
   Sparkles,
+  Terminal,
   X,
+  Zap,
 } from 'lucide-react';
 import { api } from '../api';
 import { LocalWavRecorder } from '../utils/audioRecorder';
@@ -23,6 +30,7 @@ import type {
   AgentMode,
   Attachment,
   BasaltPackInfo,
+  CommandPolicy,
   DictationLanguage,
   LocalModelInfo,
   QualityProfile,
@@ -51,11 +59,15 @@ interface ChatComposerProps {
   onChangeReasoningEffort: (effort: ReasoningEffort) => void;
   qualityProfile?: QualityProfile;
   onChangeQualityProfile?: (profile: QualityProfile) => void;
+  commandPolicy?: CommandPolicy;
+  onChangeCommandPolicy?: (policy: CommandPolicy) => void;
+  projectName?: string | null;
   localModels: LocalModelInfo[];
   basaltPacks?: BasaltPackInfo[];
   llmEngine?: string;
   activeModelLabel?: string | null;
   llmBaseUrl?: string | null;
+  visionMode?: string | null;
   activatingModelPath: string | null;
   onActivateModel: (modelPath: string) => Promise<void>;
   onOpenModelManager: () => void;
@@ -80,6 +92,76 @@ interface ChatComposerProps {
   onBeforeSend?: () => void;
 }
 
+const EFFORT_OPTIONS: { value: ReasoningEffort; label: string }[] = [
+  { value: 'auto', label: 'Auto' },
+  { value: 'off', label: 'Off' },
+  { value: 'low', label: 'Low' },
+  { value: 'high', label: 'High' },
+  { value: 'xhigh', label: 'XHigh' },
+];
+
+const MODE_OPTIONS: { value: AgentMode; label: string }[] = [
+  { value: 'execute', label: 'Ejecutar' },
+  { value: 'plan', label: 'Plan' },
+  { value: 'orchestrator', label: 'Orquestador' },
+];
+
+const PERMISSION_OPTIONS: {
+  value: CommandPolicy;
+  label: string;
+  shortLabel: string;
+  description: string;
+  badge?: string;
+}[] = [
+  {
+    value: 'strict',
+    label: 'Pedir revisión',
+    shortLabel: 'Revisión',
+    description: 'Pide confirmación antes de ejecutar comandos.',
+  },
+  {
+    value: 'smart',
+    label: 'Auto',
+    shortLabel: 'Auto',
+    badge: 'Recomendado',
+    description: 'Decide comandos seguros y pregunta en acciones sensibles.',
+  },
+  {
+    value: 'workspace_auto',
+    label: 'Turbo',
+    shortLabel: 'Turbo',
+    description: 'Ejecuta comandos dentro del proyecto sin pausas.',
+  },
+];
+
+function formatShortModelName(raw?: string | null): string {
+  const clean = (raw ?? '').trim().replace(/\.(basalt|gguf)$/i, '');
+  if (!clean) return 'Modelo local';
+  if (/muse[-_ ]?glimmer/i.test(clean)) {
+    const ver = clean.match(/glimmer[-_ ]?(\d+(?:\.\d+)?)/i)?.[1];
+    return ver ? `Muse Glimmer ${ver}` : 'Muse Glimmer';
+  }
+  if (/qwen4[-_ ]?35b/i.test(clean)) return 'Qwen 4 35B';
+  if (/qwen3[-_ ]?14b/i.test(clean)) return 'Qwen 3 14B';
+  if (/qwen3[-_ ]?8b/i.test(clean)) return 'Qwen 3 8B';
+  return clean
+    .replace(/-(?:NVFP4|MXFP8|FP8|STQ-[0-9.]+bpw(?:-Attn[0-9.]+)?|UD-[A-Z0-9_]+|I?Q\d_[A-Z0-9_]+)$/i, '')
+    .replace(/[-_]+/g, ' ')
+    .trim();
+}
+
+function formatDynamicQuant(raw?: string | null, fallbackQuant?: string): string {
+  const src = `${raw ?? ''} ${fallbackQuant ?? ''}`;
+  const stq = src.match(/STQ[-_]?([0-9]+(?:\.[0-9]+)?bpw)/i);
+  if (stq) return `STQ ${stq[1].toLowerCase()}`;
+  if (/NVFP4/i.test(src)) return 'NVFP4';
+  if (/MXFP8/i.test(src)) return 'MXFP8';
+  if (/FP8/i.test(src)) return 'FP8';
+  const gguf = src.match(/(UD-[A-Z0-9_]+|I?Q\d_[A-Z0-9_]+)/i);
+  if (gguf) return gguf[1].toUpperCase();
+  return (fallbackQuant || 'Basalt').toUpperCase();
+}
+
 // Fase 2 (rendimiento): el compositor vive en su propio componente memoizado.
 // Antes, `draft` vivia en ChatPane y CADA tecla re-renderizaba todo el
 // historial de mensajes (bloques, tarjetas de pasos, markdown). Ahora escribir
@@ -99,11 +181,15 @@ export const ChatComposer = memo(function ChatComposer({
   onChangeReasoningEffort,
   qualityProfile = 'max_quality',
   onChangeQualityProfile,
+  commandPolicy = 'smart',
+  onChangeCommandPolicy,
+  projectName = null,
   localModels,
   basaltPacks = [],
   llmEngine = 'llama.cpp',
   activeModelLabel = null,
   llmBaseUrl = null,
+  visionMode = null,
   activatingModelPath,
   onActivateModel,
   onOpenModelManager,
@@ -127,8 +213,8 @@ export const ChatComposer = memo(function ChatComposer({
   const [dictationSec, setDictationSec] = useState(0);
   const [dictationNote, setDictationNote] = useState<string | null>(null);
   const [interimBusy, setInterimBusy] = useState(false);
-  const [modelPopoverOpen, setModelPopoverOpen] = useState(false);
-  const modelPopoverRef = useRef<HTMLDivElement | null>(null);
+  const [activePopover, setActivePopover] = useState<'add' | 'model' | 'permissions' | null>(null);
+  const footerRef = useRef<HTMLDivElement | null>(null);
   const [composerTrigger, setComposerTrigger] = useState<ComposerTrigger | null>(null);
   const [triggerIndex, setTriggerIndex] = useState(0);
   const [projectFiles, setProjectFiles] = useState<string[]>([]);
@@ -142,16 +228,59 @@ export const ChatComposer = memo(function ChatComposer({
   const interimAbortRef = useRef<AbortController | null>(null);
   const dictationActiveRef = useRef(false);
 
+  const visionSupported = visionMode !== 'off';
+  const isBasalt = llmEngine === 'basalt';
+  const activeBasaltPack = basaltPacks.find((p) => p.is_active) ?? null;
+  const activeGgufModel = !isBasalt ? (localModels.find((m) => m.is_active) ?? null) : null;
+  const rawActiveModelName = isBasalt
+    ? (activeModelLabel || activeBasaltPack?.name || 'Qwen4-35B-A3B-NVFP4')
+    : (activeGgufModel?.name ?? activeModelLabel ?? 'Modelo local');
+  const shortModelName = formatShortModelName(rawActiveModelName);
+  const activeQuantLabel = formatDynamicQuant(rawActiveModelName, activeBasaltPack?.quant ?? activeGgufModel?.quant);
+  const effectiveEffortLabel =
+    qualityProfile === 'max_quality' && reasoningEffort === 'auto'
+      ? 'High'
+      : (EFFORT_OPTIONS.find((e) => e.value === reasoningEffort)?.label ?? 'Auto');
+  const activePermOption =
+    PERMISSION_OPTIONS.find((p) => p.value === commandPolicy) ?? PERMISSION_OPTIONS[1];
+  const permPillLabel =
+    mode === 'plan'
+      ? 'Plan'
+      : mode === 'orchestrator'
+        ? `Orq · ${activePermOption.shortLabel}`
+        : activePermOption.shortLabel;
+
   useEffect(() => {
-    if (!modelPopoverOpen) return;
-    const close = (ev: MouseEvent) => {
-      if (modelPopoverRef.current && !modelPopoverRef.current.contains(ev.target as Node)) {
-        setModelPopoverOpen(false);
+    if (!activePopover) return;
+    const onPointerDown = (ev: MouseEvent) => {
+      if (footerRef.current && !footerRef.current.contains(ev.target as Node)) {
+        setActivePopover(null);
       }
     };
-    window.addEventListener('mousedown', close);
-    return () => window.removeEventListener('mousedown', close);
-  }, [modelPopoverOpen]);
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') setActivePopover(null);
+    };
+    window.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [activePopover]);
+
+  function insertPrefixTrigger(char: '@' | '/') {
+    setActivePopover(null);
+    const el = textareaRef.current;
+    const base = draft;
+    const needsSpace = base.length > 0 && !/\s$/.test(base);
+    const next = `${base}${needsSpace ? ' ' : ''}${char}`;
+    setDraft(next);
+    syncTriggerAtCaret(next, next.length);
+    window.requestAnimationFrame(() => {
+      el?.focus();
+      el?.setSelectionRange(next.length, next.length);
+    });
+  }
 
   useEffect(() => {
     if (!insertTextRequest?.text) return;
@@ -384,6 +513,11 @@ export const ChatComposer = memo(function ChatComposer({
     else if (item.command === '/plan') onChangeMode('plan');
     else if (item.command === '/nuevo') onCreateSession();
     else if (item.command === '/modelos') onOpenModelManager();
+    else if (item.command === '/revisar') {
+      setDraft('Revisa los cambios recientes con `git diff`, verifica posibles bugs o regresiones y dime si todo está listo.');
+    } else if (item.command === '/pruebas') {
+      setDraft('Ejecuta las pruebas y verificación de sintaxis/compilación del proyecto y corrige cualquier error.');
+    }
     window.requestAnimationFrame(() => textareaRef.current?.focus());
   }
 
@@ -478,6 +612,10 @@ export const ChatComposer = memo(function ChatComposer({
     }
     if (files.length > 0 && hasProject) {
       e.preventDefault();
+      if (!visionSupported) {
+        onReportError('El modelo actual arrancó sin visión. Pulsa V en el Panel de Servicios para adjuntar imágenes o archivos visuales.');
+        return;
+      }
       await onUploadFiles(files);
     }
   }
@@ -586,20 +724,6 @@ export const ChatComposer = memo(function ChatComposer({
           </div>
         )}
 
-        {isScratchWorkspace && (
-          <div className="composer-scratch-bar">
-            <button
-              type="button"
-              className="composer-scratch-pill"
-              onClick={onOpenProjectModal}
-              title="Abrir una carpeta de proyecto local"
-            >
-              <span>Sin proyecto</span>
-              <ChevronDown size={11} />
-            </button>
-          </div>
-        )}
-
         {dictationState !== 'idle' && (
           <div
             className={`dictation-processing-bar ${dictationState}`}
@@ -646,14 +770,14 @@ export const ChatComposer = memo(function ChatComposer({
                 : !hasProject
                   ? 'Conectando con el espacio de trabajo...'
                   : isScratchWorkspace
-                    ? 'Pregunta lo que quieras (/ comandos, Enter enviar, Ctrl+V captura)...'
-                    : 'Pregunta lo que quieras (@ archivo, / comandos, Enter enviar, Ctrl+V captura)...'
+                    ? 'Pregunta lo que quieras, / para acciones'
+                    : 'Pregunta lo que quieras, @ para mencionar archivos, / para acciones'
           }
           disabled={!hasSession || isRunning || dictationState !== 'idle'}
         />
 
-        <div className="composer-footer">
-          <div className="composer-controls">
+        <div ref={footerRef} className="composer-footer">
+          <div className="composer-footer-left">
             <input
               ref={fileInputRef}
               type="file"
@@ -666,164 +790,325 @@ export const ChatComposer = memo(function ChatComposer({
                 if (files.length > 0) await onUploadFiles(files);
               }}
             />
-            <button
-              type="button"
-              className="composer-icon-btn"
-              onClick={() => fileInputRef.current?.click()}
-              disabled={!hasProject || uploadingMedia || isRunning}
-              title="Adjuntar captura, video o PDF"
-              aria-label="Adjuntar archivo"
-            >
-              <Plus size={15} />
-            </button>
 
-            <select
-              aria-label="Modo del agente"
-              className="composer-pill-select"
-              value={mode}
-              onChange={(e) => onChangeMode(e.target.value as AgentMode)}
-              title="Plan (solo lectura), Ejecutar (edicion directa) o Orquestador (subagentes)"
-            >
-              <option value="execute">Ejecutar</option>
-              <option value="orchestrator">Orquestador</option>
-              <option value="plan">Plan</option>
-            </select>
-
-            <select
-              aria-label="Esfuerzo de razonamiento"
-              className="composer-pill-select"
-              value={reasoningEffort}
-              onChange={(e) => onChangeReasoningEffort(e.target.value as ReasoningEffort)}
-              title="Nivel de pensamiento (Auto elige Low/High por turno cuidando KV-cache)"
-            >
-              <option value="auto">Auto</option>
-              <option value="off">Off</option>
-              <option value="low">Low</option>
-              <option value="high">High</option>
-              <option value="xhigh">XHigh</option>
-            </select>
-
-            {onChangeQualityProfile && (
+            {/* Boton [+] con popover estilo Antigravity ("Agregar contexto") */}
+            <div className="composer-pop-wrap">
               <button
                 type="button"
-                className={`composer-quality-btn ${qualityProfile === 'max_quality' ? 'is-max' : ''}`}
+                className={`composer-icon-btn ${activePopover === 'add' ? 'is-open' : ''}`}
+                onClick={() => setActivePopover((p) => (p === 'add' ? null : 'add'))}
                 disabled={isRunning}
-                onClick={() =>
-                  onChangeQualityProfile(qualityProfile === 'max_quality' ? 'standard' : 'max_quality')
-                }
-                title={
-                  qualityProfile === 'max_quality'
-                    ? 'Perfil Máxima Calidad ACTIVO: razonamiento High, compuerta de verificación estricta y auditoría adversarial automática de diffs. Clic para volver a Estándar.'
-                    : 'Activar perfil Máxima Calidad (High + compuerta de verificación + revisor adversarial automático de diffs)'
-                }
+                title="Agregar contexto (archivos, carpeta, @menciones, /acciones)"
+                aria-label="Agregar contexto"
+                aria-expanded={activePopover === 'add'}
               >
-                <Shield size={11} />
-                <span>{qualityProfile === 'max_quality' ? 'Máx. calidad' : 'Estándar'}</span>
+                <Plus size={15} />
               </button>
-            )}
 
-            <div ref={modelPopoverRef} className="composer-model-wrap">
+              {activePopover === 'add' && (
+                <div className="composer-popover composer-add-popover" role="menu" aria-label="Agregar contexto">
+                  <div className="composer-pop-title">Agregar contexto</div>
+
+                  <button
+                    type="button"
+                    className={`composer-pop-row ${!visionSupported ? 'is-unavailable' : ''}`}
+                    disabled={!hasProject || uploadingMedia || !visionSupported}
+                    title={
+                      visionSupported
+                        ? 'Adjuntar imagen, captura, video o PDF'
+                        : 'No disponible: el modelo actual arrancó sin visión. Pulsa V en el Panel de Servicios para activarla.'
+                    }
+                    onClick={() => {
+                      setActivePopover(null);
+                      fileInputRef.current?.click();
+                    }}
+                  >
+                    <Paperclip size={14} className="composer-pop-row-icon" />
+                    <div className="composer-pop-row-body">
+                      <div className="composer-pop-row-head">
+                        <span>Archivos</span>
+                        {!visionSupported && <span className="composer-pop-badge is-warn">Visión OFF</span>}
+                      </div>
+                      <div className="composer-pop-row-sub">
+                        {visionSupported
+                          ? 'Imágenes, capturas, video o PDF'
+                          : 'Modelo sin visión (pulsa V en el Panel)'}
+                      </div>
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    className="composer-pop-row"
+                    onClick={() => {
+                      setActivePopover(null);
+                      onOpenProjectModal();
+                    }}
+                  >
+                    <FolderOpen size={14} className="composer-pop-row-icon" />
+                    <div className="composer-pop-row-body">
+                      <div className="composer-pop-row-head">
+                        <span>Carpeta</span>
+                        <span className="composer-pop-badge">{projectName || 'Sin proyecto'}</span>
+                      </div>
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    className="composer-pop-row"
+                    disabled={isScratchWorkspace || !hasSession}
+                    title={isScratchWorkspace ? 'Abre una carpeta de proyecto para mencionar archivos' : 'Mencionar archivos del proyecto con @'}
+                    onClick={() => insertPrefixTrigger('@')}
+                  >
+                    <AtSign size={14} className="composer-pop-row-icon" />
+                    <div className="composer-pop-row-body">
+                      <div className="composer-pop-row-head">
+                        <span>Menciones</span>
+                        {isScratchWorkspace && <span className="composer-pop-badge">Abre carpeta</span>}
+                      </div>
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    className="composer-pop-row"
+                    disabled={!hasSession}
+                    onClick={() => insertPrefixTrigger('/')}
+                  >
+                    <Terminal size={14} className="composer-pop-row-icon" />
+                    <div className="composer-pop-row-body">
+                      <div className="composer-pop-row-head">
+                        <span>Acciones</span>
+                        <span className="composer-pop-badge">/</span>
+                      </div>
+                    </div>
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {/* Pildora unificada de Modelo + Razonamiento + Max. calidad */}
+            <div className="composer-pop-wrap">
               <button
                 type="button"
-                className="composer-model-btn"
-                onClick={() => setModelPopoverOpen((v) => !v)}
+                className={`composer-model-btn ${activePopover === 'model' ? 'is-open' : ''}`}
+                onClick={() => setActivePopover((p) => (p === 'model' ? null : 'model'))}
                 disabled={Boolean(activatingModelPath)}
+                aria-expanded={activePopover === 'model'}
                 title={
-                  llmEngine === 'basalt'
-                    ? 'Motor activo: Basalt (NVFP4 + DFlash 2) — Clic para ver detalles o gestionar modelos'
-                    : 'Cambiar o instalar modelo GGUF local'
+                  isBasalt
+                    ? `Basalt · ${rawActiveModelName} (${activeQuantLabel}) · Razonamiento ${effectiveEffortLabel}${qualityProfile === 'max_quality' ? ' · Máx. calidad' : ''}`
+                    : `${rawActiveModelName} · Razonamiento ${effectiveEffortLabel}`
                 }
               >
                 {activatingModelPath ? (
-                  <Loader2 size={12} className="spin" style={{ color: 'var(--accent)' }} />
+                  <Loader2 size={13} className="spin" style={{ color: 'var(--accent)', flexShrink: 0 }} />
                 ) : (
-                  <Cpu size={12} style={{ color: llmEngine === 'basalt' ? 'var(--emerald)' : 'var(--accent)' }} />
+                  <Sparkles
+                    size={13}
+                    style={{ color: isBasalt ? 'var(--emerald)' : 'var(--accent)', flexShrink: 0 }}
+                  />
                 )}
                 <span className="composer-model-label">
-                  {activatingModelPath
-                    ? 'Cargando...'
-                    : llmEngine === 'basalt'
-                      ? `Basalt · ${activeModelLabel || basaltPacks.find((p) => p.is_active)?.name || 'Qwen4-35B-A3B'}`
-                      : (localModels.find((m) => m.is_active)?.name ?? activeModelLabel ?? 'Modelo local')}
+                  {activatingModelPath ? 'Cargando...' : shortModelName}
                 </span>
-                <ChevronDown size={11} />
+                {!activatingModelPath && (
+                  <span className="composer-model-effort">{effectiveEffortLabel}</span>
+                )}
+                {!activatingModelPath && qualityProfile === 'max_quality' && (
+                  <Shield
+                    size={11}
+                    className="composer-model-quality-icon"
+                    aria-label="Máxima calidad activa"
+                  />
+                )}
+                <ChevronDown size={11} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />
               </button>
 
-              {modelPopoverOpen && (
-                <div className="composer-model-popover" role="menu" aria-label="Seleccionar modelo">
-                  {llmEngine === 'basalt' ? (
-                    <>
-                      <div className="composer-model-pop-head">Motor activo: Basalt (Blackwell)</div>
-                      <div style={{ padding: '6px 10px', fontSize: '11.5px', color: 'var(--text-secondary)', lineHeight: 1.4 }}>
-                        <div style={{ fontWeight: 600, color: 'var(--text-primary)' }}>
-                          {basaltPacks.find((p) => p.is_active)?.name ?? activeModelLabel ?? 'Qwen4-35B-A3B-NVFP4'}
-                        </div>
-                        <div style={{ color: 'var(--text-muted)', fontSize: '11px' }}>
-                          NVFP4 · DFlash 2 · Visión dinámica
-                        </div>
-                        {llmBaseUrl && (
-                          <a
-                            href={llmBaseUrl}
-                            target="_blank"
-                            rel="noreferrer"
-                            style={{ display: 'inline-block', marginTop: '4px', fontSize: '11px', color: 'var(--accent)' }}
-                          >
-                            Abrir monitor Basalt ↗
-                          </a>
-                        )}
-                      </div>
-                      <div className="composer-model-pop-head" style={{ borderTop: '1px solid var(--border-subtle)', marginTop: '4px', paddingTop: '6px' }}>
-                        GGUF (requiere llama-server · tecla E)
-                      </div>
-                    </>
-                  ) : (
-                    <div className="composer-model-pop-head">Modelos instalados (llama-server)</div>
-                  )}
-                  {localModels.length === 0 ? (
-                    <div style={{ padding: '6px 10px', fontSize: '11.5px', color: 'var(--text-muted)' }}>
-                      Sin modelos detectados en C:\models
-                    </div>
-                  ) : (
-                    localModels.map((m) => (
-                      <button
-                        key={m.id}
-                        type="button"
-                        className={`composer-model-option ${m.is_active ? 'active' : ''}`}
-                        disabled={isRunning || Boolean(activatingModelPath) || llmEngine === 'basalt'}
-                        title={
-                          llmEngine === 'basalt'
-                            ? 'Cambia a llama-server (tecla E en el Panel de Servicios) para activar GGUF'
-                            : undefined
-                        }
-                        onClick={() => {
-                          setModelPopoverOpen(false);
-                          if (!m.is_active) void onActivateModel(m.path);
-                        }}
-                      >
-                        <div style={{ minWidth: 0, textAlign: 'left' }}>
-                          <div className="composer-model-opt-name">{m.name}</div>
-                          <div className="composer-model-opt-meta">
-                            {m.quant} · {m.size_gb} GB{m.supports_vision ? ' · Vision' : ''}
-                          </div>
-                        </div>
-                        {m.is_active && <Check size={13} style={{ color: 'var(--emerald)', flexShrink: 0 }} />}
-                      </button>
-                    ))
-                  )}
-                  <div className="context-menu-sep" />
-                  <button
-                    type="button"
-                    className="composer-model-option"
-                    onClick={() => {
-                      setModelPopoverOpen(false);
-                      onOpenModelManager();
-                    }}
-                  >
-                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
-                      <Settings2 size={13} style={{ color: 'var(--accent)' }} />
-                      <span>Instalar o gestionar modelos...</span>
+              {activePopover === 'model' && (
+                <div className="composer-popover composer-model-popover" role="menu" aria-label="Modelo y razonamiento">
+                  <div className="composer-pop-title-row">
+                    <span>Modelo</span>
+                    <span className="composer-pop-engine-pill">
+                      {isBasalt ? 'Basalt' : 'llama-server'}
                     </span>
-                  </button>
+                  </div>
+
+                  {/* Packs Basalt */}
+                  {(basaltPacks.length > 0 || isBasalt) && (
+                    <div className="composer-pop-group">
+                      {basaltPacks.length > 0 ? (
+                        basaltPacks.map((pack) => {
+                          const packActive = isBasalt && pack.is_active;
+                          const packQuant = formatDynamicQuant(pack.name, pack.quant);
+                          return (
+                            <div
+                              key={pack.id}
+                              className={`composer-model-row ${packActive ? 'is-active' : 'is-passive'}`}
+                              title={
+                                packActive
+                                  ? `${pack.name} · Activo en Basalt`
+                                  : `Pulsa E en el Panel de Servicios para cambiar a ${formatShortModelName(pack.name)}`
+                              }
+                            >
+                              <Sparkles
+                                size={13}
+                                style={{
+                                  color: packActive ? 'var(--emerald)' : 'var(--text-muted)',
+                                  flexShrink: 0,
+                                }}
+                              />
+                              <div className="composer-model-row-main">
+                                <div className="composer-model-row-top">
+                                  <span className="composer-model-opt-name">
+                                    {formatShortModelName(pack.name)}
+                                  </span>
+                                  <span className="composer-pop-badge">{packQuant}</span>
+                                </div>
+                                <div className="composer-model-opt-meta">
+                                  {pack.size_gb} GB · DFlash 2
+                                  {packActive
+                                    ? visionSupported
+                                      ? ' · Visión ON'
+                                      : ' · Visión OFF'
+                                    : ' · Tecla E en Panel'}
+                                </div>
+                              </div>
+                              {packActive && (
+                                <Check size={13} style={{ color: 'var(--emerald)', flexShrink: 0 }} />
+                              )}
+                            </div>
+                          );
+                        })
+                      ) : (
+                        <div className="composer-model-row is-active">
+                          <Sparkles size={13} style={{ color: 'var(--emerald)', flexShrink: 0 }} />
+                          <div className="composer-model-row-main">
+                            <div className="composer-model-row-top">
+                              <span className="composer-model-opt-name">{shortModelName}</span>
+                              <span className="composer-pop-badge">{activeQuantLabel}</span>
+                            </div>
+                            <div className="composer-model-opt-meta">
+                              DFlash 2 · {visionSupported ? 'Visión ON' : 'Visión OFF'}
+                            </div>
+                          </div>
+                          <Check size={13} style={{ color: 'var(--emerald)', flexShrink: 0 }} />
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Modelos GGUF */}
+                  {localModels.length > 0 && (
+                    <div className="composer-pop-group">
+                      <div className="composer-pop-subhead">
+                        {isBasalt ? 'GGUF (requiere llama-server · tecla E)' : 'Modelos locales (GGUF)'}
+                      </div>
+                      {localModels.map((m) => {
+                        const isActiveGguf = !isBasalt && m.is_active;
+                        return (
+                          <button
+                            key={m.id}
+                            type="button"
+                            className={`composer-model-option ${isActiveGguf ? 'active' : ''}`}
+                            disabled={isRunning || Boolean(activatingModelPath) || isBasalt}
+                            title={
+                              isBasalt
+                                ? 'Cambia a llama-server (tecla E en el Panel) para activar modelos GGUF'
+                                : `Activar ${m.name}`
+                            }
+                            onClick={() => {
+                              setActivePopover(null);
+                              if (!isActiveGguf) void onActivateModel(m.path);
+                            }}
+                          >
+                            <div style={{ minWidth: 0, textAlign: 'left' }}>
+                              <div className="composer-model-opt-name">{formatShortModelName(m.name)}</div>
+                              <div className="composer-model-opt-meta">
+                                {m.quant} · {m.size_gb} GB{m.supports_vision ? ' · Visión' : ''}
+                              </div>
+                            </div>
+                            {isActiveGguf && (
+                              <Check size={13} style={{ color: 'var(--emerald)', flexShrink: 0 }} />
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {/* Razonamiento y perfil de calidad integrados */}
+                  <div className="composer-pop-sep" />
+                  <div className="composer-pop-section">
+                    <div className="composer-pop-subhead">Esfuerzo de razonamiento</div>
+                    <div className="composer-segmented" role="group" aria-label="Esfuerzo de razonamiento">
+                      {EFFORT_OPTIONS.map((opt) => (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          className={`composer-seg-btn ${reasoningEffort === opt.value ? 'is-active' : ''}`}
+                          disabled={isRunning}
+                          onClick={() => onChangeReasoningEffort(opt.value)}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    {onChangeQualityProfile && (
+                      <button
+                        type="button"
+                        className={`composer-quality-row ${qualityProfile === 'max_quality' ? 'is-on' : ''}`}
+                        disabled={isRunning}
+                        onClick={() =>
+                          onChangeQualityProfile(
+                            qualityProfile === 'max_quality' ? 'standard' : 'max_quality',
+                          )
+                        }
+                      >
+                        <Shield size={13} className="composer-quality-row-icon" />
+                        <div className="composer-quality-row-text">
+                          <span className="composer-quality-row-title">Máxima calidad</span>
+                          <span className="composer-quality-row-sub">
+                            Razonamiento High + verificación y auditoría de diffs
+                          </span>
+                        </div>
+                        <span
+                          className={`composer-toggle-pill ${qualityProfile === 'max_quality' ? 'is-on' : ''}`}
+                          aria-hidden="true"
+                        />
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Pie del popover */}
+                  <div className="composer-pop-sep" />
+                  <div className="composer-pop-footer">
+                    {isBasalt && llmBaseUrl && (
+                      <a
+                        href={llmBaseUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="composer-pop-foot-link"
+                        onClick={() => setActivePopover(null)}
+                      >
+                        <ExternalLink size={12} />
+                        <span>Monitor Basalt</span>
+                      </a>
+                    )}
+                    <button
+                      type="button"
+                      className="composer-pop-foot-link"
+                      onClick={() => {
+                        setActivePopover(null);
+                        onOpenModelManager();
+                      }}
+                    >
+                      <Settings2 size={12} />
+                      <span>Gestionar modelos...</span>
+                    </button>
+                  </div>
                 </div>
               )}
             </div>
@@ -831,7 +1116,90 @@ export const ChatComposer = memo(function ChatComposer({
             {dictationNote && <span className="dictation-status-pill">{dictationNote}</span>}
           </div>
 
-          <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+          <div className="composer-footer-right">
+            {/* Pildora de Permisos y Modo (derecha, estilo Antigravity) */}
+            <div className="composer-pop-wrap">
+              <button
+                type="button"
+                className={`composer-perm-btn ${activePopover === 'permissions' ? 'is-open' : ''} ${
+                  mode === 'plan' ? 'is-plan' : commandPolicy === 'workspace_auto' ? 'is-turbo' : ''
+                }`}
+                onClick={() => setActivePopover((p) => (p === 'permissions' ? null : 'permissions'))}
+                disabled={isRunning}
+                aria-expanded={activePopover === 'permissions'}
+                title={`Modo: ${MODE_OPTIONS.find((m) => m.value === mode)?.label} · Permisos: ${activePermOption.label}`}
+              >
+                {mode === 'plan' ? (
+                  <Compass size={12} />
+                ) : commandPolicy === 'strict' ? (
+                  <Lock size={12} />
+                ) : commandPolicy === 'workspace_auto' ? (
+                  <Zap size={12} />
+                ) : (
+                  <Shield size={12} />
+                )}
+                <span>{permPillLabel}</span>
+                <ChevronDown size={11} style={{ color: 'var(--text-muted)' }} />
+              </button>
+
+              {activePopover === 'permissions' && (
+                <div
+                  className="composer-popover composer-perm-popover"
+                  role="menu"
+                  aria-label="Modo y permisos locales"
+                >
+                  <div className="composer-pop-section">
+                    <div className="composer-pop-subhead">Modo</div>
+                    <div className="composer-segmented" role="group" aria-label="Modo del agente">
+                      {MODE_OPTIONS.map((opt) => (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          className={`composer-seg-btn ${mode === opt.value ? 'is-active' : ''}`}
+                          onClick={() => onChangeMode(opt.value)}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="composer-pop-sep" />
+                  <div className="composer-pop-title">Permisos locales</div>
+                  {PERMISSION_OPTIONS.map((opt) => {
+                    const isSelected = commandPolicy === opt.value;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        className={`composer-pop-row ${isSelected ? 'is-selected' : ''}`}
+                        onClick={() => {
+                          onChangeCommandPolicy?.(opt.value);
+                          setActivePopover(null);
+                        }}
+                      >
+                        {opt.value === 'strict' ? (
+                          <Lock size={14} className="composer-pop-row-icon" />
+                        ) : opt.value === 'workspace_auto' ? (
+                          <Zap size={14} className="composer-pop-row-icon" />
+                        ) : (
+                          <Shield size={14} className="composer-pop-row-icon" />
+                        )}
+                        <div className="composer-pop-row-body">
+                          <div className="composer-pop-row-head">
+                            <span>{opt.label}</span>
+                            {opt.badge && <span className="composer-pop-badge">{opt.badge}</span>}
+                          </div>
+                          <div className="composer-pop-row-sub">{opt.description}</div>
+                        </div>
+                        {isSelected && <Check size={13} className="composer-pop-check" />}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
             <button
               type="button"
               className={`composer-icon-btn ${dictationState === 'recording' ? 'recording' : ''} ${
@@ -865,7 +1233,7 @@ export const ChatComposer = memo(function ChatComposer({
                 type="button"
                 className="composer-send-btn stop"
                 onClick={onStopRun}
-                title="Detener ejecucion"
+                title="Detener ejecución"
                 aria-label="Detener"
               >
                 <svg width="11" height="11" viewBox="0 0 12 12" aria-hidden="true">
@@ -881,7 +1249,7 @@ export const ChatComposer = memo(function ChatComposer({
                 title="Enviar (Enter)"
                 aria-label="Enviar"
               >
-                <ArrowUp size={15} />
+                <ArrowRight size={15} />
               </button>
             )}
           </div>

@@ -30,7 +30,7 @@ HF_JESDGA_URL = "https://huggingface.co/api/models?author=jesdga&sort=lastModifi
 HF_QWEN_URL = "https://huggingface.co/api/models?author=Qwen&sort=lastModified&direction=-1&limit=30"
 
 _SEMVER_RE = re.compile(r"v?(\d+)\.(\d+)\.(\d+)")
-_DENSE_ONLY_HINTS = ("qwen3.8-27b", "gemma-4-31b", "qwen3.6-35b-a3b")
+_DENSE_ONLY_HINTS = ("qwen3.8-27b", "gemma-4-31b", "qwen3.6-35b-a3b", "muse-glimmer", "museglimmer")
 _QWEN_NEW_GEN_RE = re.compile(r"^Qwen/Qwen(?:4\.5|4\.[1-9]|5(?:\.\d+)?|4-(?!35B-A3B\b))", re.IGNORECASE)
 
 
@@ -53,7 +53,11 @@ def detect_installed_basalt(repo_root: Path) -> dict[str, Any]:
         if base.is_dir():
             candidates.append(base)
             try:
-                for sub in sorted(base.iterdir(), key=lambda p: p.name, reverse=True):
+                for sub in sorted(
+                    base.iterdir(),
+                    key=lambda p: (parse_version_tuple(p.name) or (-1, -1, -1), p.name),
+                    reverse=True,
+                ):
                     if sub.is_dir():
                         candidates.append(sub)
             except OSError:

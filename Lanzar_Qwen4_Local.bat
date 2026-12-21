@@ -3,19 +3,46 @@ setlocal
 set "ROOT=%~dp0"
 if "%ROOT:~-1%"=="\" set "ROOT=%ROOT:~0,-1%"
 
-rem === Modo por defecto: panel de supervision con selector de motor LLM (Basalt / llama.cpp) ===
-rem === Uso: Lanzar_Qwen4_Local.bat          -> pregunta motor (sugiere Basalt en RTX 50)      ===
-rem ===      Lanzar_Qwen4_Local.bat Basalt   -> inicia directo con Basalt                      ===
-rem ===      Lanzar_Qwen4_Local.bat Llama    -> inicia directo con llama-server                ===
-rem ===      Lanzar_Qwen4_Local.bat Legacy   -> 3 pestanas (estilo antiguo)                    ===
-
-if /I "%~1"=="Legacy" goto :legacy
+rem === Lanzador unificado de GraviQwen 4 Local (Qwen4 / Muse / llama.cpp / LAN / Remoto) ===
+rem === Uso: Lanzar_Qwen4_Local.bat                   -> menu interactivo facil de elegir  ===
+rem ===      Lanzar_Qwen4_Local.bat Basalt [LAN]      -> Qwen 4 (Basalt, recomendado)      ===
+rem ===      Lanzar_Qwen4_Local.bat Qwen4 [LAN]       -> alias de Basalt                   ===
+rem ===      Lanzar_Qwen4_Local.bat Muse [LAN]        -> Muse Glimmer 1.5 (Basalt)         ===
+rem ===      Lanzar_Qwen4_Local.bat Llama [LAN]       -> Modo compatible (llama.cpp)       ===
+rem ===      Lanzar_Qwen4_Local.bat LAN               -> menu interactivo con red LAN ON   ===
+rem ===      Lanzar_Qwen4_Local.bat Remoto [-Reconfigure] -> conectar a otra PC            ===
+rem ===      Lanzar_Qwen4_Local.bat Legacy            -> 3 pestanas (estilo antiguo)       ===
 
 set "ENGINE_ARG="
-if /I "%~1"=="Basalt" set "ENGINE_ARG=-Engine basalt"
-if /I "%~1"=="Llama"  set "ENGINE_ARG=-Engine llama"
+set "LAN_ARG="
+set "RECONF_ARG="
+set "IS_LEGACY=0"
 
-start "GraviQwen 4 Panel" /D "%ROOT%" powershell -NoExit -NoProfile -ExecutionPolicy Bypass -File "%ROOT%\scripts\supervisor\SupervisorUI.ps1" %ENGINE_ARG%
+:parse_args
+if "%~1"=="" goto :args_done
+if /I "%~1"=="Legacy"      set "IS_LEGACY=1"
+if /I "%~1"=="Basalt"      set "ENGINE_ARG=-Engine basalt"
+if /I "%~1"=="Qwen4"       set "ENGINE_ARG=-Engine basalt"
+if /I "%~1"=="Muse"        set "ENGINE_ARG=-Engine basalt-muse"
+if /I "%~1"=="BasaltMuse"  set "ENGINE_ARG=-Engine basalt-muse"
+if /I "%~1"=="Llama"       set "ENGINE_ARG=-Engine llama"
+if /I "%~1"=="Remoto"      set "ENGINE_ARG=-Engine remote"
+if /I "%~1"=="Remote"      set "ENGINE_ARG=-Engine remote"
+if /I "%~1"=="LAN"         set "LAN_ARG=-AllowLan"
+if /I "%~1"=="-AllowLan"   set "LAN_ARG=-AllowLan"
+if /I "%~1"=="--lan"       set "LAN_ARG=-AllowLan"
+if /I "%~1"=="-Reconfigure" set "RECONF_ARG=-Reconfigure"
+if /I "%~1"=="--reconfigure" set "RECONF_ARG=-Reconfigure"
+shift
+goto :parse_args
+
+:args_done
+if "%IS_LEGACY%"=="1" goto :legacy
+
+set "WIN_TITLE=GraviQwen 4 Panel"
+if not "%LAN_ARG%"=="" set "WIN_TITLE=GraviQwen 4 Panel (Servidor LAN)"
+
+start "%WIN_TITLE%" /D "%ROOT%" powershell -NoExit -NoProfile -ExecutionPolicy Bypass -File "%ROOT%\scripts\supervisor\SupervisorUI.ps1" %ENGINE_ARG% %LAN_ARG% %RECONF_ARG%
 goto :open_browser
 
 :legacy

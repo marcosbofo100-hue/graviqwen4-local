@@ -4,6 +4,36 @@ Descubrimientos técnicos verificados y trampas semánticas del ámbito `inferen
 
 ---
 
+## [QW4-EP-016] Compilación reproducible de Basalt `main` (CUDA 13.5 + MSVC + Ninja) y Muse-Glimmer-1.5-30B-STQ-3.00bpw en RTX 5070 Ti 16 GB
+- **Estado:** `VERIFIED`
+- **Fecha:** `2026-12-21`
+- **Ámbito:** `inference`
+- **Entorno / Herramientas:** `Windows 11 Pro, Ryzen 5 9600X (6C/12T), 64 GB DDR5, RTX 5070 Ti 16 GB (sm_120, Driver 621.47), CMake 4.4.4, Ninja 1.13.2, VS 2022 BuildTools 17.14 (MSVC 19.44), CUDA Toolkit 13.5.79, jesdga95/basalt main @ 6abc13f, Muse-Glimmer-1.5-30B-STQ-3.00bpw-Attn3.50.basalt (13.86 GiB)`
+- **Ocurrencias:** `1`
+- **Regla Promovida:** `Ninguna`
+- **Síntoma / Log Exacto:** Los packs densos STQ de Muse Glimmer 1.5 requieren PR `#3637` (post-`v0.10.0`). Al empaquetar el build compilado desde fuente, `basalt.exe doctor` falló inicialmente con `FileNotFoundError: ...\data\flags.toml` al faltar la carpeta `data/` junto a `serve/`, y PowerShell 5.1 rechazó un guion largo UTF-8 (`—`) sin BOM en `build_basalt_source.ps1`.
+- **Trampa Semántica (Hipótesis Descartadas):** Asumir que copiar solo `bin/` + `serve/` + `pyproject.toml` basta para ejecutar `basalt serve`/`doctor` desde un build compilado, o que en Windows 11 con `winget` el `PATH` heredado ve `cmake` inmediatamente sin recargar las variables de registro Machine+User.
+- **Causa Raíz:** `serve/flag_table.py` carga `data/flags.toml` relativo al directorio raíz de Basalt; además los scripts `.ps1` sin BOM UTF-8 en PowerShell 5.1 deben mantenerse en ASCII puro.
+- **Solución Determinista:** Automatizado en `scripts/build_basalt_source.ps1` (recarga `PATH` desde registro, carga `vcvarsall.bat x64`, compila con Ninja `-DBASALT_MODELS="qwen4exp;museglimmer"`, empaqueta `bin/` + `cublas*64_13.dll` + `serve/` + `data/` + `tools/` + `uv sync` en `C:\basalt\basalt-v<X.Y.Z+1>-dev-<sha>-windows-x64` y valida con `basalt.exe doctor`), documentado en `docs/COMPILAR_BASALT_WINDOWS.md` e integrado en `scripts/start_basalt.ps1 -Pack muse` (omite flags MoE `--ple-io`/`--expert-profile`/`--pool-workers`, mantiene `--max-running 1` incluso en modo LAN, ajusta `--max-context` según VRAM libre de `nvidia-smi`, arranca con Visión ON por defecto y permite alternar Visión ON/OFF en vivo con tecla `V` en `SupervisorUI.ps1` para expandir contexto a 48K–64K).
+- **Evidencia de Verificación (Provenance):** Compilación limpia (`540/540` targets en `353.9 s`), `basalt.exe doctor` -> `no problems found`, y `basalt-bench --model Muse-Glimmer-1.5-30B-STQ-3.00bpw-Attn3.50.basalt --kv int8 --spec 16 --vram-reserve-mib 400 --seed 42`: carga `12.2 GiB` en `2 s` (listo en `3 s`), `pp16384 = 2,583 tok/s`, `tg conv = 169.8 tok/s` (`21.8%` acc), `tg struct = 593.9 tok/s` (`97.4%` acc), `tg prose = 115.6 tok/s` (`12.7%` acc); en sesiones agénticas en vivo `237–278 tok/s`.
+
+---
+
+## [QW4-EP-015] [RETIRADO] Motor ExLlamaV3 (TabbyAPI) con Muse-Glimmer-1.5-30B-EXL3-3.0bpw + DFlash-2 en RTX 5070 Ti 16 GB
+- **Estado:** `DEPRECATED` (retirado y eliminado de disco y código el `2026-12-21` tras compilar Basalt `main` con soporte STQ nativo, ver `QW4-EP-016`: Basalt arranca en `3–5 s` vs `31.6 s` y genera a `170–594 tok/s` vs `76–180 tok/s`)
+- **Fecha:** `2026-12-21`
+- **Ámbito:** `inference`
+- **Entorno / Herramientas:** `Windows 11 Pro, Ryzen 5 9600X + 64 GB DDR5, RTX 5070 Ti 16 GB (sm_120, Driver 621.47), C:\tools\tabbyAPI (.venv Python 3.12.15, PyTorch 2.11.0+cu130, ExLlamaV3 1.7.5+cu132.torch2.11.0), C:\models\exl3\Muse-Glimmer-1.5-30B-EXL3-3.0bpw + Muse-Glimmer-1.5-30B-assistant-EXL3-4.0bpw-mixed`
+- **Ocurrencias:** `1`
+- **Regla Promovida:** `Ninguna`
+- **Síntoma / Log Exacto:** El pack `Muse-Glimmer-1.5-30B-NVFP4.basalt` (17.98 GiB denso) no cabe en 16 GB VRAM y Basalt no tiene offload de capas densas a RAM; además al configurar TabbyAPI en Windows 11 con `autosplit_reserve: [1024]` falló el módulo `55/56` con `RuntimeError: Insufficient VRAM in split for model and cache`, y con `128K Q6` + `warmup: false` dejó solo `402 MiB` libres (`CoopKernelAutotuner` sin buffer L2 y primer turno a `17.1 tok/s`).
+- **Trampa Semántica (Hipótesis Descartadas):** Asumir que `Muse-Glimmer-1.5-30B` necesita `autosplit_reserve: [1024]` o `128K` en VRAM sobre 16 GB en Windows 11 (~14.6–15.1 GiB libres tras DWM), o que `/v1/status` de TabbyAPI equivale al `/v1/status` de Basalt (ambos exponen `"model"`, por lo que `gpu_yield.py` debe comprobar `backend.name == "exllamav3"` antes de clasificar como Basalt).
+- **Causa Raíz:** Los 4 shards de texto de `aktor-lab/Muse-Glimmer-1.5-30B-EXL3-3.0bpw` + drafter DFlash-2 `4.0bpw-mixed` (`1.59 GiB`) + KV cache ocupan ~`14.1 GiB` en VRAM; reservar `1024 MiB` deja sin espacio al módulo `lm_head`. Por otro lado, sin `warmup: true`, ExLlamaV3 compila/autotunea kernels en el primer turno de usuario.
+- **Solución Determinista:** Instalar TabbyAPI (`[cu13]` wheels precompilados) en `C:\tools\tabbyAPI` con `max_seq_len: 65536`, `cache_size: 65536`, `cache_mode: Q6`, `draft_cache_mode: Q4`, `autosplit_reserve: [512]`, `max_batch_size: 1`, `vision: true`, `vision_offload: true` (torre visión 6.0 bpw en RAM DDR5, 0 GiB VRAM estáticos), `sysmem_kv_cache: 4096`, `hybrid_draft_tokens: 16`, `muse_glimmer: true`, `warmup: true`. Lanzar vía `scripts/start_exllamav3.ps1` o `Lanzar_Qwen4_Local.bat Muse`.
+- **Evidencia de Verificación (Provenance):** Prueba en vivo contra `LlamaClient` real (`verify_exl3_live.py`, 2026-12-21): carga + warmup en `31.6 s`, VRAM tras carga `15,091 / 16,303 MiB` (`905 MiB` libres, libera a `719 MiB` al detener), `health()` detecta `service=exllamav3, drafter="DFlash 2", max_context=65536, images=true`; decode `75.9–79.0 tok/s` en código largo con razonamiento (`58–60%` acc DFlash-2) y **`180.5 tok/s`** (`2,400 tok/s` prefill, `72%` acc) en tool calling nativo `<atem:function_calls>` -> `tool_calls` OpenAI; `187 passed` en `pytest` (único fallo ajeno por `ffmpeg` ausente en PATH) y `tsc --noEmit && vite build` en verde (`2.23 s`).
+
+---
+
 ## [QW4-EP-014] Motor principal Basalt v0.9.0 con Qwen4-35B-A3B-NVFP4.basalt en Ryzen 5 9600X + 64 GB DDR5 + RTX 5070 Ti
 - **Estado:** `VERIFIED`
 - **Fecha:** `2026-12-18`

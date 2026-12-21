@@ -44,6 +44,7 @@ import type {
   Attachment,
   BasaltPackInfo,
   CommandApproval,
+  CommandPolicy,
   DecisionType,
   DiffProposal,
   EditorTab,
@@ -366,6 +367,12 @@ export function App() {
       // Silenciar fallo transitorio si el backend no responde aun
     }
   }, []);
+
+  useEffect(() => {
+    if (telemetry?.llm_engine) {
+      void refreshModels();
+    }
+  }, [telemetry?.llm_engine, telemetry?.active_model_label, refreshModels]);
 
   const prevLoadedSessionRef = useRef<string | null>(null);
 
@@ -2275,6 +2282,7 @@ export function App() {
 
   // Callbacks estables para que React.memo en paneles hijos funcione sin invalidarse en cada render
   const stableSelectProject = useEventCallback((id: string) => void handleSelectProject(id));
+  const stableDeleteProject = useEventCallback((project: Project) => void handleDeleteProject(project));
   const stableOpenProjectModal = useCallback(() => setProjectModalOpen(true), []);
   const stableToggleSidebar = useEventCallback(() => {
     const next = !sidebarOpen;
@@ -2422,6 +2430,9 @@ export function App() {
   const stableChangeQualityProfile = useEventCallback((profile: QualityProfile) => {
     setQualityProfile(profile);
     void persistUiSettings({ quality_profile: profile });
+  });
+  const stableChangeCommandPolicy = useEventCallback((policy: CommandPolicy) => {
+    void persistUiSettings({ command_policy: policy });
   });
   const stableHandoffSession = useEventCallback(handleHandoffSession);
   const stableActivateModel = useEventCallback(handleActivateModel);
@@ -2594,7 +2605,7 @@ export function App() {
             hasFolderOpen={Boolean(activeProject && !activeProject.is_scratch)}
             onOpenProjectModal={stableOpenProjectModal}
             onSelectProject={stableSelectProject}
-            onDeleteProject={handleDeleteProject}
+            onDeleteProject={stableDeleteProject}
             previewReloadSignal={previewReloadSignal}
             onUpdatePreviewTabIndex={stableUpdatePreviewTabIndex}
             onLoadPreviewFileContent={stableLoadPreviewFileContent}
@@ -2663,6 +2674,9 @@ export function App() {
               }
               qualityProfile={qualityProfile}
               onChangeQualityProfile={stableChangeQualityProfile}
+              commandPolicy={uiSettings.command_policy}
+              onChangeCommandPolicy={stableChangeCommandPolicy}
+              projectName={activeProject && !activeProject.is_scratch ? activeProject.name : null}
               mode={mode}
               onChangeMode={stableChangeMode}
               messages={messages}
@@ -2696,6 +2710,7 @@ export function App() {
               llmEngine={telemetry?.llm_engine}
               activeModelLabel={telemetry?.active_model_label}
               llmBaseUrl={telemetry?.llama_base_url}
+              visionMode={telemetry?.vision_mode ?? null}
               activatingModelPath={activatingModelPath}
               onActivateModel={stableActivateModel}
               onOpenModelManager={stableOpenModelManager}

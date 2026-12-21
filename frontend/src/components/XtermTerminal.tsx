@@ -167,6 +167,7 @@ export const XtermTerminal = memo(function XtermTerminal({
 
     let disposed = false;
     let reconnectTimer: number | null = null;
+    let reconnectAttempt = 0;
     const encoder = new TextEncoder();
     const decoder = new TextDecoder();
 
@@ -230,6 +231,7 @@ export const XtermTerminal = memo(function XtermTerminal({
           ws.close();
           return;
         }
+        reconnectAttempt = 0;
         onStatusChangeRef.current?.(true);
       };
 
@@ -265,11 +267,18 @@ export const XtermTerminal = memo(function XtermTerminal({
         }
       };
 
-      ws.onclose = () => {
+      ws.onclose = (ev) => {
         onStatusChangeRef.current?.(false);
         if (disposed) return;
-        term.writeln('\r\n\x1b[33m● Terminal desconectada. Reconectando en 3s...\x1b[0m');
-        reconnectTimer = window.setTimeout(connect, 3000);
+        if (ev.code === 4004) {
+          term.writeln('\r\n\x1b[33m● Proyecto no disponible para la terminal.\x1b[0m');
+          return;
+        }
+        const delayMs = Math.min(30000, 3000 * Math.pow(2, Math.min(reconnectAttempt, 4)));
+        reconnectAttempt += 1;
+        const delaySec = Math.round(delayMs / 1000);
+        term.writeln(`\r\n\x1b[33m● Terminal desconectada. Reconectando en ${delaySec}s...\x1b[0m`);
+        reconnectTimer = window.setTimeout(connect, delayMs);
       };
 
       ws.onerror = () => {

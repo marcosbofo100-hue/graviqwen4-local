@@ -615,7 +615,8 @@ class GpuYieldManager:
         """Detecta motor activo ('basalt' | 'llama.cpp' | None), si esta cargado y detalles /health."""
         health = await self.llama.health()
         details = health.get("details") if isinstance(health.get("details"), dict) else {}
-        if str(details.get("service") or "").lower() == "basalt":
+        svc = str(details.get("service") or "").lower()
+        if svc == "basalt":
             return "basalt", bool(health.get("online")), details
 
         # Probar directamente /v1/status de Basalt por si /health devolvio 503 al estar descargado/cargando.

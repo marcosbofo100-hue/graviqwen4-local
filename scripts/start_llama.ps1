@@ -11,6 +11,7 @@ param(
     [int]$NCpuMoe = -1,
     [int]$Threads = 0,
     [string]$BindHost = "127.0.0.1",
+    [switch]$AllowLan,
     [switch]$DisableKvQuant,
     [switch]$DisableVision,
     [switch]$EnableMtp
@@ -87,13 +88,30 @@ if (-not (Test-Path $llamaExe)) { throw "No existe $llamaExe. Ejecuta scripts/se
 if (-not (Test-Path $modelPath)) { throw "No existe $modelPath. Ejecuta scripts/setup_env.ps1 primero." }
 
 # Evitar fallo si ya hay un llama-server respondiendo en ese puerto
+$probeHost = if ($BindHost -eq "0.0.0.0") { "127.0.0.1" } else { $BindHost }
 try {
-    $existing = Invoke-WebRequest -UseBasicParsing -Uri "http://${BindHost}:${Port}/health" -TimeoutSec 2
+    $existing = Invoke-WebRequest -UseBasicParsing -Uri "http://${probeHost}:${Port}/health" -TimeoutSec 2
     if ($existing.StatusCode -eq 200) {
-        Write-Host "llama-server ya esta activo y saludable en http://${BindHost}:${Port}. No se inicia una segunda instancia."
+        Write-Host "llama-server ya esta activo y saludable en http://${probeHost}:${Port}. No se inicia una segunda instancia."
         exit 0
     }
 } catch {}
+
+$effectiveHost = if ($AllowLan) { "0.0.0.0" } else { $BindHost }
+$lanApiKey = ""
+if ($AllowLan) {
+    $repoRoot = Split-Path -Parent $PSScriptRoot
+    $cfgDir = Join-Path $repoRoot "config"
+    $keyFile = Join-Path $cfgDir "basalt_api_key.txt"
+    if (-not (Test-Path $cfgDir)) { New-Item -ItemType Directory -Path $cfgDir -Force | Out-Null }
+    if (-not (Test-Path $keyFile)) {
+        $bytes = New-Object byte[] 24
+        [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+        $genKey = "gq4_" + ([Convert]::ToBase64String($bytes) -replace '[+/=]', '')
+        [System.IO.File]::WriteAllText($keyFile, $genKey, [System.Text.Encoding]::ASCII)
+    }
+    $lanApiKey = (Get-Content $keyFile -Raw).Trim()
+}
 
 $argsList = @(
     "-m", $modelPath,
@@ -107,9 +125,13 @@ $argsList = @(
     "--reasoning-format", "deepseek",
     "--no-webui",
     "--metrics",
-    "--host", $BindHost,
+    "--host", $effectiveHost,
     "--port", "$Port"
 )
+
+if ($lanApiKey) {
+    $argsList += @("--api-key", $lanApiKey)
+}
 
 if ($loadMode -eq "mmap") {
     $argsList += @("--lazy-mode", "on")
@@ -137,5 +159,6 @@ if ($useMtp) {
     }
 }
 
-Write-Host "Iniciando llama-server en http://${BindHost}:${Port} (model=$(Split-Path -Leaf $modelPath), ctx=$ContextSize, n-cpu-moe=$NCpuMoe, load=$loadMode, threads=$Threads, kv=$(if($DisableKvQuant.IsPresent){'f16'}else{"$cacheTypeK/$cacheTypeV"}), mtp=$useMtp)..."
+$lanTag = if ($AllowLan) { ", LAN=ON (API Key)" } else { "" }
+Write-Host "Iniciando llama-server en http://${effectiveHost}:${Port} (model=$(Split-Path -Leaf $modelPath), ctx=$ContextSize, n-cpu-moe=$NCpuMoe, load=$loadMode, threads=$Threads, kv=$(if($DisableKvQuant.IsPresent){'f16'}else{"$cacheTypeK/$cacheTypeV"}), mtp=$useMtp$lanTag)..."
 & $llamaExe @argsList
