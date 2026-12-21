@@ -639,7 +639,7 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
             consecutive_read_calls = 0
             consecutive_cmd_failures = 0
             length_continuations = 0
-            pending_length_continuation = False
+            pending_length_continuation: str | None = None
             all_edited_files_in_turn: list[str] = []
             edited_code_files_since_verify: list[str] = []
             unresolved_syntax_warnings: dict[str, str] = {}
@@ -714,10 +714,10 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                 est_tokens = 0
                 req_max_tokens = self.settings.max_output_tokens
                 if effective_ctx_size >= 2048:
-                    if effective_ctx_size <= 24576:
-                        req_max_tokens = min(req_max_tokens, 4096)
-                    elif effective_ctx_size <= 36864:
-                        req_max_tokens = min(req_max_tokens, 6144)
+                    # En contextos compactos (16K-36K), permitir hasta la mitad del contexto cuando el prompt es pequeno
+                    # (p. ej. 8192 en 16K para no truncar write_file grandes); available_out lo recorta dinamicamente abajo.
+                    if effective_ctx_size <= 36864:
+                        req_max_tokens = min(req_max_tokens, max(4096, effective_ctx_size // 2))
                     est_tokens = self._estimate_session_prompt_tokens(
                         history=history,
                         llm_messages=llm_messages,
@@ -825,6 +825,8 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                     iter_reasoning_effort = "high"
                     if req.reasoning_effort == "auto":
                         escalated_turn_effort = True
+                if pending_length_continuation == "truncated_tool" and iter_reasoning_effort in ("high", "xhigh"):
+                    iter_reasoning_effort = "low"
 
                 await emit_event(
                     {
@@ -868,12 +870,22 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                         "[AVISO DE PRESUPUESTO: quedan 5 iteraciones antes del limite de seguridad. "
                         "Evita mas exploracion innecesaria y aplica, verifica o consolida ya los cambios pendientes.]"
                     )
-                if pending_length_continuation:
+                if pending_length_continuation == "truncated_tool":
+                    extra_ephemeral_notes.append(
+                        f"[AVISO DEL SISTEMA: Tu turno anterior alcanzo el limite de tokens de salida ({req_max_tokens} tokens) "
+                        "mientras razonabas o generabas una llamada de herramienta demasiado grande (`write_file`), por lo que "
+                        "la llamada quedo truncada y NO se aplico ningun archivo. Se redujo temporalmente el razonamiento a 'low' "
+                        "para darte mas margen: NO intentes escribir todo en un solo `write_file` enorme; divide el codigo en "
+                        "archivos pequenos y modulares (<200 lineas por llamada, ej. `index.html`, `styles.css`, `game.js`) "
+                        "o crea primero un esqueleto limpio y agrega secciones con `edit_file`.]"
+                    )
+                    pending_length_continuation = None
+                elif pending_length_continuation == "text":
                     extra_ephemeral_notes.append(
                         "[AVISO DEL SISTEMA: Tu respuesta anterior se corto al alcanzar el limite de tokens de salida. "
                         "Continua exactamente desde la ultima palabra sin repetir lo ya escrito.]"
                     )
-                    pending_length_continuation = False
+                    pending_length_continuation = None
                 if pending_verification_note:
                     extra_ephemeral_notes.append(pending_verification_note)
                     pending_verification_note = None
@@ -1126,7 +1138,13 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                         and not cancel_ev.is_set()
                     ):
                         length_continuations += 1
-                        pending_length_continuation = True
+                        trimmed_out = (stream_res.content or "").strip()
+                        is_truncated_tool = (not trimmed_out) or (
+                            bool(stream_res.reasoning_content)
+                            and len(trimmed_out) < 240
+                            and comp_toks >= 1024
+                        )
+                        pending_length_continuation = "truncated_tool" if is_truncated_tool else "text"
                         continue
 
                     # Compuerta de Auto-Verificacion (max 1 intercepcion por turno, solo Ejecutar/Orquestador)

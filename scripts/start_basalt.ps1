@@ -205,42 +205,49 @@ $effVramReserve = $VramReserveMiB
 
 if ($isDenseMuse) {
     $freeVramMiB = 0
-    try {
-        $rawFree = & nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits 2>$null
-        if ($LASTEXITCODE -eq 0 -and $rawFree) {
-            [void][int]::TryParse(($rawFree | Select-Object -First 1).ToString().Trim(), [ref]$freeVramMiB)
-        }
-    } catch {}
+    # Si Basalt acaba de reiniciarse (tecla V/E/R), esperar brevemente a que WDDM termine de liberar VRAM
+    for ($vAttempt = 0; $vAttempt -lt 10; $vAttempt++) {
+        try {
+            $rawFree = & nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits 2>$null
+            if ($LASTEXITCODE -eq 0 -and $rawFree) {
+                [void][int]::TryParse(($rawFree | Select-Object -First 1).ToString().Trim(), [ref]$freeVramMiB)
+            }
+        } catch {}
+        if ($freeVramMiB -gt 13500) { break }
+        Start-Sleep -Milliseconds 400
+    }
 
     if ($effVramReserve -le 0) {
-        # Basalt aplica una comprobacion conservadora en planificacion (~1.2 GiB libres reales en reposo tras cargar)
+        # Basalt aplica una comprobacion conservadora en planificacion (~800 MiB libres reales tras cargar)
         $effVramReserve = if ($effNoVision) { 128 } else { 64 }
     }
 
     if (-not $PSBoundParameters.ContainsKey("MaxContext")) {
         if ($freeVramMiB -gt 13500) {
-            # Formula calibrada sobre RTX 5070 Ti 16 GB (Windows 11 WDDM):
-            # pesos STQ 3.00bpw + DFlash-2 + contexto CUDA ~13,380 MiB (+100 MiB colchon jitter WDDM)
-            $availForConv = $freeVramMiB - 13480
+            # Formula calibrada directamente contra museglimmer/model.cpp y engine.log en RTX 5070 Ti 16 GB:
+            # - Pesos STQ 3.00bpw (12,500 MiB) + contexto CUDA (~350 MiB) + colchon jitter WDDM (100 MiB) = 12,950 MiB
+            # - Base fija de planificacion (shared_bytes + kSessionOwn + ring SWA): 1,055 MiB sin vision / 1,250 MiB con vision (+195 MiB)
+            # - KV int8: 55.25 MiB por cada 8,192 tokens (~6.9 KiB/token)
+            $availForConv = $freeVramMiB - 12950
             $extraSlotsMiB = [Math]::Max(0, $effectiveMaxRunning - 1) * 235
-            $tiers = @(98304, 65536, 49152, 32768, 24576, 16384)
+            $tiers = @(131072, 98304, 65536, 49152, 32768, 24576, 16384)
             $picked = 0
             $fixedBase = if ($effNoVision) { 1055 } else { 1250 }
             $fixedBase += $extraSlotsMiB
             foreach ($t in $tiers) {
-                $need = $fixedBase + [int][Math]::Ceiling(($t / 8192.0) * 58.0) + $effVramReserve
+                $need = $fixedBase + [int][Math]::Ceiling(($t / 8192.0) * 56.0) + $effVramReserve
                 if ($need -le $availForConv) {
                     $picked = $t
                     break
                 }
             }
             if ($picked -eq 0 -and -not $effNoVision) {
-                # Si el escritorio/navegador ocupa >1.1 GiB VRAM, desactivar vision libera ~200 MiB y asegura arranque con contexto amplio
+                # Si el escritorio/navegador ocupa mucha VRAM, desactivar vision libera ~195 MiB y asegura arranque con contexto amplio
                 Write-Host "  Aviso VRAM : $freeVramMiB MiB libres en Windows; desactivando vision dinamica para dar margen al contexto." -ForegroundColor Yellow
                 $effNoVision = $true
                 $fixedBase = 1055 + $extraSlotsMiB
                 foreach ($t in $tiers) {
-                    $need = $fixedBase + [int][Math]::Ceiling(($t / 8192.0) * 58.0) + $effVramReserve
+                    $need = $fixedBase + [int][Math]::Ceiling(($t / 8192.0) * 56.0) + $effVramReserve
                     if ($need -le $availForConv) {
                         $picked = $t
                         break
@@ -339,7 +346,8 @@ $resTag = if ($effVramReserve -gt 0) { " | VramRes=${effVramReserve}MiB" } else 
 $poolTag = if ($effPoolWorkers -gt 0) { " | Pool=$effPoolWorkers" } else { "" }
 $slotsTag = if ($effectiveMaxRunning -gt 1) { " | Slots=$effectiveMaxRunning" } else { "" }
 $pleTag = if ($isDenseMuse) { " | Spec=16" } else { " | PLE=$PleIo" }
-Write-Host "  Contexto   : $effMaxContext (elastico) | KV=$KvFormat$pleTag | Profile=$profileTag$cacheTag$resTag$poolTag$slotsTag | Vision=$(if ($effNoVision) { 'off' } else { 'dynamic' })$idleTag"
+$vramTag = if ($isDenseMuse -and $freeVramMiB -gt 0) { " | FreeVRAM=${freeVramMiB}MiB" } else { "" }
+Write-Host "  Contexto   : $effMaxContext (elastico) | KV=$KvFormat$pleTag | Profile=$profileTag$cacheTag$resTag$poolTag$slotsTag$vramTag | Vision=$(if ($effNoVision) { 'off' } else { 'dynamic' })$idleTag"
 if ($AllowLan) {
     $lanIps = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object {
         $_.IPAddress -notlike "127.*" -and $_.IPAddress -notlike "169.254.*" -and $_.PrefixOrigin -ne "WellKnown"

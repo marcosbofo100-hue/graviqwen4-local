@@ -2242,6 +2242,56 @@ def test_length_finish_reason_triggers_auto_continuation(tmp_path: Path) -> None
         assert "limite de tokens de salida" in fake.calls[1]["messages"][-1]["content"]
 
 
+def test_truncated_empty_tool_call_on_length_drops_effort_and_guides_split(tmp_path: Path) -> None:
+    """Si un write_file gigante se trunca con finish_reason='length' y content vacio, baja esfuerzo a low y pide dividir."""
+    fake = FakeLlamaClient(
+        [
+            [
+                {
+                    "type": "done",
+                    "result": StreamResult(
+                        content="",
+                        reasoning_content="Let me write a huge 700 line single-file HTML game...",
+                        finish_reason="length",
+                        usage={"prompt_tokens": 6000, "completion_tokens": 4096},
+                    ),
+                }
+            ],
+            [
+                {
+                    "type": "done",
+                    "result": StreamResult(
+                        content="Dividido en modulos pequenos y listo.",
+                        finish_reason="stop",
+                        usage={"prompt_tokens": 6500, "completion_tokens": 40},
+                    ),
+                }
+            ],
+        ]
+    )
+    ws, app = make_test_app(tmp_path, fake, ctx_size=16384)
+    with TestClient(app) as client:
+        proj = client.post("/api/projects", json={"root_path": str(ws)}).json()
+        sess = client.post(
+            f"/api/projects/{proj['id']}/sessions",
+            json={"mode": "execute", "reasoning_effort": "high"},
+        ).json()
+        resp = client.post(
+            f"/api/sessions/{sess['id']}/messages",
+            json={"content": "Crea un juego completo", "mode": "execute", "reasoning_effort": "high"},
+        )
+        assert resp.status_code == 200
+        assert "Dividido en modulos" in resp.json()["message"]["content"]
+        assert len(fake.calls) == 2
+        # En 16K con prompt pequeno, max_tokens no queda estrangulado a 4096 (permite hasta 8192)
+        assert fake.calls[0]["max_tokens"] > 4096
+        # Al recuperarse de un tool call truncado, baja razonamiento a 'low' y pide dividir el archivo
+        assert fake.calls[1]["reasoning_effort"] == "low"
+        retry_note = fake.calls[1]["messages"][-1]["content"]
+        assert "NO se aplico ningun archivo" in retry_note
+        assert "archivos pequenos y modulares" in retry_note
+
+
 async def test_llama_client_retries_503_before_first_delta() -> None:
     """LlamaClient reintenta automaticamente un HTTP 503 inicial (p. ej. modelo cargando) sin romper el stream."""
     import asyncio
