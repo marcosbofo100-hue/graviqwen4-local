@@ -353,6 +353,7 @@ export interface HfCatalogItem {
   name: string;
   description: string;
   recommended_note: string;
+  kind?: 'gguf' | 'basalt';
 }
 
 export interface HfSearchResult {

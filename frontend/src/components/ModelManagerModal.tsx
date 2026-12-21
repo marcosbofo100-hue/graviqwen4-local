@@ -958,20 +958,42 @@ export function ModelManagerModal({
             </form>
 
             <div className="model-catalog-grid">
-              {catalog.map((c) => (
-                <button
-                  key={c.repo}
-                  type="button"
-                  className="model-catalog-card"
-                  onClick={() => void handleInspect(c.repo)}
-                >
-                  <div style={{ fontWeight: 600, fontSize: '12px', color: 'var(--text-primary)' }}>
-                    {c.name}
-                  </div>
-                  <div style={{ fontSize: '11px', color: 'var(--text-secondary)' }}>{c.description}</div>
-                  <div style={{ fontSize: '10.5px', color: 'var(--accent)' }}>{c.recommended_note}</div>
-                </button>
-              ))}
+              {catalog.map((c) =>
+                c.kind === 'basalt' ? (
+                  <a
+                    key={c.repo}
+                    className="model-catalog-card"
+                    href={`https://huggingface.co/${c.repo}`}
+                    target="_blank"
+                    rel="noreferrer"
+                    style={{ textDecoration: 'none', display: 'block' }}
+                    title={`Abrir ${c.repo} en Hugging Face`}
+                  >
+                    <div style={{ fontWeight: 600, fontSize: '12px', color: 'var(--text-primary)', display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                      {c.name}
+                      <ExternalLink size={11} />
+                    </div>
+                    <div style={{ fontSize: '11px', color: 'var(--text-secondary)' }}>{c.description}</div>
+                    <div style={{ fontSize: '10.5px', color: 'var(--accent)' }}>{c.recommended_note}</div>
+                    <div style={{ fontSize: '10px', color: 'var(--text-muted)', marginTop: '3px' }}>
+                      Descarga el pack .basalt y colocalo en {modelsDir} (pestana Motor Basalt lo detectara)
+                    </div>
+                  </a>
+                ) : (
+                  <button
+                    key={c.repo}
+                    type="button"
+                    className="model-catalog-card"
+                    onClick={() => void handleInspect(c.repo)}
+                  >
+                    <div style={{ fontWeight: 600, fontSize: '12px', color: 'var(--text-primary)' }}>
+                      {c.name}
+                    </div>
+                    <div style={{ fontSize: '11px', color: 'var(--text-secondary)' }}>{c.description}</div>
+                    <div style={{ fontSize: '10.5px', color: 'var(--accent)' }}>{c.recommended_note}</div>
+                  </button>
+                ),
+              )}
             </div>
 
             {inspected && (

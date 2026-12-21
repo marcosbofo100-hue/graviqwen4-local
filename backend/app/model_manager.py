@@ -52,6 +52,17 @@ CURATED_HF_CATALOG: list[dict[str, str]] = [
         "description": "Especializado en codigo ultraligero y de baja latencia.",
         "recommended_note": "Ultrarrapido (~4.7 GB en Q4_K_M)",
     },
+    {
+        "repo": "jesdga/Muse-Glimmer-1.5-Basalt",
+        "name": "Muse-Glimmer-1.5 (Basalt, vision)",
+        "description": (
+            "Muse Glimmer 1.5 30B denso NVFP4 con soporte de vision (imagen+texto) "
+            "para el motor Basalt. Requiere Basalt >= 0.10.0 y RTX 50 (Blackwell). "
+            "Contexto de 262K tokens."
+        ),
+        "recommended_note": "Pack .basalt nativo (~17.6 GB); requiere Basalt >= 0.10.0",
+        "kind": "basalt",
+    },
 ]
 
 
