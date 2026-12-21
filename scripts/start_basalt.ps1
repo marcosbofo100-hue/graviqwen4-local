@@ -20,7 +20,8 @@ param(
     [string]$ApiKeyFile = "",
     [switch]$AllowLan,
     [switch]$NoExpertProfileSave,
-    [switch]$NoVision
+    [switch]$NoVision,
+    [switch]$NoSpec
 )
 
 $ErrorActionPreference = "Stop"
@@ -200,12 +201,13 @@ if ($AllowLan) {
 # Vision ON por defecto en todos los packs Basalt (pasa -NoVision o pulsa V en el panel
 # para liberar ~200+ MiB de VRAM y subir Muse STQ de 16K-24K a 48K-64K cuando no uses imagenes).
 $effNoVision = [bool]$NoVision
+$effNoSpec = [bool]$NoSpec
 $effMaxContext = $MaxContext
 $effVramReserve = $VramReserveMiB
 
 if ($isDenseMuse) {
     $freeVramMiB = 0
-    # Si Basalt acaba de reiniciarse (tecla V/E/R), esperar brevemente a que WDDM termine de liberar VRAM
+    # Si Basalt acaba de reiniciarse (tecla V/D/E/R), esperar brevemente a que WDDM termine de liberar VRAM
     for ($vAttempt = 0; $vAttempt -lt 10; $vAttempt++) {
         try {
             $rawFree = & nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits 2>$null
@@ -225,13 +227,18 @@ if ($isDenseMuse) {
     if (-not $PSBoundParameters.ContainsKey("MaxContext")) {
         if ($freeVramMiB -gt 13500) {
             # Formula calibrada contra engine.log real de RTX 5070 Ti 16 GB (Windows 11 WDDM):
-            # - Medido 2026-12-21: FreeVRAM=14,653 MiB -> Basalt vio 1,532 MiB disponibles (delta = 13,121 MiB).
-            # - Usar 13,150 MiB deja margen conservador frente a jitter de escritorio/navegador.
+            # - Con DFlash 2 (spec=16): FreeVRAM=14,653 MiB -> Basalt vio 1,532 MiB libres (overhead 13,121 -> 13,150 MiB).
+            # - Sin DFlash 2 (spec=0): ahorra 1.74 GiB (1,782 MiB) del drafter -> overhead ~11,370 MiB -> hasta 131K-262K con Vision ON.
             # - Base fija exacta de planificacion: 1,050 MiB sin vision / 1,245 MiB con vision (+195 MiB).
             # - KV int8: 55.25-56 MiB por cada 8,192 tokens (~6.9 KiB/token).
-            $availForConv = $freeVramMiB - 13150
+            $baseOverhead = if ($effNoSpec) { 11370 } else { 13150 }
+            $availForConv = $freeVramMiB - $baseOverhead
             $extraSlotsMiB = [Math]::Max(0, $effectiveMaxRunning - 1) * 235
-            $tiers = @(131072, 98304, 65536, 49152, 32768, 24576, 16384)
+            $tiers = if ($effNoSpec) {
+                @(262144, 196608, 131072, 98304, 65536, 49152, 32768, 24576, 16384)
+            } else {
+                @(131072, 98304, 65536, 49152, 32768, 24576, 16384)
+            }
             $picked = 0
             $fixedBase = if ($effNoVision) { 1050 } else { 1245 }
             $fixedBase += $extraSlotsMiB
@@ -243,8 +250,9 @@ if ($isDenseMuse) {
                 }
             }
             if ($picked -eq 0 -and -not $effNoVision) {
-                # Si el escritorio/navegador ocupa mucha VRAM, desactivar vision libera ~195 MiB y asegura arranque con contexto amplio
-                Write-Host "  Aviso VRAM : $freeVramMiB MiB libres en Windows; desactivando vision dinamica para dar margen al contexto." -ForegroundColor Yellow
+                # Si el escritorio/navegador ocupa >1.7 GiB VRAM, desactivar vision libera ~195 MiB y evita que Basalt falle al cargar
+                Write-Host "  Aviso VRAM : $freeVramMiB MiB libres en Windows (Muse+Vision requiere ~14,550 MiB con DFlash 2). Auto-desactivando vision." -ForegroundColor Yellow
+                Write-Host "               Tip: pulsa D para apagar DFlash 2 (128K-262K + Vision ON), o cierra Edge/Teams y pulsa V." -ForegroundColor DarkYellow
                 $effNoVision = $true
                 $fixedBase = 1050 + $extraSlotsMiB
                 foreach ($t in $tiers) {
@@ -257,7 +265,7 @@ if ($isDenseMuse) {
             }
             $effMaxContext = if ($picked -gt 0) { $picked } else { 16384 }
         } else {
-            $effMaxContext = if ($effNoVision) { 49152 } else { 24576 }
+            $effMaxContext = if ($effNoSpec) { 131072 } elseif ($effNoVision) { 49152 } else { 24576 }
         }
     }
 }
@@ -273,9 +281,12 @@ $argsList = @(
 )
 
 if ($isDenseMuse) {
-    $argsList += @("--spec", "16")
+    $argsList += @("--spec", $(if ($effNoSpec) { "0" } else { "16" }))
 } else {
     $argsList += @("--ple-io", $PleIo)
+    if ($effNoSpec) {
+        $argsList += @("--spec", "0")
+    }
 }
 
 if ($effectiveMaxRunning -gt 1) {
@@ -346,7 +357,11 @@ $cacheTag = if ($ConversationCacheMiB -gt 0) { " | ConvCache=${ConversationCache
 $resTag = if ($effVramReserve -gt 0) { " | VramRes=${effVramReserve}MiB" } else { "" }
 $poolTag = if ($effPoolWorkers -gt 0) { " | Pool=$effPoolWorkers" } else { "" }
 $slotsTag = if ($effectiveMaxRunning -gt 1) { " | Slots=$effectiveMaxRunning" } else { "" }
-$pleTag = if ($isDenseMuse) { " | Spec=16" } else { " | PLE=$PleIo" }
+$pleTag = if ($isDenseMuse) {
+    if ($effNoSpec) { " | Spec=0 (no drafter)" } else { " | Spec=16" }
+} else {
+    if ($effNoSpec) { " | PLE=$PleIo | Spec=0" } else { " | PLE=$PleIo" }
+}
 $vramTag = if ($isDenseMuse -and $freeVramMiB -gt 0) { " | FreeVRAM=${freeVramMiB}MiB" } else { "" }
 Write-Host "  Contexto   : $effMaxContext (elastico) | KV=$KvFormat$pleTag | Profile=$profileTag$cacheTag$resTag$poolTag$slotsTag$vramTag | Vision=$(if ($effNoVision) { 'off' } else { 'dynamic' })$idleTag"
 if ($AllowLan) {

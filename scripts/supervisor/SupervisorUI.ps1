@@ -6,6 +6,7 @@
 #   1/2/3/4 -> cambiar de pestana (servicio)
 #   E      -> alternar modelo/motor (Qwen 4 <-> Muse 1.5 <-> Modo compatible)
 #   V      -> activar/desactivar imagenes (vision) al vuelo en ~5s
+#   D      -> activar/desactivar DFlash 2 (OFF libera 1.74 GiB -> Muse 128K-262K + Vision ON)
 #   L      -> alternar modo red: Solo esta PC <-> Compartir en red local (LAN)
 #   R      -> reiniciar el servicio de la pestana activa
 #   S      -> parar el servicio de la pestana activa
@@ -14,7 +15,7 @@
 #   H      -> abrir la URL del frontend en el navegador
 #   Q      -> salir (para todos los servicios y cierra)
 #
-# Uso:  powershell -ExecutionPolicy Bypass -File scripts\supervisor\SupervisorUI.ps1 [-Engine basalt|basalt-muse|llama|remote] [-AllowLan] [-NoVision] [-Reconfigure]
+# Uso:  powershell -ExecutionPolicy Bypass -File scripts\supervisor\SupervisorUI.ps1 [-Engine basalt|basalt-muse|llama|remote] [-AllowLan] [-NoVision] [-NoSpec] [-Reconfigure]
 #       (o directamente desde Lanzar_Qwen4_Local.bat)
 
 param(
@@ -23,6 +24,7 @@ param(
     [string]$Engine = "",   # Preseleccionar motor sin mostrar el menu inicial
     [switch]$AllowLan,      # Exponer LLM en 0.0.0.0:8080 con API Key para clientes remotos
     [switch]$NoVision,      # Arrancar sin soporte de imagenes (mas memoria de conversacion)
+    [switch]$NoSpec,        # Arrancar Basalt sin DFlash 2 (--spec 0: libera 1.74 GiB para 128K-262K en Muse)
     [switch]$Reconfigure    # Reconfigurar URL/API Key cuando se elige modo cliente remoto
 )
 
@@ -147,6 +149,7 @@ $basaltStatus = Test-BasaltReady
 $basaltMuseStatus = Test-BasaltMuseReady
 $script:lanEnabled = [bool]$AllowLan
 $script:visionEnabled = (-not $NoVision.IsPresent)
+$script:specEnabled = (-not $NoSpec.IsPresent)
 
 function Select-InitialEngine {
     param([string]$Requested)
@@ -175,6 +178,12 @@ function Select-InitialEngine {
             "DESACTIVADA (mas memoria para chats largos, sin imagenes)"
         }
         $visColor = if ($script:visionEnabled) { "Green" } else { "Yellow" }
+        $specLabel = if ($script:specEnabled) {
+            "ACTIVADO (maxima velocidad: 170-594 tok/s)"
+        } else {
+            "DESACTIVADO (libera 1.74 GiB -> Muse hasta 128K-262K + Vision ON)"
+        }
+        $specColor = if ($script:specEnabled) { "Green" } else { "Cyan" }
         $netLabel = if ($script:lanEnabled) {
             "COMPARTIR EN RED (otras PCs/laptops pueden conectarse)"
         } else {
@@ -183,6 +192,7 @@ function Select-InitialEngine {
         $netColor = if ($script:lanEnabled) { "Yellow" } else { "DarkCyan" }
 
         Write-Host ("  Imagenes [V]    : {0}" -f $visLabel) -ForegroundColor $visColor
+        Write-Host ("  DFlash 2 [D]    : {0}" -f $specLabel) -ForegroundColor $specColor
         Write-Host ("  Red local [L]   : {0}" -f $netLabel) -ForegroundColor $netColor
         Write-Host ""
         Write-Host "  Que IA quieres usar hoy?" -ForegroundColor White
@@ -206,7 +216,7 @@ function Select-InitialEngine {
         Write-Host "  [4] Conectar a otra PC (Cliente remoto)" -ForegroundColor Magenta
         Write-Host "      Usa la IA de tu PC principal desde una laptop sin tarjeta grafica." -ForegroundColor DarkGray
         Write-Host ""
-        Write-Host "  Opciones rapidas:  [V] Activar/desactivar imagenes   |   [L] Compartir en red LAN" -ForegroundColor DarkGray
+        Write-Host "  Opciones rapidas:  [V] Imagenes  |  [D] DFlash 2 (mas memoria)  |  [L] Red LAN" -ForegroundColor DarkGray
         Write-Host "-------------------------------------------------------------------------------" -ForegroundColor DarkGray
         Write-Host ("  Elige [1/2/3/4] o pulsa Enter para iniciar [{0}] ({1}): " -f $defaultNum, $defaultName) -ForegroundColor Cyan -NoNewline
 
@@ -221,6 +231,10 @@ function Select-InitialEngine {
         }
         if ($k.KeyChar -eq 'v' -or $k.KeyChar -eq 'V') {
             $script:visionEnabled = -not $script:visionEnabled
+            continue
+        }
+        if ($k.KeyChar -eq 'd' -or $k.KeyChar -eq 'D') {
+            $script:specEnabled = -not $script:specEnabled
             continue
         }
         if ($k.KeyChar -eq '1') {
@@ -325,26 +339,58 @@ $brokerScript = (Join-Path $scriptsDir "start_broker.ps1") -replace "'", "''"
 
 function Get-LlmServiceSpec([string]$Eng) {
     $lanFlag = if ($script:lanEnabled) { " -AllowLan" } else { "" }
-    $lanTag = if ($script:lanEnabled) { " [LAN]" } else { "" }
+    $lanTag = if ($script:lanEnabled) { " LAN" } else { "" }
     $noVisBasalt = if (-not $script:visionEnabled) { " -NoVision" } else { "" }
+    $noSpecBasalt = if (-not $script:specEnabled) { " -NoSpec" } else { "" }
     $noVisLlama = if (-not $script:visionEnabled) { " -DisableVision" } else { "" }
-    $visTag = if (-not $script:visionEnabled) { " [SinImg]" } else { "" }
+    $visTag = if ($script:visionEnabled) { "V:ON" } else { "V:OFF" }
+    $specTag = if ($script:specEnabled) { " D:ON" } else { " D:OFF" }
     if ($Eng -eq "basalt") {
         return @{
-            Description = "Basalt (Qwen 4)$visTag$lanTag"
-            Block       = [scriptblock]::Create("& '$basaltScript' -Pack qwen4 -Port 8080$noVisBasalt$lanFlag")
+            Description = "Basalt (Qwen 4) [$visTag$specTag$lanTag]"
+            Block       = [scriptblock]::Create("& '$basaltScript' -Pack qwen4 -Port 8080$noVisBasalt$noSpecBasalt$lanFlag")
         }
     }
     if ($Eng -eq "basalt-muse") {
         return @{
-            Description = "Basalt (Muse 1.5)$visTag$lanTag"
-            Block       = [scriptblock]::Create("& '$basaltScript' -Pack muse -Port 8080$noVisBasalt$lanFlag")
+            Description = "Basalt (Muse 1.5) [$visTag$specTag$lanTag]"
+            Block       = [scriptblock]::Create("& '$basaltScript' -Pack muse -Port 8080$noVisBasalt$noSpecBasalt$lanFlag")
         }
     }
     return @{
-        Description = "llama-server (Compatible)$visTag$lanTag"
+        Description = "llama-server (Compat.) [$visTag$lanTag]"
         Block       = [scriptblock]::Create("& '$llamaScript' -Port 8080$noVisLlama$lanFlag")
     }
+}
+
+$script:llmMetaCache = @{ CheckedAt = [datetime]::MinValue; HasData = $false; Images = $false; MaxCtx = 0 }
+
+function Get-LiveLlmMeta([bool]$Force = $false) {
+    if ($script:isRemoteMode) { return $script:llmMetaCache }
+    $now = Get-Date
+    if (-not $Force -and ($now - $script:llmMetaCache.CheckedAt).TotalSeconds -lt 2.0) {
+        return $script:llmMetaCache
+    }
+    $res = @{ CheckedAt = $now; HasData = $false; Images = $false; MaxCtx = 0 }
+    try {
+        $headers = @{}
+        if ($env:QWEN4_LLM_API_KEY) {
+            $headers["Authorization"] = "Bearer $($env:QWEN4_LLM_API_KEY)"
+        }
+        $resp = Invoke-RestMethod -Uri "http://127.0.0.1:8080/health" -Headers $headers -TimeoutSec 1 -ErrorAction Stop
+        if ($null -ne $resp) {
+            if ($resp.PSObject.Properties.Name -contains "images") {
+                $res.Images = [bool]$resp.images
+                $res.HasData = $true
+            }
+            if ($resp.PSObject.Properties.Name -contains "max_context" -and $null -ne $resp.max_context) {
+                $res.MaxCtx = [int]$resp.max_context
+                $res.HasData = $true
+            }
+        }
+    } catch {}
+    $script:llmMetaCache = $res
+    return $res
 }
 
 $logDir = Join-Path $root "logs"
@@ -408,22 +454,42 @@ function Show-Header {
         $status = $svc.HealthStatus()
         $color = Get-StatusColor $status
         $marker = if ($i -eq $selected) { " > " } else { "   " }
+        $descText = $svc.Description
+        $extraMeta = ""
+        if ($i -eq 0 -and -not $script:isRemoteMode -and ($status -eq "SALUDABLE" -or $status -eq "EXTERNO (ON)")) {
+            $lm = Get-LiveLlmMeta
+            if ($lm.HasData) {
+                $realV = if ($lm.Images) { "V:ON" } else { "V:OFF" }
+                $descText = ($descText -replace 'V:(?:ON|OFF)', $realV)
+                if ($lm.MaxCtx -gt 0) {
+                    $ctxK = [int][Math]::Round($lm.MaxCtx / 1024.0)
+                    $extraMeta = " | ${ctxK}K"
+                }
+                if ($script:visionEnabled -and -not $lm.Images) {
+                    $extraMeta += " | auto-OFF"
+                }
+            }
+        }
         $meta = ""
         if ($svc.IsRunning()) {
             $mins = [int]((Get-Date) - $svc.StartedAt).TotalMinutes
             $pidStr = if ($svc.Proc) { "PID $($svc.Proc.Id), " } else { "" }
-            $meta = " (${pidStr}${mins}m)"
+            $meta = "${extraMeta} (${pidStr}${mins}m)"
         } elseif ($status -eq "EXTERNO (ON)") {
             $extPid = $svc.GetListeningPid()
-            if ($extPid -gt 0) { $meta = " (PID $extPid)" }
+            if ($extPid -gt 0) { $meta = "${extraMeta} (PID $extPid)" }
         }
-        Write-PadLine ("{0}[{1}] {2,-8} {3,-32} {4}{5}" -f $marker, ($i + 1), $svc.Name, $svc.Description, $status, $meta) $color $WinWidth
+        Write-PadLine ("{0}[{1}] {2,-8} {3,-34} {4}{5}" -f $marker, ($i + 1), $svc.Name, $descText, $status, $meta) $color $WinWidth
     }
     Write-PadLine "-------------------------------------------------------------------------------" "DarkGray" $WinWidth
+    $visKeyState = if ($script:llmMetaCache.HasData) {
+        if ($script:llmMetaCache.Images) { "ON" } else { "OFF" }
+    } elseif ($script:visionEnabled) { "ON" } else { "OFF" }
+    $specKeyState = if ($script:specEnabled) { "ON" } else { "OFF" }
     $helpBar = if ($isRemoteMode) {
         "  1/2 tab | R reinic | S parar | I inic | A todos | H web | Q salir"
     } else {
-        "  1-4 tab | E modelo | V vision | L red | R reinic | S parar | I inic | A todos | H web | Q salir"
+        "  1-4 | E modelo | V vis:$visKeyState | D dflash:$specKeyState | L red | R reinic | S/I | A | H | Q"
     }
     Write-PadLine $helpBar "Gray" $WinWidth
     Write-PadLine "-------------------------------------------------------------------------------" "DarkGray" $WinWidth
@@ -472,6 +538,7 @@ function Switch-LlmEngine {
     Start-Sleep -Milliseconds 700
 
     $script:activeEngine = $nextEngine
+    $script:llmMetaCache = @{ CheckedAt = [datetime]::MinValue; HasData = $false; Images = $false; MaxCtx = 0 }
     $newSpec = Get-LlmServiceSpec $nextEngine
     $llmSvc.Description = $newSpec.Description
     $llmSvc.StartBlock = $newSpec.Block
@@ -487,15 +554,48 @@ function Toggle-VisionMode {
     if ($script:isRemoteMode) {
         return
     }
-    $script:visionEnabled = -not $script:visionEnabled
+    # Sincronizar contra el estado REAL reportado por /health (evita doble pulsacion si hubo auto-fallback por VRAM)
+    $lm = Get-LiveLlmMeta -Force $true
+    if ($lm.HasData) {
+        $script:visionEnabled = -not $lm.Images
+    } else {
+        $script:visionEnabled = -not $script:visionEnabled
+    }
     $vLabel = if ($script:visionEnabled) { "ACTIVADA (imagenes ON)" } else { "DESACTIVADA (mas memoria de contexto)" }
     Write-Host ("Cambiando vision del modelo -> {0}..." -f $vLabel) -ForegroundColor Cyan
 
     $llmSvc = $services[0]
     $wasRunning = $llmSvc.IsRunning()
     $llmSvc.Stop()
-    Start-Sleep -Milliseconds 700
+    # Esperar a que Windows WDDM libere la VRAM antes de relanzar y medir nvidia-smi
+    Start-Sleep -Milliseconds 1200
 
+    $script:llmMetaCache = @{ CheckedAt = [datetime]::MinValue; HasData = $false; Images = $false; MaxCtx = 0 }
+    $newSpec = Get-LlmServiceSpec $script:activeEngine
+    $llmSvc.Description = $newSpec.Description
+    $llmSvc.StartBlock = $newSpec.Block
+    $llmSvc.Buffer = [System.Collections.Concurrent.ConcurrentQueue[string]]::new()
+    $script:selected = 0
+    $script:lastSelected = -1
+    if ($wasRunning -or (-not $NoAutoStart)) {
+        $llmSvc.Start()
+    }
+}
+
+function Toggle-SpecMode {
+    if ($script:isRemoteMode -or $script:activeEngine -eq "llama") {
+        return
+    }
+    $script:specEnabled = -not $script:specEnabled
+    $sLabel = if ($script:specEnabled) { "ACTIVADO (--spec 16, rapida)" } else { "DESACTIVADO (--spec 0, +1.74 GiB para 128K-262K)" }
+    Write-Host ("Cambiando DFlash 2 -> {0}..." -f $sLabel) -ForegroundColor Cyan
+
+    $llmSvc = $services[0]
+    $wasRunning = $llmSvc.IsRunning()
+    $llmSvc.Stop()
+    Start-Sleep -Milliseconds 1200
+
+    $script:llmMetaCache = @{ CheckedAt = [datetime]::MinValue; HasData = $false; Images = $false; MaxCtx = 0 }
     $newSpec = Get-LlmServiceSpec $script:activeEngine
     $llmSvc.Description = $newSpec.Description
     $llmSvc.StartBlock = $newSpec.Block
@@ -525,6 +625,7 @@ function Toggle-LanMode {
     if ($backendSvc -and $backendWasRunning) { $backendSvc.Stop() }
     Start-Sleep -Milliseconds 700
 
+    $script:llmMetaCache = @{ CheckedAt = [datetime]::MinValue; HasData = $false; Images = $false; MaxCtx = 0 }
     $newSpec = Get-LlmServiceSpec $script:activeEngine
     $llmSvc.Description = $newSpec.Description
     $llmSvc.StartBlock = $newSpec.Block
@@ -620,6 +721,8 @@ try {
                 "E" { Switch-LlmEngine }
                 "v" { Toggle-VisionMode }
                 "V" { Toggle-VisionMode }
+                "d" { Toggle-SpecMode }
+                "D" { Toggle-SpecMode }
                 "l" { Toggle-LanMode }
                 "L" { Toggle-LanMode }
                 "r" { Invoke-ServiceAction "restart" }
