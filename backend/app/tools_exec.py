@@ -115,6 +115,7 @@ def execute_powershell_command(
                 proc.wait(timeout=timeout_s)
             except subprocess.TimeoutExpired:
                 timed_out = True
+                _kill_process_tree(proc)
         else:
             dec_out = codecs.getincrementaldecoder("utf-8")(errors="replace") if on_output is not None else None
             dec_err = codecs.getincrementaldecoder("utf-8")(errors="replace") if on_output is not None else None
@@ -162,10 +163,9 @@ def execute_powershell_command(
                     break
                 except subprocess.TimeoutExpired:
                     _drain(final=False)
+            if timed_out or cancelled:
+                _kill_process_tree(proc)
             _drain(final=True)
-
-        if timed_out or cancelled:
-            _kill_process_tree(proc)
 
         try:
             stdout = out_path.read_bytes().decode("utf-8", errors="replace")

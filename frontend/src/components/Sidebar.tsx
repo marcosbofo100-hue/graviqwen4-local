@@ -215,10 +215,16 @@ export const Sidebar = memo(function Sidebar({
     }
   }, [sessionFilter, archivedSessions.length]);
 
+  const prevActiveSessionIdRef = useRef<string | null>(activeSessionId);
   useEffect(() => {
-    if (!activeSessionId) return;
+    if (prevActiveSessionIdRef.current === activeSessionId) return;
+    if (!activeSessionId) {
+      prevActiveSessionIdRef.current = null;
+      return;
+    }
     const activeObj = sessions.find((s) => s.id === activeSessionId);
     if (!activeObj) return;
+    prevActiveSessionIdRef.current = activeSessionId;
     setSessionFilter(activeObj.archived ? 'archived' : 'active');
   }, [activeSessionId, sessions]);
 

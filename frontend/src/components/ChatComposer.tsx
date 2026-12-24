@@ -526,23 +526,25 @@ export const ChatComposer = memo(function ChatComposer({
       return;
     }
     if (item.command === '/btw') {
-      setDraft('/btw ');
+      const updated = next.trim() ? `/btw ${next.trim()}` : '/btw ';
+      setDraft(updated);
       window.requestAnimationFrame(() => {
         const ta = textareaRef.current;
         if (ta) {
           ta.focus();
-          ta.setSelectionRange(5, 5);
+          ta.setSelectionRange(updated.length, updated.length);
         }
       });
       return;
     }
     if (item.command === '/compact') {
-      setDraft('/compact ');
+      const updated = next.trim() ? `/compact ${next.trim()}` : '/compact ';
+      setDraft(updated);
       window.requestAnimationFrame(() => {
         const ta = textareaRef.current;
         if (ta) {
           ta.focus();
-          ta.setSelectionRange(9, 9);
+          ta.setSelectionRange(updated.length, updated.length);
         }
       });
       return;

@@ -22,9 +22,19 @@ export const ImageZoomViewer = memo(function ImageZoomViewer({ src, alt }: Image
   const [naturalSize, setNaturalSize] = useState<{ w: number; h: number } | null>(null);
 
   const stageRef = useRef<HTMLDivElement | null>(null);
+  const imgRef = useRef<HTMLImageElement | null>(null);
   const dragStartRef = useRef<{ x: number; y: number; scrollLeft: number; scrollTop: number } | null>(
     null,
   );
+
+  function measureImage(img: HTMLImageElement | null) {
+    if (!img) return;
+    const w = img.naturalWidth || img.clientWidth;
+    const h = img.naturalHeight || img.clientHeight;
+    if (w > 0 && h > 0) {
+      setNaturalSize({ w, h });
+    }
+  }
 
   useEffect(() => {
     setMode('fit');
@@ -32,6 +42,11 @@ export const ImageZoomViewer = memo(function ImageZoomViewer({ src, alt }: Image
     setRotation(0);
     setDragging(false);
     setNaturalSize(null);
+    window.requestAnimationFrame(() => {
+      if (imgRef.current?.complete) {
+        measureImage(imgRef.current);
+      }
+    });
   }, [src]);
 
   // Listener no pasivo para bloquear el zoom global del navegador con Ctrl+rueda.
@@ -175,12 +190,11 @@ export const ImageZoomViewer = memo(function ImageZoomViewer({ src, alt }: Image
             style={{ width: `${canvasW}px`, height: `${canvasH}px` }}
           >
             <img
+              ref={imgRef}
               src={src}
               alt={alt}
               draggable={false}
-              onLoad={(e) =>
-                setNaturalSize({ w: e.currentTarget.naturalWidth, h: e.currentTarget.naturalHeight })
-              }
+              onLoad={(e) => measureImage(e.currentTarget)}
               onDoubleClick={setFit}
               className="image-zoom-img"
               style={{
@@ -195,19 +209,20 @@ export const ImageZoomViewer = memo(function ImageZoomViewer({ src, alt }: Image
           </div>
         ) : (
           <img
+            ref={imgRef}
             src={src}
             alt={alt}
             draggable={false}
-            onLoad={(e) =>
-              setNaturalSize({ w: e.currentTarget.naturalWidth, h: e.currentTarget.naturalHeight })
-            }
-            onDoubleClick={setActualSize}
+            onLoad={(e) => measureImage(e.currentTarget)}
+            onDoubleClick={() => (mode === 'fit' ? setActualSize() : setFit())}
             className="image-zoom-img"
             style={{
               maxWidth: '100%',
               maxHeight: '100%',
               objectFit: 'contain',
-              transform: rotation ? `rotate(${rotation}deg)` : undefined,
+              transform:
+                `${mode === 'custom' ? `scale(${scale}) ` : ''}${rotation ? `rotate(${rotation}deg)` : ''}`.trim() ||
+                undefined,
               transformOrigin: 'center center',
             }}
           />

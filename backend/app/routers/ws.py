@@ -104,18 +104,22 @@ def register(app: FastAPI, st: AppState) -> None:
                             editor_ctx = EditorContextIn.model_validate(raw_ec)
                         except Exception:
                             editor_ctx = None
-                    req = ChatTurnRequest(
-                        content=str(msg.get("content", "")),
-                        mode=msg.get("mode", "execute"),
-                        reasoning_effort=msg.get("reasoning_effort", "auto"),
-                        quality_profile=msg.get("quality_profile", "standard"),
-                        diff_policy=msg.get("diff_policy", "auto"),
-                        auto_approve_readonly_cmds=bool(msg.get("auto_approve_readonly_cmds", True)),
-                        auto_yield_gpu=msg.get("auto_yield_gpu") if isinstance(msg.get("auto_yield_gpu"), bool) else None,
-                        command_policy=msg.get("command_policy"),
-                        attachments=list(msg.get("attachments", [])),
-                        editor_context=editor_ctx,
-                    )
+                    try:
+                        req = ChatTurnRequest(
+                            content=str(msg.get("content", "")),
+                            mode=msg.get("mode", "execute"),
+                            reasoning_effort=msg.get("reasoning_effort", "auto"),
+                            quality_profile=msg.get("quality_profile", "standard"),
+                            diff_policy=msg.get("diff_policy", "auto"),
+                            auto_approve_readonly_cmds=bool(msg.get("auto_approve_readonly_cmds", True)),
+                            auto_yield_gpu=msg.get("auto_yield_gpu") if isinstance(msg.get("auto_yield_gpu"), bool) else None,
+                            command_policy=msg.get("command_policy"),
+                            attachments=list(msg.get("attachments", [])),
+                            editor_context=editor_ctx,
+                        )
+                    except Exception as exc:
+                        await ws.send_json({"type": "error", "detail": f"Parametros invalidos: {exc}"})
+                        continue
                     task = asyncio.create_task(run_ws_turn(req))
                     ws_tasks.add(task)
                     task.add_done_callback(ws_tasks.discard)

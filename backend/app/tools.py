@@ -1279,8 +1279,9 @@ class ToolExecutor:
             exit_code, stdout, stderr = -1, "", f"{type(exc).__name__}: {exc}"
         finally:
             if gpu_yielded and self.gpu_yield is not None:
+                was_cancelled = bool(self.cancel_event and self.cancel_event.is_set())
                 await self.gpu_yield.restore_gpu(
-                    wait_for_external_gpu=True,
+                    wait_for_external_gpu=not was_cancelled,
                     max_wait_gpu_s=300.0,
                     emit_event=self.emit_event,
                 )

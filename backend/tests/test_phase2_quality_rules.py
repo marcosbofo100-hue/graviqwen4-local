@@ -326,3 +326,17 @@ def test_progressive_disclosure_handles_utf8_bom_frontmatter(tmp_path: Path) -> 
     rendered = read_project_rules(tmp_path)
     assert "CUERPO_BOM_NO_ALWAYS" not in rendered
     assert "Regla con BOM" in rendered
+
+
+def test_execute_powershell_command_timeout_kills_process_without_callbacks(tmp_path: Path) -> None:
+    t0 = time.monotonic()
+    rc, _stdout, stderr = execute_powershell_command(
+        tmp_path,
+        ".",
+        "Start-Sleep -Seconds 15",
+        timeout_s=1,
+    )
+    elapsed = time.monotonic() - t0
+    assert rc == -1
+    assert "timeout" in stderr.lower()
+    assert elapsed < 5.0

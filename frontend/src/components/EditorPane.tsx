@@ -826,13 +826,16 @@ export const EditorPane = memo(function EditorPane({
   }, [tabContextMenu]);
 
   const activeTab = useMemo(() => tabs.find((t) => t.id === activeTabId) ?? tabs[tabs.length - 1] ?? null, [tabs, activeTabId]);
-  const activeDiffStats = useMemo(
-    () => (activeTab?.kind === 'diff' ? computeDiffStats(activeTab.diffText) : null),
-    [activeTab],
-  );
   const activeFilteredDiff = useMemo(
     () => (activeTab?.kind === 'diff' ? filterDiffText(activeTab.diffText, diffFilterQuery, activeTab.path) : null),
     [activeTab, diffFilterQuery],
+  );
+  const activeDiffStats = useMemo(
+    () =>
+      activeTab?.kind === 'diff'
+        ? computeDiffStats(activeFilteredDiff ? activeFilteredDiff.filtered : activeTab.diffText)
+        : null,
+    [activeTab, activeFilteredDiff],
   );
 
   // Mostrar indicador visual brevemente cuando se abre un archivo desde búsqueda
