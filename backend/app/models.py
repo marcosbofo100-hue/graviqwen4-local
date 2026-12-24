@@ -14,6 +14,8 @@ DecisionType = Literal["approve", "reject"]
 ReviewDecision = Literal["accept", "reject"]
 DiffReviewStatus = Literal["unreviewed", "accepted", "rejected", "reverted"]
 StepStatus = Literal["pending", "in_progress", "done", "failed", "skipped"]
+SendShortcut = Literal["enter", "ctrl_enter"]
+ChatContentWidth = Literal["compact", "normal", "wide"]
 
 
 class TaskStepOut(BaseModel):
@@ -43,7 +45,14 @@ class SessionCreate(BaseModel):
 
 
 class SessionRenameIn(BaseModel):
-    title: str = Field(..., min_length=1, max_length=120)
+    title: str | None = Field(default=None, min_length=1, max_length=120)
+    pinned: bool | None = None
+    archived: bool | None = None
+
+
+class SessionForkIn(BaseModel):
+    up_to_message_id: str | None = None
+    title: str | None = Field(default=None, max_length=120)
 
 
 class SessionOut(BaseModel):
@@ -55,6 +64,10 @@ class SessionOut(BaseModel):
     total_prompt_tokens: int
     total_completion_tokens: int
     compacted_summary: str | None = None
+    pinned: bool = False
+    archived: bool = False
+    forked_from_session_id: str | None = None
+    forked_from_message_id: str | None = None
     steps: list[TaskStepOut] = Field(default_factory=list)
     created_at: str
     updated_at: str
@@ -139,6 +152,15 @@ class CheckpointRestoreIn(BaseModel):
     restore_chat: bool = False
 
 
+class SessionCompactIn(BaseModel):
+    focus: str = ""
+    keep_recent: int | None = Field(default=None, ge=2, le=30)
+
+
+class SessionBtwIn(BaseModel):
+    question: str = Field(min_length=1, max_length=4000)
+
+
 class FileWriteIn(BaseModel):
     path: str
     content: str
@@ -212,7 +234,7 @@ class ModelDeleteIn(BaseModel):
     model_path: str
 
 
-ThemeName = Literal["antigravity", "midnight", "monokai", "light"]
+ThemeName = Literal["system", "antigravity", "midnight", "monokai", "light"]
 DictationLanguage = Literal["es", "en", "auto"]
 WhisperModelName = Literal["small", "medium", "large-v3-turbo"]
 CommandPolicy = Literal["strict", "smart", "workspace_auto"]
@@ -235,6 +257,8 @@ class UiSettingsIn(BaseModel):
     whisper_model: WhisperModelName | None = None
     sidebar_width: int | None = None
     chat_width: int | None = None
+    chat_content_width: ChatContentWidth | None = None
+    send_shortcut: SendShortcut | None = None
     terminal_height: int | None = None
     sidebar_open: bool | None = None
     terminal_open: bool | None = None

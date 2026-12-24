@@ -267,7 +267,13 @@ export const MarkdownView = memo(function MarkdownView({ content, onOpenFile }: 
           );
         }
         return (
-          <a href={href} target="_blank" rel="noreferrer" {...rest}>
+          <a
+            href={href}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="md-external-link"
+            {...rest}
+          >
             {children}
           </a>
         );

@@ -15,6 +15,7 @@ import {
   RefreshCw,
   Rows3,
   Save,
+  Search,
   Sparkles,
   X,
   XCircle,
@@ -24,6 +25,7 @@ import {
 } from 'lucide-react';
 import { copyTextToClipboard, MarkdownView } from './MarkdownView';
 import { computeDiffStats, UnifiedDiffView, type DiffViewMode } from './UnifiedDiffView';
+import { ImageZoomViewer } from './ImageZoomViewer';
 import { EditorFindBar } from './EditorFindBar';
 import { FileTypeIcon } from './FileTypeIcon';
 import {
@@ -691,6 +693,38 @@ const CodeTextEditor = memo(function CodeTextEditor({
   );
 });
 
+function filterDiffText(
+  rawDiff: string,
+  query: string,
+  fallbackPath = '',
+): { filtered: string; matchedFiles: number; totalFiles: number } {
+  const norm = (rawDiff || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  const rawBlocks = norm.split(/\n(?=diff --git )/);
+  const blocks = rawBlocks.filter((b) => b.trim().length > 0);
+  const totalFiles = Math.max(1, blocks.length);
+  const rawQ = query.trim().toLowerCase();
+  if (!rawQ) {
+    return { filtered: rawDiff, matchedFiles: totalFiles, totalFiles };
+  }
+  const pathOnly = rawQ.startsWith('f:');
+  const term = pathOnly ? rawQ.slice(2).trim() : rawQ;
+  if (!term) {
+    return { filtered: rawDiff, matchedFiles: totalFiles, totalFiles };
+  }
+  const kept = blocks.filter((blk) => {
+    if (pathOnly) {
+      const header = blk.split('\n', 3).join('\n').toLowerCase();
+      return header.includes(term) || (blocks.length === 1 && fallbackPath.toLowerCase().includes(term));
+    }
+    return blk.toLowerCase().includes(term);
+  });
+  return {
+    filtered: kept.join('\n\n'),
+    matchedFiles: kept.length,
+    totalFiles,
+  };
+}
+
 export const EditorPane = memo(function EditorPane({
   tabs,
   activeTabId,
@@ -756,6 +790,10 @@ export const EditorPane = memo(function EditorPane({
     });
   }, []);
 
+  const [diffFilterQuery, setDiffFilterQuery] = useState('');
+  useEffect(() => {
+    setDiffFilterQuery('');
+  }, [activeTabId]);
   const [diffViewMode, setDiffViewMode] = useState<DiffViewMode>(() => {
     try {
       return localStorage.getItem('qwen4-diff-view-mode') === 'unified' ? 'unified' : 'side-by-side';
@@ -791,6 +829,10 @@ export const EditorPane = memo(function EditorPane({
   const activeDiffStats = useMemo(
     () => (activeTab?.kind === 'diff' ? computeDiffStats(activeTab.diffText) : null),
     [activeTab],
+  );
+  const activeFilteredDiff = useMemo(
+    () => (activeTab?.kind === 'diff' ? filterDiffText(activeTab.diffText, diffFilterQuery, activeTab.path) : null),
+    [activeTab, diffFilterQuery],
   );
 
   // Mostrar indicador visual brevemente cuando se abre un archivo desde búsqueda
@@ -1141,6 +1183,32 @@ export const EditorPane = memo(function EditorPane({
               Cambios › {activeTab.path}
             </span>
             <div style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', flexShrink: 0 }}>
+              <div className="diff-filter-wrap">
+                <Search size={11} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />
+                <input
+                  type="text"
+                  className="diff-filter-input"
+                  value={diffFilterQuery}
+                  onChange={(e) => setDiffFilterQuery(e.target.value)}
+                  placeholder="Filtrar (f:ruta o texto)"
+                  aria-label="Filtrar diff"
+                />
+                {diffFilterQuery && (
+                  <button
+                    type="button"
+                    className="btn-icon-subtle"
+                    onClick={() => setDiffFilterQuery('')}
+                    aria-label="Limpiar filtro de diff"
+                  >
+                    <X size={10} />
+                  </button>
+                )}
+              </div>
+              {activeFilteredDiff && activeFilteredDiff.totalFiles > 1 && (
+                <span className="diff-filter-meta">
+                  {activeFilteredDiff.matchedFiles}/{activeFilteredDiff.totalFiles}
+                </span>
+              )}
               {activeDiffStats && (
                 <span className="diff-tab-stats" title="Lineas agregadas y eliminadas">
                   <span style={{ color: 'var(--emerald)' }}>+{activeDiffStats.added}</span>{' '}
@@ -1170,20 +1238,22 @@ export const EditorPane = memo(function EditorPane({
                 </button>
               </div>
               <span className="pill">{activeTab.status}</span>
-              <button
-                type="button"
-                className="btn-secondary"
-                style={{ padding: '3px 8px', fontSize: '11.5px' }}
-                onClick={() => onOpenFile(activeTab.path)}
-              >
-                <Code2 size={12} />
-                <span>Abrir archivo</span>
-              </button>
+              {!activeTab.isConsolidated && (
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  style={{ padding: '3px 8px', fontSize: '11.5px' }}
+                  onClick={() => onOpenFile(activeTab.path)}
+                >
+                  <Code2 size={12} />
+                  <span>Abrir archivo</span>
+                </button>
+              )}
             </div>
           </div>
           <div className="editor-diff-scroll">
             <UnifiedDiffView
-              diffText={activeTab.diffText}
+              diffText={activeFilteredDiff ? activeFilteredDiff.filtered : activeTab.diffText}
               mode={diffViewMode}
               showLineNumbers
             />
@@ -1342,13 +1412,7 @@ export const EditorPane = memo(function EditorPane({
           </div>
 
           {activeTab.fileKind === 'image' && activeTab.rawUrl ? (
-            <div className="media-stage">
-              <img
-                src={activeTab.rawUrl}
-                alt={activeTab.path}
-                className="media-image-preview"
-              />
-            </div>
+            <ImageZoomViewer src={activeTab.rawUrl} alt={activeTab.path} />
           ) : activeTab.fileKind === 'video' && activeTab.rawUrl ? (
             <div className="media-stage">
               <video

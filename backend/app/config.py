@@ -33,6 +33,8 @@ DEFAULT_UI_SETTINGS: dict[str, Any] = {
     "whisper_model": "small",
     "sidebar_width": 250,
     "chat_width": 440,
+    "chat_content_width": "normal",
+    "send_shortcut": "enter",
     "terminal_height": 210,
     "sidebar_open": True,
     "terminal_open": True,

@@ -8,8 +8,10 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException
+from fastapi.responses import Response
 
 from ..config import load_llama_profile, load_ui_settings, save_ui_settings
+from ..diagnostics import build_diagnostics_zip_bytes
 from ..model_manager import (
     CURATED_HF_CATALOG,
     discover_basalt_packs,
@@ -47,6 +49,28 @@ def register(app: FastAPI, st: AppState) -> None:
     @app.get("/api/telemetry")
     async def telemetry():
         return await collect_telemetry(app.state.settings, llama, gpu_yield=gpu_yield)
+
+    @app.get("/api/system/diagnostics.zip")
+    async def export_diagnostics_zip() -> Response:
+        try:
+            telem_obj = await collect_telemetry(app.state.settings, llama, gpu_yield=gpu_yield)
+            telem_dict = (
+                telem_obj.model_dump()
+                if hasattr(telem_obj, "model_dump")
+                else (dict(telem_obj) if isinstance(telem_obj, dict) else {})
+            )
+        except Exception:
+            telem_dict = {}
+        zip_bytes = build_diagnostics_zip_bytes(
+            cfg=app.state.settings,
+            storage=storage,
+            telemetry_data=telem_dict,
+        )
+        return Response(
+            content=zip_bytes,
+            media_type="application/zip",
+            headers={"Content-Disposition": 'attachment; filename="graviqwen4-diagnostics.zip"'},
+        )
 
     @app.get("/api/gpu/yield/status")
     async def gpu_yield_status() -> dict[str, Any]:

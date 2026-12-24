@@ -13,6 +13,18 @@ from typing import Any, AsyncIterator
 import httpx
 
 
+def detect_model_family(model_label: str | None) -> str:
+    """Clasifica la familia del modelo activo para ajustar effort y sampling."""
+    low = (model_label or "").strip().lower()
+    if "mistral-5" in low or "mistral5" in low or "mistral_5" in low:
+        return "mistral5"
+    if "muse" in low or "glimmer" in low:
+        return "museglimmer"
+    if "qwen4" in low or "qwen-4" in low or "qwen3" in low or "qwen-3" in low:
+        return "qwen4"
+    return "generic"
+
+
 def repair_json_args(raw: str) -> dict[str, Any]:
     """Intenta parsear argumentos JSON de tool calls tolerando wrappers menores."""
     cleaned = (raw or "").strip()
@@ -131,6 +143,8 @@ class LlamaClient:
         self._runtime_ctx_ts: float = 0.0
         self._llama_vision_supported: bool | None = None
         self._llama_props_ts: float = 0.0
+        self._detected_model_label: str | None = None
+        self._detected_engine: str | None = None
         self._client: httpx.AsyncClient | None = None
         self._client_loop: asyncio.AbstractEventLoop | None = None
 
@@ -171,6 +185,8 @@ class LlamaClient:
             if r.status_code != 200:
                 self._llama_vision_supported = None
                 self._llama_props_ts = 0.0
+                self._detected_model_label = None
+                self._detected_engine = None
                 return {"online": False, "status_code": r.status_code, "details": data}
             raw_ctx = data.get("max_context") or data.get("n_ctx")
             if raw_ctx is not None:
@@ -182,10 +198,22 @@ class LlamaClient:
                 except (TypeError, ValueError):
                     pass
             online = bool(data.get("loaded", True))
+            svc = str(data.get("service") or "").lower()
+            next_engine = "basalt" if svc == "basalt" else "llama.cpp"
+            if self._detected_engine and self._detected_engine != next_engine:
+                self._detected_model_label = None
+            self._detected_engine = next_engine
+            raw_model = str(data.get("model") or "").strip()
+            if raw_model:
+                self._detected_model_label = raw_model
             # En llama-server, consultar /props (con cache 30s) para saber si realmente arranco con vision (mmproj).
-            if online and str(data.get("service") or "").lower() != "basalt" and "images" not in data:
+            if online and svc != "basalt" and ("images" not in data or not self._detected_model_label):
                 now = time.monotonic()
-                if self._llama_vision_supported is None or (now - self._llama_props_ts) >= 30.0:
+                if (
+                    self._llama_vision_supported is None
+                    or not self._detected_model_label
+                    or (now - self._llama_props_ts) >= 30.0
+                ):
                     try:
                         pr = await client.get(f"{self.base_url}/props", headers=self._auth_headers(), timeout=1.5)
                         if pr.status_code == 200:
@@ -194,15 +222,24 @@ class LlamaClient:
                                 modalities = pdata.get("modalities")
                                 if isinstance(modalities, dict) and "vision" in modalities:
                                     self._llama_vision_supported = bool(modalities.get("vision"))
-                                    self._llama_props_ts = now
+                                dgs = pdata.get("default_generation_settings")
+                                raw_mp = pdata.get("model_path") or (dgs.get("model") if isinstance(dgs, dict) else None)
+                                if isinstance(raw_mp, str) and raw_mp.strip():
+                                    base_mp = os.path.basename(raw_mp.strip().replace("\\", "/"))
+                                    if base_mp and base_mp != self._detected_model_label:
+                                        self._detected_model_label = base_mp
                     except (httpx.HTTPError, ValueError):
                         pass
+                    finally:
+                        self._llama_props_ts = now
                 if self._llama_vision_supported is not None:
                     data = {**data, "images": self._llama_vision_supported}
             return {"online": online, "status_code": r.status_code, "details": data}
         except httpx.HTTPError:
             self._llama_vision_supported = None
             self._llama_props_ts = 0.0
+            self._detected_model_label = None
+            self._detected_engine = None
             return {"online": False, "details": {}}
 
     async def vision_supported(self) -> bool:
@@ -258,11 +295,33 @@ class LlamaClient:
         except (httpx.HTTPError, ValueError):
             return {"is_processing": False, "slots": []}
 
+    def active_model_family(self) -> str:
+        """Devuelve la familia detectada en /health o un fallback desde model_name."""
+        return detect_model_family(self._detected_model_label or self.model_name)
+
     @staticmethod
-    def build_chat_template_kwargs(reasoning_effort: str) -> dict[str, Any]:
-        if reasoning_effort == "off":
+    def build_chat_template_kwargs(
+        reasoning_effort: str,
+        model_family: str = "generic",
+    ) -> dict[str, Any]:
+        eff = str(reasoning_effort or "high").strip().lower()
+        fam = (model_family or "generic").strip().lower()
+        if fam == "mistral5":
+            if eff in ("off", "none", "medium", "low"):
+                mapped = "low"
+            elif eff in ("xhigh", "max"):
+                mapped = "max"
+            else:
+                mapped = "high"
+            return {"enable_thinking": True, "reasoning_effort": mapped}
+        if fam == "museglimmer":
+            if eff == "off":
+                return {"enable_thinking": False, "reasoning_effort": "low"}
+            mapped = eff if eff in ("low", "high", "xhigh") else "high"
+            return {"enable_thinking": True, "reasoning_effort": mapped}
+        if eff == "off":
             return {"enable_thinking": False}
-        return {"enable_thinking": True, "reasoning_effort": reasoning_effort}
+        return {"enable_thinking": True, "reasoning_effort": eff}
 
     async def stream_chat(
         self,
@@ -275,7 +334,11 @@ class LlamaClient:
         session_id: str | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         """Emite eventos incrementales y al final un evento 'done' con StreamResult."""
-        eff_temp = 0.1 if reasoning_effort == "off" else temperature
+        family = self.active_model_family()
+        if family == "mistral5":
+            eff_temp = min(temperature, 0.3) if reasoning_effort == "off" else temperature
+        else:
+            eff_temp = 0.1 if reasoning_effort == "off" else temperature
         payload: dict[str, Any] = {
             "model": self.model_name,
             "messages": messages,
@@ -283,9 +346,15 @@ class LlamaClient:
             "max_tokens": max_tokens,
             "stream": True,
             "stream_options": {"include_usage": True},
-            "chat_template_kwargs": self.build_chat_template_kwargs(reasoning_effort),
+            "chat_template_kwargs": self.build_chat_template_kwargs(
+                reasoning_effort,
+                model_family=family,
+            ),
         }
-        if reasoning_effort != "off":
+        if family == "mistral5":
+            payload["top_p"] = 0.95
+            payload["min_p"] = 0.005
+        elif reasoning_effort != "off":
             payload["top_p"] = 0.95
             payload["top_k"] = 20
             payload["min_p"] = 0.0

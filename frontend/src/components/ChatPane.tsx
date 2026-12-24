@@ -1,22 +1,32 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useLazyCollapse } from '../utils/useLazyCollapse';
 import {
   AlertTriangle,
+  ArrowDown,
+  ArrowLeft,
+  ArrowUp,
   Brain,
   Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  ChevronUp,
   Copy,
   Cpu,
   Eye,
   FileText,
+  Gauge,
+  GitFork,
   History,
+  ListPlus,
+  Loader2,
   PauseCircle,
+  Pencil,
   Plus,
   RotateCcw,
   RotateCw,
   Search,
+  Send,
   Shield,
   Sparkles,
   Terminal,
@@ -37,6 +47,8 @@ import type {
   AgentMode,
   Attachment,
   BasaltPackInfo,
+  BtwItem,
+  ChatContentWidth,
   CommandApproval,
   CommandPolicy,
   DecisionType,
@@ -49,9 +61,11 @@ import type {
   PreviewGalleryPayload,
   QualityProfile,
   QuestionSubmitPayload,
+  QueuedMessage,
   ReasoningEffort,
   ReviewDecision,
   RunPhase,
+  SendShortcut,
   StreamingToolDraft,
   SubagentStatus,
   TaskStepItem,
@@ -69,6 +83,17 @@ interface ChatPaneProps {
   onCreateSession: () => void;
   onHandoffSession?: () => Promise<void> | void;
   handoffBusy?: boolean;
+  onForkSession?: (upToMessageId: string) => Promise<void> | void;
+  forkSourceSession?: { id: string; title: string } | null;
+  forkedFromMissing?: boolean;
+  onJumpToSession?: (sessionId: string) => void;
+  onOpenContextInspector?: () => void;
+  onCompactSession?: (focus?: string) => Promise<void> | void;
+  onAskBtw?: (question: string) => Promise<void> | void;
+  btwItems?: BtwItem[];
+  onDismissBtw?: (id: string) => void;
+  onClearBtw?: () => void;
+  compactingBusy?: boolean;
   lastVerificationSummary?: TurnVerificationSummary | null;
   qualityProfile?: QualityProfile;
   onChangeQualityProfile?: (profile: QualityProfile) => void;
@@ -131,6 +156,13 @@ interface ChatPaneProps {
     kind?: 'image' | 'video' | 'pdf',
   ) => void;
   onSendMessage: (content: string) => void;
+  queuedMessages?: QueuedMessage[];
+  onEnqueueMessage?: (content: string) => void;
+  onRemoveQueuedMessage?: (id: string) => void;
+  onEditQueuedMessage?: (id: string) => void;
+  onSendQueuedNow?: (id: string) => void;
+  sendShortcut?: SendShortcut;
+  chatContentWidth?: ChatContentWidth;
   onStopRun: () => void;
   onOpenProjectModal: () => void;
   onOpenFile: (path: string, line?: number) => void;
@@ -185,22 +217,24 @@ const CompactedContextBlock = memo(function CompactedContextBlock({ summary }: {
   const bodyMounted = useLazyCollapse(open);
 
   return (
-    <div className="thinking-box is-compacted">
-      <button
-        type="button"
-        className="thinking-toggle"
-        style={{ color: '#c4b5fd' }}
-        onClick={() => setOpen((v) => !v)}
-        aria-expanded={open}
-      >
-        <span>
-          Historial previo de esta sesion resumido automaticamente ({summary.length} caracteres)
-        </span>
-        {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-      </button>
-      <div className={`ag-collapse ${open ? 'is-open' : ''}`}>
+    <div className="compaction-boundary">
+      <div className="compaction-boundary-line" aria-hidden="true" />
+      <div className="compaction-boundary-center">
+        <button
+          type="button"
+          className="compaction-boundary-pill"
+          onClick={() => setOpen((v) => !v)}
+          aria-expanded={open}
+        >
+          <Sparkles size={11} />
+          <span>Contexto compactado ({summary.length} car.)</span>
+          {open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+        </button>
+      </div>
+      <div className="compaction-boundary-line" aria-hidden="true" />
+      <div className={`ag-collapse compaction-boundary-collapse ${open ? 'is-open' : ''}`}>
         <div className="ag-collapse-inner">
-          {bodyMounted && <div className="thinking-body">{summary}</div>}
+          {bodyMounted && <div className="thinking-body compaction-boundary-body">{summary}</div>}
         </div>
       </div>
     </div>
@@ -234,6 +268,124 @@ function computeDiffCountsFromText(diffText: string): { added: number; removed: 
   }
   return { added, removed };
 }
+
+function renderTextWithAutoLinks(text: string): ReactNode {
+  if (!text || !/https?:\/\//i.test(text)) return text;
+  const parts = text.split(/(https?:\/\/[^\s<>()]+[^\s<>().,;:!?'"])/gi);
+  return parts.map((part, idx) => {
+    if (/^https?:\/\//i.test(part)) {
+      return (
+        <a
+          key={idx}
+          href={part}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="chat-auto-link"
+        >
+          {part}
+        </a>
+      );
+    }
+    return part;
+  });
+}
+
+type GroupedToolEntry<T> =
+  | { kind: 'single'; item: T }
+  | { kind: 'subagent_group'; items: T[] };
+
+function groupConsecutiveSubagentCalls<T>(
+  items: T[],
+  isSubagent: (item: T) => boolean,
+): GroupedToolEntry<T>[] {
+  const result: GroupedToolEntry<T>[] = [];
+  let i = 0;
+  while (i < items.length) {
+    if (isSubagent(items[i])) {
+      let j = i;
+      while (j < items.length && isSubagent(items[j])) j += 1;
+      if (j - i >= 2) {
+        result.push({ kind: 'subagent_group', items: items.slice(i, j) });
+        i = j;
+        continue;
+      }
+    }
+    result.push({ kind: 'single', item: items[i] });
+    i += 1;
+  }
+  return result;
+}
+
+const SubagentGroupCard = memo(function SubagentGroupCard({
+  items,
+  onOpenFile,
+  onOpenDiff,
+  onOpenPreviewGallery,
+}: {
+  items: Array<{ id: string; argsText: string; outputText?: string; running?: boolean }>;
+  onOpenFile?: (path: string, line?: number) => void;
+  onOpenDiff?: (relPath: string, diffText?: string) => void;
+  onOpenPreviewGallery?: (gallery: PreviewGalleryPayload) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const bodyMounted = useLazyCollapse(open);
+  const runningCount = items.filter((it) => it.running).length;
+  const roles = useMemo(
+    () => items.map((it) => String(parseJsonObject(it.argsText).role ?? 'worker').trim() || 'worker'),
+    [items],
+  );
+  const shownRoles = roles.slice(0, 3);
+  const extraCount = roles.length - shownRoles.length;
+
+  return (
+    <div className="subagent-group-card">
+      <button
+        type="button"
+        className="subagent-group-toggle"
+        onClick={() => setOpen((v) => !v)}
+        aria-expanded={open}
+      >
+        <Sparkles size={12} style={{ color: 'var(--accent)', flexShrink: 0 }} />
+        <span className="subagent-group-title">
+          {items.length} subagentes{runningCount > 0 ? ` · ${runningCount} en curso` : ''}
+        </span>
+        <span className="subagent-group-roles">
+          {shownRoles.map((r, idx) => (
+            <span key={`${r}-${idx}`} className="subagent-group-chip" title={r}>
+              {r}
+            </span>
+          ))}
+          {extraCount > 0 && <span className="subagent-group-chip">+{extraCount}</span>}
+        </span>
+        {open ? (
+          <ChevronDown size={12} style={{ flexShrink: 0, color: 'var(--text-muted)' }} />
+        ) : (
+          <ChevronRight size={12} style={{ flexShrink: 0, color: 'var(--text-muted)' }} />
+        )}
+      </button>
+      <div className={`ag-collapse ${open ? 'is-open' : ''}`}>
+        <div className="ag-collapse-inner">
+          {bodyMounted && (
+            <div className="subagent-group-body">
+              {items.map((it) => (
+                <ToolCallCard
+                  key={it.id}
+                  name="run_subagent"
+                  argsText={it.argsText}
+                  outputText={it.outputText}
+                  running={Boolean(it.running)}
+                  onOpenFile={onOpenFile}
+                  onOpenDiff={onOpenDiff}
+                  onOpenPreviewGallery={onOpenPreviewGallery}
+                />
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+});
 
 function summarizeCommandFallback(command: string): string {
   const clean = command.replace(/\s+/g, ' ').trim();
@@ -875,17 +1027,34 @@ const TaskStepsCard = memo(function TaskStepsCard({
                   {noteText && visibleCalls.length > 0 && (
                     <div className="step-thought-text">{noteText}</div>
                   )}
-                  {visibleCalls.map((tc) => (
-                    <ToolCallCard
-                      key={tc.id}
-                      name={tc.function.name}
-                      argsText={tc.function.arguments}
-                      outputText={toolResultById.get(tc.id)}
-                      onOpenFile={onOpenFile}
-                      onOpenDiff={onOpenDiff}
-                      onOpenPreviewGallery={onOpenPreviewGallery}
-                    />
-                  ))}
+                  {groupConsecutiveSubagentCalls(
+                    visibleCalls,
+                    (tc) => tc.function.name === 'run_subagent',
+                  ).map((entry, gIdx) =>
+                    entry.kind === 'subagent_group' ? (
+                      <SubagentGroupCard
+                        key={`sg-${sm.id}-${gIdx}`}
+                        items={entry.items.map((tc) => ({
+                          id: tc.id,
+                          argsText: tc.function.arguments,
+                          outputText: toolResultById.get(tc.id),
+                        }))}
+                        onOpenFile={onOpenFile}
+                        onOpenDiff={onOpenDiff}
+                        onOpenPreviewGallery={onOpenPreviewGallery}
+                      />
+                    ) : (
+                      <ToolCallCard
+                        key={entry.item.id}
+                        name={entry.item.function.name}
+                        argsText={entry.item.function.arguments}
+                        outputText={toolResultById.get(entry.item.id)}
+                        onOpenFile={onOpenFile}
+                        onOpenDiff={onOpenDiff}
+                        onOpenPreviewGallery={onOpenPreviewGallery}
+                      />
+                    ),
+                  )}
                 </div>
               );
             })}
@@ -907,18 +1076,36 @@ const TaskStepsCard = memo(function TaskStepsCard({
                     </div>
                   </div>
                 ))}
-                {visibleLiveTools.map((lt) => (
-                  <ToolCallCard
-                    key={lt.tool_call_id}
-                    name={lt.name}
-                    argsText={JSON.stringify(lt.arguments)}
-                    outputText={lt.output}
-                    running={lt.status === 'running'}
-                    onOpenFile={onOpenFile}
-                    onOpenDiff={onOpenDiff}
-                    onOpenPreviewGallery={onOpenPreviewGallery}
-                  />
-                ))}
+                {groupConsecutiveSubagentCalls(
+                  visibleLiveTools,
+                  (lt) => lt.name === 'run_subagent',
+                ).map((entry, gIdx) =>
+                  entry.kind === 'subagent_group' ? (
+                    <SubagentGroupCard
+                      key={`lsg-${gIdx}`}
+                      items={entry.items.map((lt) => ({
+                        id: lt.tool_call_id,
+                        argsText: JSON.stringify(lt.arguments),
+                        outputText: lt.output,
+                        running: lt.status === 'running',
+                      }))}
+                      onOpenFile={onOpenFile}
+                      onOpenDiff={onOpenDiff}
+                      onOpenPreviewGallery={onOpenPreviewGallery}
+                    />
+                  ) : (
+                    <ToolCallCard
+                      key={entry.item.tool_call_id}
+                      name={entry.item.name}
+                      argsText={JSON.stringify(entry.item.arguments)}
+                      outputText={entry.item.output}
+                      running={entry.item.status === 'running'}
+                      onOpenFile={onOpenFile}
+                      onOpenDiff={onOpenDiff}
+                      onOpenPreviewGallery={onOpenPreviewGallery}
+                    />
+                  ),
+                )}
                 {activeLiveTool?.status !== 'running' && visibleDraftingTools.length === 0 && (
                   <div className="task-steps-live-row">
                     <span className={runPhase === 'waiting_approval' ? 'task-steps-summary waiting' : undefined}>
@@ -954,6 +1141,17 @@ export const ChatPane = memo(function ChatPane({
   onCreateSession,
   onHandoffSession,
   handoffBusy = false,
+  onForkSession,
+  forkSourceSession = null,
+  forkedFromMissing = false,
+  onJumpToSession,
+  onOpenContextInspector,
+  onCompactSession,
+  onAskBtw,
+  btwItems = [],
+  onDismissBtw,
+  onClearBtw,
+  compactingBusy = false,
   lastVerificationSummary = null,
   qualityProfile = 'max_quality',
   onChangeQualityProfile,
@@ -1009,6 +1207,13 @@ export const ChatPane = memo(function ChatPane({
   onRemoveAttachment,
   onPreviewAttachment,
   onSendMessage,
+  queuedMessages = [],
+  onEnqueueMessage,
+  onRemoveQueuedMessage,
+  onEditQueuedMessage,
+  onSendQueuedNow,
+  sendShortcut = 'enter',
+  chatContentWidth = 'normal',
   onStopRun,
   onOpenProjectModal,
   onOpenFile,
@@ -1023,6 +1228,13 @@ export const ChatPane = memo(function ChatPane({
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
   const [checkpointMenuMsgId, setCheckpointMenuMsgId] = useState<string | null>(null);
   const [restoringCheckpoint, setRestoringCheckpoint] = useState(false);
+  const [chatFindOpen, setChatFindOpen] = useState(false);
+  const [chatFindQuery, setChatFindQuery] = useState('');
+  const [chatFindIdx, setChatFindIdx] = useState(0);
+  const [showScrollTop, setShowScrollTop] = useState(false);
+  const [showScrollBottom, setShowScrollBottom] = useState(false);
+  const chatPaneRef = useRef<HTMLElement | null>(null);
+  const chatFindInputRef = useRef<HTMLInputElement | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const shouldAutoScrollRef = useRef(true);
   // Ancla de posicion cuando se prependean mensajes antiguos: tras el render
@@ -1138,6 +1350,10 @@ export const ChatPane = memo(function ChatPane({
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
     const atBottom = distanceFromBottom <= 64;
     shouldAutoScrollRef.current = atBottom;
+    const nextTop = el.scrollTop > 320;
+    const nextBottom = distanceFromBottom > 180;
+    setShowScrollTop((prev) => (prev === nextTop ? prev : nextTop));
+    setShowScrollBottom((prev) => (prev === nextBottom ? prev : nextBottom));
     // Cerca del inicio: pedir la siguiente pagina de mensajes antiguos.
     if (
       el.scrollTop < 120 &&
@@ -1178,7 +1394,20 @@ export const ChatPane = memo(function ChatPane({
   useEffect(() => {
     setCheckpointMenuMsgId(null);
     setCopiedMsgId(null);
+    setShowScrollTop(false);
+    setShowScrollBottom(false);
+    setChatFindOpen(false);
+    setChatFindQuery('');
+    setChatFindIdx(0);
   }, [projectId, sessionId]);
+
+  useEffect(() => {
+    if (!chatFindOpen) return;
+    window.requestAnimationFrame(() => {
+      chatFindInputRef.current?.focus();
+      chatFindInputRef.current?.select();
+    });
+  }, [chatFindOpen]);
 
   const visionSupported = visionMode !== 'off';
 
@@ -1257,6 +1486,44 @@ export const ChatPane = memo(function ChatPane({
     return map;
   }, [taskBlocks, diffs]);
 
+  const matchedBlockKeys = useMemo(() => {
+    if (!chatFindOpen) return [] as string[];
+    const q = chatFindQuery.trim().toLowerCase();
+    if (!q) return [] as string[];
+    const hits: string[] = [];
+    for (const blk of taskBlocks) {
+      const userMatch = (blk.userMsg?.content ?? '').toLowerCase().includes(q);
+      const asstMatch =
+        !userMatch &&
+        blk.assistantMsgs.some(
+          (m) =>
+            (m.content ?? '').toLowerCase().includes(q) ||
+            (m.reasoning_content ?? '').toLowerCase().includes(q),
+        );
+      if (userMatch || asstMatch) hits.push(blk.key);
+    }
+    return hits;
+  }, [chatFindOpen, taskBlocks, chatFindQuery]);
+
+  const matchedBlockKeySet = useMemo(() => new Set(matchedBlockKeys), [matchedBlockKeys]);
+  const safeFindIdx =
+    matchedBlockKeys.length > 0 ? Math.min(chatFindIdx, matchedBlockKeys.length - 1) : 0;
+  const currentMatchedBlockKey =
+    matchedBlockKeys.length > 0 ? matchedBlockKeys[safeFindIdx] : null;
+
+  useEffect(() => {
+    if (!chatFindOpen || !currentMatchedBlockKey) return;
+    const container = scrollContainerRef.current;
+    if (!container) return;
+    const nodes = container.querySelectorAll<HTMLElement>('[data-block-key]');
+    for (const node of nodes) {
+      if (node.dataset.blockKey === currentMatchedBlockKey) {
+        node.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        break;
+      }
+    }
+  }, [chatFindOpen, currentMatchedBlockKey, safeFindIdx]);
+
   const sessionCacheKey = sessionId ?? '__none__';
   if (seededSessionRef.current !== sessionCacheKey) {
     seededSessionRef.current = sessionCacheKey;
@@ -1271,7 +1538,23 @@ export const ChatPane = memo(function ChatPane({
 
   return (
     <main
+      ref={chatPaneRef}
+      tabIndex={-1}
+      data-chat-width={chatContentWidth}
       className="chat-pane"
+      onKeyDown={(e) => {
+        if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
+          if (chatPaneRef.current?.contains(document.activeElement)) {
+            e.preventDefault();
+            e.stopPropagation();
+            setChatFindOpen(true);
+            window.requestAnimationFrame(() => {
+              chatFindInputRef.current?.focus();
+              chatFindInputRef.current?.select();
+            });
+          }
+        }
+      }}
       onDragOver={(e) => {
         e.preventDefault();
         if (hasProject) setDragging(true);
@@ -1302,6 +1585,35 @@ export const ChatPane = memo(function ChatPane({
           {sessionTitle ?? 'Asistente GraviQwen 4'}
         </span>
         <div className="chat-pane-header-actions">
+          {hasSession && (
+            <button
+              type="button"
+              className="btn-icon-subtle"
+              onClick={() => {
+                setChatFindOpen(true);
+                window.requestAnimationFrame(() => {
+                  chatFindInputRef.current?.focus();
+                  chatFindInputRef.current?.select();
+                });
+              }}
+              title="Buscar en esta conversación (Ctrl+F)"
+              aria-label="Buscar en esta conversación"
+            >
+              <Search size={13} />
+            </button>
+          )}
+          {onOpenContextInspector && hasSession && (
+            <button
+              type="button"
+              className="chat-handoff-btn"
+              onClick={onOpenContextInspector}
+              disabled={compactingBusy}
+              title="Ver uso real de la ventana de contexto y compactar (/context)"
+            >
+              <Gauge size={12} />
+              <span>{compactingBusy ? 'Compactando...' : 'Contexto'}</span>
+            </button>
+          )}
           {onHandoffSession && hasSession && visibleMessages.length >= 2 && (
             <button
               type="button"
@@ -1327,6 +1639,98 @@ export const ChatPane = memo(function ChatPane({
         </div>
       </div>
 
+      {(forkSourceSession || forkedFromMissing) && (
+        <div className="fork-origin-banner" role="note">
+          <span className="fork-origin-text">
+            <GitFork size={12} style={{ color: 'var(--accent)', flexShrink: 0 }} />
+            <span>
+              {forkSourceSession
+                ? `Bifurcada de "${forkSourceSession.title}"`
+                : 'Conversación bifurcada de una sesión eliminada'}
+            </span>
+          </span>
+          {forkSourceSession && onJumpToSession && (
+            <button
+              type="button"
+              className="fork-origin-btn"
+              onClick={() => onJumpToSession(forkSourceSession.id)}
+              title="Volver a la conversación original"
+            >
+              <ArrowLeft size={11} />
+              <span>Original</span>
+            </button>
+          )}
+        </div>
+      )}
+
+      {chatFindOpen && (
+        <div className="chat-find-bar" role="search" aria-label="Buscar en el chat">
+          <div className="chat-find-input-wrap">
+            <Search size={12} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />
+            <input
+              ref={chatFindInputRef}
+              type="text"
+              className="chat-find-input"
+              value={chatFindQuery}
+              onChange={(e) => {
+                setChatFindQuery(e.target.value);
+                setChatFindIdx(0);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') {
+                  e.preventDefault();
+                  setChatFindOpen(false);
+                } else if (e.key === 'Enter' && matchedBlockKeys.length > 0) {
+                  e.preventDefault();
+                  const step = e.shiftKey ? -1 : 1;
+                  setChatFindIdx((prev) => (prev + step + matchedBlockKeys.length) % matchedBlockKeys.length);
+                }
+              }}
+              placeholder="Buscar en mensajes..."
+            />
+          </div>
+          <span className="chat-find-count">
+            {matchedBlockKeys.length > 0 ? `${safeFindIdx + 1}/${matchedBlockKeys.length}` : '0/0'}
+          </span>
+          <button
+            type="button"
+            className="btn-icon-subtle"
+            disabled={matchedBlockKeys.length === 0}
+            onClick={() =>
+              setChatFindIdx((prev) => (prev - 1 + matchedBlockKeys.length) % matchedBlockKeys.length)
+            }
+            title="Coincidencia anterior (Shift+Enter)"
+            aria-label="Coincidencia anterior"
+          >
+            <ChevronUp size={13} />
+          </button>
+          <button
+            type="button"
+            className="btn-icon-subtle"
+            disabled={matchedBlockKeys.length === 0}
+            onClick={() => setChatFindIdx((prev) => (prev + 1) % matchedBlockKeys.length)}
+            title="Siguiente coincidencia (Enter)"
+            aria-label="Siguiente coincidencia"
+          >
+            <ChevronDown size={13} />
+          </button>
+          <button
+            type="button"
+            className="btn-icon-subtle"
+            onClick={() => {
+              setChatFindOpen(false);
+              setChatFindQuery('');
+              setChatFindIdx(0);
+            }}
+            title="Cerrar búsqueda (Escape)"
+            aria-label="Cerrar búsqueda"
+          >
+            <X size={13} />
+          </button>
+        </div>
+      )}
+
+      <div className="chat-messages-shell">
       <div ref={scrollContainerRef} className="chat-messages" onScroll={handleChatScroll}>
         {!hasProject ? (
           <div className="empty-state">
@@ -1481,8 +1885,16 @@ export const ChatPane = memo(function ChatPane({
                 Boolean(finalMsg) ||
                 (isActiveBlock && Boolean(streamContent));
 
+              const isSearchMatch = matchedBlockKeySet.has(blk.key);
+              const isSearchCurrent = currentMatchedBlockKey === blk.key;
               return (
-                <div key={blk.key} className="chat-turn-block">
+                <div
+                  key={blk.key}
+                  data-block-key={blk.key}
+                  className={`chat-turn-block${isSearchMatch ? ' is-search-match' : ''}${
+                    isSearchCurrent ? ' is-search-current' : ''
+                  }`}
+                >
                   {blk.userMsg && (() => {
                     const userMsgId = blk.userMsg.id;
                     const userCreatedAt = String(blk.userMsg.created_at);
@@ -1532,7 +1944,9 @@ export const ChatPane = memo(function ChatPane({
                               })}
                             </div>
                           )}
-                          <div style={{ whiteSpace: 'pre-wrap' }}>{blk.userMsg.content}</div>
+                          <div style={{ whiteSpace: 'pre-wrap' }}>
+                            {renderTextWithAutoLinks(blk.userMsg.content ?? '')}
+                          </div>
                         </div>
                         {canRestoreCheckpoint && (
                           <div className="msg-user-actions">
@@ -1745,6 +2159,17 @@ export const ChatPane = memo(function ChatPane({
                                   <RotateCcw size={12} />
                                 </button>
                               )}
+                              {!isRunning && onForkSession && (
+                                <button
+                                  type="button"
+                                  className="msg-footer-btn"
+                                  onClick={() => void onForkSession(finalMsg.id)}
+                                  title="Bifurcar conversación desde este turno"
+                                  aria-label="Bifurcar desde este turno"
+                                >
+                                  <GitFork size={12} />
+                                </button>
+                              )}
                               {finalMsg.created_at && (
                                 <span className="msg-footer-time" title={new Date(finalMsg.created_at).toLocaleString()}>
                                   {formatRelativeTime(finalMsg.created_at)}
@@ -1950,6 +2375,39 @@ export const ChatPane = memo(function ChatPane({
           </>
         )}
       </div>
+      {(showScrollTop || showScrollBottom) && (
+        <div className="chat-scroll-fabs">
+          {showScrollTop && (
+            <button
+              type="button"
+              className="chat-scroll-fab"
+              onClick={() => {
+                scrollContainerRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+              }}
+              title="Ir al inicio de la conversación"
+              aria-label="Ir al inicio"
+            >
+              <ArrowUp size={14} />
+            </button>
+          )}
+          {showScrollBottom && (
+            <button
+              type="button"
+              className="chat-scroll-fab"
+              onClick={() => {
+                shouldAutoScrollRef.current = true;
+                const el = scrollContainerRef.current;
+                if (el) el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+              }}
+              title="Ir al final de la conversación"
+              aria-label="Ir al final"
+            >
+              <ArrowDown size={14} />
+            </button>
+          )}
+        </div>
+      )}
+      </div>
 
       {pendingQuestion && onAnswerQuestion && (
         <AskQuestionCard pendingQuestion={pendingQuestion} onSubmit={onAnswerQuestion} modelLabel={activeModelLabel} />
@@ -1965,11 +2423,131 @@ export const ChatPane = memo(function ChatPane({
       <PendingFilesDock
         diffs={diffs}
         projectRootPath={projectRootPath}
+        latestTurnStartedAt={
+          taskBlocks.length > 0 ? (taskBlocks[taskBlocks.length - 1].userMsg?.created_at ?? null) : null
+        }
         onReviewFiles={onReviewFiles}
         onOpenFile={(path, diffText) =>
           onOpenPendingDiff ? onOpenPendingDiff(path, diffText) : onOpenFile(path)
         }
+        onOpenConsolidatedDiff={
+          onOpenPendingDiff
+            ? (combinedDiff, fileCount) =>
+                onOpenPendingDiff(`Todos los cambios (${fileCount})`, combinedDiff)
+            : undefined
+        }
       />
+
+      {btwItems.length > 0 && (
+        <div className="btw-dock" aria-label="Preguntas rápidas al margen">
+          <div className="btw-dock-header">
+            <span className="btw-dock-title">
+              <Sparkles size={11} />
+              <span>Respuestas al margen (/btw) · Sin historial / KV intacto</span>
+            </span>
+            {onClearBtw && btwItems.length > 1 && (
+              <button type="button" className="btw-clear-btn" onClick={onClearBtw}>
+                Cerrar todas
+              </button>
+            )}
+          </div>
+          <div className="btw-dock-list">
+            {btwItems.map((item) => (
+              <div key={item.id} className="btw-card">
+                <div className="btw-card-head">
+                  <span className="btw-card-q">{item.question}</span>
+                  <div className="btw-card-meta">
+                    {typeof item.elapsedMs === 'number' && (
+                      <span>{(item.elapsedMs / 1000).toFixed(1)}s</span>
+                    )}
+                    {onDismissBtw && (
+                      <button
+                        type="button"
+                        className="btn-icon-subtle"
+                        onClick={() => onDismissBtw(item.id)}
+                        aria-label="Cerrar respuesta al margen"
+                      >
+                        <X size={12} />
+                      </button>
+                    )}
+                  </div>
+                </div>
+                {item.loading ? (
+                  <div className="btw-card-loading">
+                    <Loader2 size={12} className="spin" />
+                    <span>Consultando contexto actual sin modificar la sesión...</span>
+                  </div>
+                ) : item.error ? (
+                  <div className="btw-card-error">{item.error}</div>
+                ) : (
+                  <div className="btw-card-body">
+                    <MarkdownView content={item.answer ?? ''} />
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {queuedMessages.length > 0 && (
+        <div className="queue-dock" aria-label="Mensajes en cola">
+          <div className="queue-dock-header">
+            <span className="queue-dock-title">
+              <ListPlus size={12} />
+              <span>En cola ({queuedMessages.length})</span>
+            </span>
+            <span className="queue-dock-sub">
+              {isRunning ? 'Se enviará al terminar este turno' : 'Listo para enviar'}
+            </span>
+          </div>
+          <div className="queue-dock-list">
+            {queuedMessages.map((item, idx) => (
+              <div key={item.id} className="queue-item">
+                <span className="queue-item-idx">#{idx + 1}</span>
+                <span className="queue-item-text" title={item.content}>
+                  {item.content}
+                </span>
+                <div className="queue-item-actions">
+                  {!isRunning && onSendQueuedNow && (
+                    <button
+                      type="button"
+                      className="btn-icon-subtle"
+                      onClick={() => onSendQueuedNow(item.id)}
+                      title="Enviar ahora"
+                      aria-label="Enviar mensaje en cola ahora"
+                    >
+                      <Send size={12} />
+                    </button>
+                  )}
+                  {onEditQueuedMessage && (
+                    <button
+                      type="button"
+                      className="btn-icon-subtle"
+                      onClick={() => onEditQueuedMessage(item.id)}
+                      title="Editar en el compositor"
+                      aria-label="Editar mensaje en cola"
+                    >
+                      <Pencil size={12} />
+                    </button>
+                  )}
+                  {onRemoveQueuedMessage && (
+                    <button
+                      type="button"
+                      className="btn-icon-subtle"
+                      onClick={() => onRemoveQueuedMessage(item.id)}
+                      title="Quitar de la cola"
+                      aria-label="Quitar mensaje en cola"
+                    >
+                      <X size={12} />
+                    </button>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {errorMsg && (
         <div className="composer-error-wrap">
@@ -2009,6 +2587,9 @@ export const ChatPane = memo(function ChatPane({
         onActivateModel={onActivateModel}
         onOpenModelManager={onOpenModelManager}
         onCreateSession={onCreateSession}
+        onOpenContextInspector={onOpenContextInspector}
+        onCompactSession={onCompactSession}
+        onAskBtw={onAskBtw}
         dictationLanguage={dictationLanguage}
         autoRefineVoice={autoRefineVoice}
         pendingAttachments={pendingAttachments}
@@ -2017,6 +2598,8 @@ export const ChatPane = memo(function ChatPane({
         onRemoveAttachment={onRemoveAttachment}
         onPreviewAttachment={onPreviewAttachment}
         onSendMessage={onSendMessage}
+        onEnqueueMessage={onEnqueueMessage}
+        sendShortcut={sendShortcut}
         onStopRun={onStopRun}
         onOpenProjectModal={onOpenProjectModal}
         onReportError={onReportError}

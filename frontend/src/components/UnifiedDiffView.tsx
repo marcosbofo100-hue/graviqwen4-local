@@ -28,6 +28,7 @@ interface InlineChangeSpan {
 }
 
 type SideBySideRow =
+  | { kind: 'file'; path: string }
   | { kind: 'hunk'; text: string }
   | {
       kind: 'pair';
@@ -38,29 +39,41 @@ type SideBySideRow =
 
 const HUNK_RE = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@(.*)$/;
 
+function normalizeDiffEol(text: string): string {
+  return (text || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+}
+
 /**
  * Detecta un diff de archivo completamente nuevo: cabecera `--- /dev/null`
  * (o `--- a/...` con `+++ b/...` y sin hunk de eliminaciones). En ese caso no
  * existe version anterior y el visor lado a lado muestra una sola columna.
+ * Para diffs consolidados multi-archivo devuelve siempre false para no ocultar
+ * la columna Anterior de los archivos modificados.
  */
 export function isNewFileDiff(diffText: string): boolean {
   let sawNullOld = false;
   let sawNewHeader = false;
-  for (const raw of diffText.split('\n')) {
-    if (raw.startsWith('--- /dev/null')) {
+  let fileHeaders = 0;
+  let plusHeaders = 0;
+  for (const raw of normalizeDiffEol(diffText).split('\n')) {
+    if (raw.startsWith('diff --git ')) {
+      fileHeaders += 1;
+      if (fileHeaders > 1) return false;
+    } else if (raw.startsWith('--- /dev/null')) {
       sawNullOld = true;
     } else if (raw.startsWith('+++ ')) {
+      plusHeaders += 1;
+      if (plusHeaders > 1) return false;
       sawNewHeader = true;
     }
-    if (sawNullOld && sawNewHeader) return true;
   }
-  return false;
+  return sawNullOld && sawNewHeader;
 }
 
 export function computeDiffStats(diffText: string): { added: number; removed: number } {
   let added = 0;
   let removed = 0;
-  for (const line of diffText.split('\n')) {
+  for (const line of normalizeDiffEol(diffText).split('\n')) {
     if (line.startsWith('+') && !line.startsWith('+++')) added += 1;
     else if (line.startsWith('-') && !line.startsWith('---')) removed += 1;
   }
@@ -73,7 +86,7 @@ function parseUnifiedDiff(diffText: string): ParsedDiffLine[] {
   let oldLine = 0;
   let newLine = 0;
 
-  for (const raw of diffText.split('\n')) {
+  for (const raw of normalizeDiffEol(diffText).split('\n')) {
     const hunkMatch = HUNK_RE.exec(raw);
     if (hunkMatch) {
       oldLine = Number.parseInt(hunkMatch[1], 10);
@@ -188,6 +201,11 @@ function buildSideBySideRows(parsed: ParsedDiffLine[]): SideBySideRow[] {
 
   for (const item of parsed) {
     if (item.kind === 'meta') {
+      if (item.raw.startsWith('diff --git ')) {
+        flushPending();
+        const m = /^diff --git a\/(.+?) b\/(.+)$/.exec(item.raw);
+        rows.push({ kind: 'file', path: m ? m[2] : item.raw.slice('diff --git '.length).trim() });
+      }
       continue;
     }
     if (item.kind === 'hunk') {
@@ -239,6 +257,13 @@ export const UnifiedDiffView = memo(function UnifiedDiffView({
           <div className="diff-sbs-empty">Sin cambios visibles en este diff.</div>
         ) : (
           sbsRows.map((row, idx) => {
+            if (row.kind === 'file') {
+              return (
+                <div key={idx} className="diff-sbs-file-header">
+                  {row.path}
+                </div>
+              );
+            }
             if (row.kind === 'hunk') {
               return (
                 <div key={idx} className="diff-sbs-hunk">
@@ -335,7 +360,7 @@ export const UnifiedDiffView = memo(function UnifiedDiffView({
     );
   }
 
-  const lines = diffText.split('\n');
+  const lines = normalizeDiffEol(diffText).split('\n');
   return (
     <div className="diff-view">
       {lines.map((line, idx) => {

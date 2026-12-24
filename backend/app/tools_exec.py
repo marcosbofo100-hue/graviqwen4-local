@@ -11,6 +11,7 @@ import codecs
 import os
 import subprocess
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -19,6 +20,29 @@ from .workspace import resolve_safe_path
 
 
 BACKEND_VENV_DIR = (Path(__file__).resolve().parents[1] / ".venv").resolve()
+
+
+def _kill_process_tree(proc: subprocess.Popen[Any]) -> None:
+    """Termina de forma segura el subproceso y su arbol hijo (Windows/POSIX)."""
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+            )
+        except Exception:
+            pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        pass
 
 
 def _clean_child_env() -> dict[str, str]:
@@ -49,8 +73,11 @@ def execute_powershell_command(
     command: str,
     timeout_s: int = 60,
     on_output: Callable[[str, str], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[int, str, str]:
     """Ejecuta PowerShell de forma sincrona evitando bloqueos de pipes heredados en Windows."""
+    if cancel_event is not None and cancel_event.is_set():
+        return -2, "", "Comando cancelado por el usuario."
     cwd_path = resolve_safe_path(project_root, cwd_rel)
     if not cwd_path.exists() or not cwd_path.is_dir():
         return -1, "", f"Directorio de trabajo invalido: {cwd_rel}"
@@ -82,19 +109,22 @@ def execute_powershell_command(
             err_f.close()
 
         timed_out = False
-        if on_output is None:
+        cancelled = False
+        if on_output is None and cancel_event is None:
             try:
                 proc.wait(timeout=timeout_s)
             except subprocess.TimeoutExpired:
                 timed_out = True
         else:
-            dec_out = codecs.getincrementaldecoder("utf-8")(errors="replace")
-            dec_err = codecs.getincrementaldecoder("utf-8")(errors="replace")
+            dec_out = codecs.getincrementaldecoder("utf-8")(errors="replace") if on_output is not None else None
+            dec_err = codecs.getincrementaldecoder("utf-8")(errors="replace") if on_output is not None else None
             pos_out = 0
             pos_err = 0
 
             def _drain(final: bool = False) -> None:
                 nonlocal pos_out, pos_err
+                if on_output is None or dec_out is None or dec_err is None:
+                    return
                 for stream_name, p, pos_val, dec in (
                     ("stdout", out_path, pos_out, dec_out),
                     ("stderr", err_path, pos_err, dec_err),
@@ -120,6 +150,9 @@ def execute_powershell_command(
 
             deadline = time.monotonic() + timeout_s
             while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    cancelled = True
+                    break
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     timed_out = True
@@ -131,23 +164,8 @@ def execute_powershell_command(
                     _drain(final=False)
             _drain(final=True)
 
-        if timed_out:
-            if os.name == "nt":
-                subprocess.run(
-                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=5,
-                )
-            try:
-                proc.kill()
-            except OSError:
-                pass
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                pass
+        if timed_out or cancelled:
+            _kill_process_tree(proc)
 
         try:
             stdout = out_path.read_bytes().decode("utf-8", errors="replace")
@@ -157,6 +175,11 @@ def execute_powershell_command(
             stderr = err_path.read_bytes().decode("utf-8", errors="replace")
         except OSError:
             stderr = ""
+
+    if cancelled:
+        cancel_msg = "Comando cancelado por el usuario."
+        combined_err = f"{stderr.rstrip()}\n{cancel_msg}".strip() if stderr.strip() else cancel_msg
+        return -2, stdout, combined_err
 
     if timed_out:
         timeout_msg = f"Timeout ejecutando comando tras {timeout_s}s."

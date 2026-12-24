@@ -8,13 +8,17 @@ from typing import Any
 
 from fastapi import FastAPI, HTTPException, Query
 
+from ..llm_client import LlamaServerError
 from ..models import (
     ChatTurnRequest,
     CheckpointRestoreIn,
     DecisionIn,
     DiffReviewIn,
     QuestionResponseIn,
+    SessionBtwIn,
+    SessionCompactIn,
     SessionCreate,
+    SessionForkIn,
     SessionRenameIn,
 )
 from ..tools import apply_diff_on_disk, revert_diff_on_disk
@@ -62,10 +66,46 @@ def register(app: FastAPI, st: AppState) -> None:
 
     @app.patch("/api/sessions/{session_id}")
     def rename_session(session_id: str, body: SessionRenameIn) -> dict[str, Any]:
-        updated = storage.rename_session(session_id, body.title)
+        updated = storage.update_session_meta(
+            session_id,
+            title=body.title,
+            pinned=body.pinned,
+            archived=body.archived,
+        )
         if not updated:
             raise HTTPException(status_code=404, detail="Sesion no encontrada")
         return updated
+
+    @app.post("/api/sessions/{session_id}/fork")
+    def fork_session(session_id: str, body: SessionForkIn) -> dict[str, Any]:
+        src = storage.get_session(session_id)
+        if not src:
+            raise HTTPException(status_code=404, detail="Sesion no encontrada")
+        if orchestrator.is_running(session_id):
+            raise HTTPException(
+                status_code=409,
+                detail="Espera o detén la ejecución actual antes de bifurcar la sesión.",
+            )
+        proj = storage.get_project(src["project_id"])
+        if not proj:
+            raise HTTPException(status_code=404, detail="Proyecto no encontrado")
+        try:
+            new_session, copied_count = storage.fork_session(
+                session_id,
+                up_to_message_id=body.up_to_message_id,
+                title=body.title,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        if proj.get("is_scratch"):
+            src_dir = storage.resolve_workspace_root(proj, session_id)
+            dst_dir = storage.resolve_workspace_root(proj, new_session["id"])
+            if src_dir.is_dir() and src_dir != dst_dir:
+                try:
+                    shutil.copytree(src_dir, dst_dir, dirs_exist_ok=True)
+                except OSError:
+                    pass
+        return {"session": new_session, "copied_messages": copied_count}
 
     @app.get("/api/sessions/{session_id}/export")
     def export_session_markdown(session_id: str) -> dict[str, Any]:
@@ -112,6 +152,54 @@ def register(app: FastAPI, st: AppState) -> None:
         storage.update_session_settings(created["id"], compacted_summary=summary)
         fresh = storage.get_session(created["id"]) or created
         return {"session": fresh, "handoff_summary": summary}
+
+    @app.get("/api/sessions/{session_id}/context")
+    async def get_session_context(session_id: str) -> dict[str, Any]:
+        """Devuelve el desglose real de tokens de la ventana de contexto actual (/context)."""
+        try:
+            return await orchestrator.inspect_session_context(session_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/sessions/{session_id}/compact")
+    async def compact_session(session_id: str, body: SessionCompactIn) -> dict[str, Any]:
+        """Compacta manualmente el historial de una sesion (/compact [foco])."""
+        if not storage.get_session(session_id):
+            raise HTTPException(status_code=404, detail="Sesion no encontrada")
+        if orchestrator.is_running(session_id):
+            raise HTTPException(
+                status_code=409,
+                detail="Deten o espera a que termine la ejecucion activa antes de compactar.",
+            )
+
+        async def emit(ev: dict[str, Any]) -> None:
+            await hub.broadcast(session_id, ev)
+
+        try:
+            return await orchestrator.compact_session_manual(
+                session_id,
+                focus=body.focus,
+                keep_recent=body.keep_recent,
+                emit_event=emit,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/sessions/{session_id}/btw")
+    async def ask_session_btw(session_id: str, body: SessionBtwIn) -> dict[str, Any]:
+        """Responde una pregunta rapida al margen (/btw) sin escribir en el historial principal."""
+        if not storage.get_session(session_id):
+            raise HTTPException(status_code=404, detail="Sesion no encontrada")
+        try:
+            return await orchestrator.ask_side_question(session_id, body.question)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except LlamaServerError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
 
     def _attach_previews(messages: list[dict[str, Any]]) -> None:
         # Resolver previews de adjuntos en una sola consulta SQLite.

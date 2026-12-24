@@ -11,6 +11,11 @@ export interface ComposerTrigger {
 }
 
 export const SLASH_COMMANDS: SlashCommandItem[] = [
+  { command: '/btw', description: 'Pregunta rápida al margen (no ensucia el historial ni el KV cache)' },
+  { command: '/context', description: 'Abrir inspector de uso de contexto y archivos en foco' },
+  { command: '/compact', description: 'Compactar historial con foco opcional (/compact <qué conservar>)' },
+  { command: '/grill-me', description: 'Entrevista 1 pregunta a la vez para definir requisitos antes de editar' },
+  { command: '/learn', description: 'Guardar hallazgos verificados de esta sesión en .agents/rules/ o memoria' },
   { command: '/ejecutar', description: 'Cambiar a modo Ejecutar (edición directa)' },
   { command: '/orquestador', description: 'Cambiar a modo Orquestador (subagentes)' },
   { command: '/plan', description: 'Cambiar a modo Plan (solo lectura)' },

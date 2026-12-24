@@ -11,9 +11,12 @@ from typing import Any
 from .agent_context import (
     _append_text_note,
     _build_project_context_pack,
+    _compute_obsolete_read_tool_ids,
+    _extract_slash_directive,
     _format_editor_context_note,
     _format_project_memory_note,
     _prune_tool_output_content,
+    _stub_obsolete_tool_output,
     build_system_prefix,
 )
 from .models import EditorContextIn
@@ -162,6 +165,27 @@ class MessageBuildingMixin:
             mode_note = "\n\n[MODO PLANIFICACION: solo lectura + save_artifact. No intentes editar archivos ni ejecutar comandos.]"
         elif mode == "orchestrator":
             mode_note = "\n\n[MODO ORQUESTADOR: tienes `run_subagent(role, task, mode)`. Delega exploraciones o ediciones concretas a subagentes con contexto limpio antes de sintetizar o verificar la solucion final.]"
+        directive, _ = _extract_slash_directive(user_text)
+        if directive == "grill_me":
+            mode_note += (
+                "\n\n[MODO ENTREVISTA /GRILL-ME ACTIVO: NO edites archivos ni ejecutes comandos todavia. "
+                "Si necesitas entender el codigo real para hacer mejores preguntas, inspeccionalo en solo lectura "
+                "primero (`list_dir`, `grep_search`, `read_file`, `file_outline`). Luego entrevista al usuario haciendo "
+                "UNA SOLA pregunta concreta y de alto impacto por turno mediante `ask_question` (2 a 4 opciones claras, "
+                "marcando la recomendada con `(Recomendada)`). Cubre decisiones de diseno, alcances y casos borde una "
+                "pregunta a la vez hasta alinear completamente el plan; cuando no queden dudas, entrega un resumen claro "
+                "del acuerdo y espera confirmacion para implementar.]"
+            )
+        elif directive == "learn":
+            mode_note += (
+                "\n\n[MODO APRENDIZAJE /LEARN ACTIVO: Analiza esta conversacion y destila UNICAMENTE reglas, trampas "
+                "semanticas o comandos ya verificados (nada especulativo ni redundante). Elige el destino adecuado: "
+                "(1) Regla modular condicional en `.agents/rules/<slug>.md` con frontmatter YAML "
+                "(`---\\ntrigger: model_decision\\ndescription: <cuando aplicar>\\n---`) para reglas tecnicas del proyecto "
+                "sin engordar `AGENTS.md`, o (2) `remember_fact` para hechos cortos verificados (comandos de test/build, "
+                "restricciones). Antes de crear archivos, revisa `.agents/rules/` con `list_dir` para evitar duplicados "
+                "o fusionar si ya existe una regla del mismo tema.]"
+            )
         if is_scratch:
             mode_note += "\n\n[MODO SIN CARPETA DE PROYECTO: el usuario esta en una conversacion libre sin carpeta local abierta. No asumas codigo de ningun repositorio salvo archivos adjuntos o artefactos guardados con save_artifact.]"
         pack_note = ""
@@ -189,8 +213,19 @@ class MessageBuildingMixin:
         is_scratch: bool = False,
         prune_tools_before_rowid: int = 0,
         include_media: bool = True,
+        frozen_system_prefix: str | None = None,
     ) -> list[dict[str, Any]]:
-        messages: list[dict[str, Any]] = [{"role": "system", "content": build_system_prefix(project_root)}]
+        sys_prefix = (
+            frozen_system_prefix
+            or session.get("frozen_system_prefix")
+            or build_system_prefix(project_root)
+        )
+        messages: list[dict[str, Any]] = [{"role": "system", "content": sys_prefix}]
+        obsolete_tool_reasons = (
+            _compute_obsolete_read_tool_ids(history, before_rowid=prune_tools_before_rowid)
+            if prune_tools_before_rowid > 0
+            else {}
+        )
         turn_note = self._build_turn_context_note(
             mode=mode,
             is_scratch=is_scratch,
@@ -361,6 +396,10 @@ class MessageBuildingMixin:
                     and idx not in keep_tool_media_indices
                     and isinstance(tool_content, str)
                 ):
+                    if tc_id in obsolete_tool_reasons:
+                        tool_content = _stub_obsolete_tool_output(
+                            tool_content, obsolete_tool_reasons[tc_id]
+                        )
                     tool_content = _prune_tool_output_content(tool_content)
                 messages.append(
                     {

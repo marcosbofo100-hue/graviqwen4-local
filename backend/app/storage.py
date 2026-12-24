@@ -100,6 +100,11 @@ class Storage:
                     total_completion_tokens INTEGER NOT NULL DEFAULT 0,
                     compacted_summary TEXT,
                     compacted_before_rowid INTEGER NOT NULL DEFAULT 0,
+                    frozen_system_prefix TEXT,
+                    pinned INTEGER NOT NULL DEFAULT 0,
+                    archived INTEGER NOT NULL DEFAULT 0,
+                    forked_from_session_id TEXT,
+                    forked_from_message_id TEXT,
                     steps_json TEXT NOT NULL DEFAULT '[]',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
@@ -188,6 +193,26 @@ class Storage:
             if "steps_json" not in cols:
                 conn.execute(
                     "ALTER TABLE sessions ADD COLUMN steps_json TEXT NOT NULL DEFAULT '[]'"
+                )
+            if "frozen_system_prefix" not in cols:
+                conn.execute(
+                    "ALTER TABLE sessions ADD COLUMN frozen_system_prefix TEXT"
+                )
+            if "pinned" not in cols:
+                conn.execute(
+                    "ALTER TABLE sessions ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0"
+                )
+            if "archived" not in cols:
+                conn.execute(
+                    "ALTER TABLE sessions ADD COLUMN archived INTEGER NOT NULL DEFAULT 0"
+                )
+            if "forked_from_session_id" not in cols:
+                conn.execute(
+                    "ALTER TABLE sessions ADD COLUMN forked_from_session_id TEXT"
+                )
+            if "forked_from_message_id" not in cols:
+                conn.execute(
+                    "ALTER TABLE sessions ADD COLUMN forked_from_message_id TEXT"
                 )
             diff_cols = {r["name"] for r in conn.execute("PRAGMA table_info(diffs)").fetchall()}
             if "review_status" not in diff_cols:
@@ -309,6 +334,11 @@ class Storage:
             data["steps"] = parsed if isinstance(parsed, list) else []
         except (TypeError, json.JSONDecodeError):
             data["steps"] = []
+        data.setdefault("frozen_system_prefix", None)
+        data["pinned"] = bool(data.get("pinned", 0))
+        data["archived"] = bool(data.get("archived", 0))
+        data.setdefault("forked_from_session_id", None)
+        data.setdefault("forked_from_message_id", None)
         return data
 
     def create_session(self, project_id: str, title: str, mode: str, reasoning_effort: str) -> dict[str, Any]:
@@ -326,7 +356,7 @@ class Storage:
     def list_sessions(self, project_id: str) -> list[dict[str, Any]]:
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT * FROM sessions WHERE project_id = ? ORDER BY updated_at DESC",
+                "SELECT * FROM sessions WHERE project_id = ? ORDER BY archived ASC, pinned DESC, updated_at DESC",
                 (project_id,),
             ).fetchall()
             return [self._decode_session(r) for r in rows]
@@ -355,20 +385,161 @@ class Storage:
             cur = conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
             return cur.rowcount > 0
 
-    def rename_session(self, session_id: str, title: str) -> dict[str, Any] | None:
-        clean = (title or "").strip()[:120]
-        if not clean:
+    def update_session_meta(
+        self,
+        session_id: str,
+        *,
+        title: str | None = None,
+        pinned: bool | None = None,
+        archived: bool | None = None,
+    ) -> dict[str, Any] | None:
+        sets: list[str] = []
+        params: list[Any] = []
+        if title is not None:
+            clean = title.strip()[:120]
+            if clean:
+                sets.append("title = ?")
+                params.append(clean)
+                sets.append("updated_at = ?")
+                params.append(utc_now())
+        if pinned is not None:
+            sets.append("pinned = ?")
+            params.append(1 if pinned else 0)
+        if archived is not None:
+            sets.append("archived = ?")
+            params.append(1 if archived else 0)
+        if not sets:
             return self.get_session(session_id)
-        now = utc_now()
+        params.append(session_id)
         with self._connect() as conn:
             cur = conn.execute(
-                "UPDATE sessions SET title = ?, updated_at = ? WHERE id = ?",
-                (clean, now, session_id),
+                f"UPDATE sessions SET {', '.join(sets)} WHERE id = ?",
+                tuple(params),
             )
             if cur.rowcount == 0:
                 return None
             row = conn.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
-            return self._decode_session(dict(row)) if row else None
+            return self._decode_session(row) if row else None
+
+    def rename_session(self, session_id: str, title: str) -> dict[str, Any] | None:
+        return self.update_session_meta(session_id, title=title)
+
+    def fork_session(
+        self,
+        source_session_id: str,
+        *,
+        up_to_message_id: str | None = None,
+        title: str | None = None,
+    ) -> tuple[dict[str, Any], int]:
+        """Crea una sesion independiente copiando el historial hasta `up_to_message_id` inclusive."""
+        now = utc_now()
+        with self._connect() as conn:
+            src_row = conn.execute(
+                "SELECT * FROM sessions WHERE id = ?",
+                (source_session_id,),
+            ).fetchone()
+            if not src_row:
+                raise KeyError(f"Sesion no encontrada: {source_session_id}")
+            src = dict(src_row)
+            msg_rows = conn.execute(
+                "SELECT rowid AS _rowid, * FROM messages WHERE session_id = ? ORDER BY rowid ASC",
+                (source_session_id,),
+            ).fetchall()
+
+            if up_to_message_id:
+                cutoff_rowid: int | None = None
+                for mr in msg_rows:
+                    if str(mr["id"]) == up_to_message_id:
+                        cutoff_rowid = int(mr["_rowid"])
+                        break
+                if cutoff_rowid is None:
+                    raise KeyError(
+                        f"Mensaje no encontrado en la sesion: {up_to_message_id}"
+                    )
+                selected_rows = [mr for mr in msg_rows if int(mr["_rowid"]) <= cutoff_rowid]
+            else:
+                selected_rows = list(msg_rows)
+
+            clean_custom = (title or "").strip()[:120]
+            if clean_custom:
+                new_title = clean_custom
+            else:
+                base_title = str(src.get("title") or "Sesion").strip()
+                if base_title.endswith(" (rama)"):
+                    base_title = base_title[: -len(" (rama)")].strip()
+                new_title = f"{base_title[:110]} (rama)"
+
+            new_sid = new_id()
+            src_compact_cutoff = int(src.get("compacted_before_rowid") or 0)
+            src_compact_summary = src.get("compacted_summary")
+            new_compact_summary: str | None = None
+            new_compact_cutoff = 0
+
+            conn.execute(
+                """INSERT INTO sessions
+                   (id, project_id, title, mode, reasoning_effort,
+                    compacted_summary, compacted_before_rowid, frozen_system_prefix,
+                    pinned, archived, forked_from_session_id, forked_from_message_id,
+                    steps_json, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, '[]', ?, ?)""",
+                (
+                    new_sid,
+                    src["project_id"],
+                    new_title,
+                    src["mode"],
+                    src["reasoning_effort"],
+                    None,
+                    0,
+                    src.get("frozen_system_prefix"),
+                    source_session_id,
+                    up_to_message_id,
+                    now,
+                    now,
+                ),
+            )
+
+            for mr in selected_rows:
+                cur = conn.execute(
+                    """INSERT INTO messages
+                       (id, session_id, role, content, reasoning_content, tool_calls_json,
+                        tool_call_id, attachments_json, usage_json, context_note, created_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        new_id(),
+                        new_sid,
+                        mr["role"],
+                        mr["content"],
+                        mr["reasoning_content"],
+                        mr["tool_calls_json"],
+                        mr["tool_call_id"],
+                        mr["attachments_json"],
+                        mr["usage_json"],
+                        mr["context_note"],
+                        mr["created_at"],
+                    ),
+                )
+                if (
+                    src_compact_summary
+                    and src_compact_cutoff > 0
+                    and new_compact_cutoff == 0
+                    and int(mr["_rowid"]) >= src_compact_cutoff
+                ):
+                    new_compact_cutoff = int(cur.lastrowid or 0)
+                    new_compact_summary = str(src_compact_summary)
+
+            if src_compact_summary and new_compact_summary is not None and new_compact_cutoff > 0:
+                conn.execute(
+                    "UPDATE sessions SET compacted_summary = ?, compacted_before_rowid = ? WHERE id = ?",
+                    (new_compact_summary, new_compact_cutoff, new_sid),
+                )
+            elif src_compact_summary and not up_to_message_id and src_compact_cutoff == 0:
+                conn.execute(
+                    "UPDATE sessions SET compacted_summary = ?, compacted_before_rowid = 0 WHERE id = ?",
+                    (str(src_compact_summary), new_sid),
+                )
+
+            created_row = conn.execute("SELECT * FROM sessions WHERE id = ?", (new_sid,)).fetchone()
+            return self._decode_session(created_row), len(selected_rows)
 
     def search_project_messages(
         self,
@@ -438,6 +609,8 @@ class Storage:
         reasoning_effort: str | None = None,
         compacted_summary: str | None = None,
         compacted_before_rowid: int | None = None,
+        frozen_system_prefix: str | None = None,
+        clear_frozen_system_prefix: bool = False,
         add_prompt_tokens: int = 0,
         add_completion_tokens: int = 0,
     ) -> None:
@@ -446,12 +619,22 @@ class Storage:
             row = conn.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
             if not row:
                 return
+            next_frozen_prefix = (
+                None
+                if clear_frozen_system_prefix
+                else (
+                    frozen_system_prefix
+                    if frozen_system_prefix is not None
+                    else (row["frozen_system_prefix"] if "frozen_system_prefix" in row.keys() else None)
+                )
+            )
             conn.execute(
                 """UPDATE sessions
                    SET mode = ?,
                        reasoning_effort = ?,
                        compacted_summary = ?,
                        compacted_before_rowid = ?,
+                       frozen_system_prefix = ?,
                        total_prompt_tokens = total_prompt_tokens + ?,
                        total_completion_tokens = total_completion_tokens + ?,
                        updated_at = ?
@@ -461,6 +644,7 @@ class Storage:
                     reasoning_effort or row["reasoning_effort"],
                     compacted_summary if compacted_summary is not None else row["compacted_summary"],
                     compacted_before_rowid if compacted_before_rowid is not None else row["compacted_before_rowid"],
+                    next_frozen_prefix,
                     add_prompt_tokens,
                     add_completion_tokens,
                     now,

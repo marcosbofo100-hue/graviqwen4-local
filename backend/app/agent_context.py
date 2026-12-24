@@ -469,6 +469,154 @@ def _prune_tool_output_content(
     return compact if len(compact) < len(raw_content) else raw_content
 
 
+def _norm_tool_path(raw: Any) -> str:
+    return re.sub(r"^(?:\./)+", "", str(raw or "").strip().replace("\\", "/")).lower()
+
+
+def _compute_obsolete_read_tool_ids(
+    history: list[dict[str, Any]],
+    *,
+    before_rowid: int,
+) -> dict[str, str]:
+    """Identifica salidas de `read_file`/`file_outline` superadas por lecturas o ediciones posteriores.
+
+    Solo retorna `tool_call_id`s cuyo mensaje `role == 'tool'` tenga `0 < _rowid < before_rowid`
+    para respetar el corte congelado de Nivel 1 y no invalidar el sufijo vivo del KV Cache.
+    """
+    if before_rowid <= 0 or not history:
+        return {}
+
+    tool_ok_by_id: dict[str, bool] = {}
+    for msg in history:
+        if msg.get("role") != "tool":
+            continue
+        tid = str(msg.get("tool_call_id") or "")
+        if not tid:
+            continue
+        raw_out = msg.get("content") or ""
+        if isinstance(raw_out, str) and raw_out.strip().startswith("{"):
+            try:
+                parsed_out = json.loads(raw_out)
+                if isinstance(parsed_out, dict) and isinstance(parsed_out.get("ok"), bool):
+                    tool_ok_by_id[tid] = bool(parsed_out["ok"])
+                    continue
+            except (TypeError, ValueError, json.JSONDecodeError):
+                pass
+        tool_ok_by_id[tid] = True
+
+    tracked_tools = {"read_file", "file_outline", "edit_file", "write_file", "delete_file"}
+    reads_by_path: dict[str, list[tuple[str, str, int, int]]] = {}  # norm_path -> [(tc_id, display_path, start, end)]
+    outlines_by_path: dict[str, list[tuple[str, str]]] = {}  # norm_path -> [(tc_id, display_path)]
+    superseded: dict[str, str] = {}
+
+    for msg in history:
+        if msg.get("role") != "assistant":
+            continue
+        for tc in msg.get("tool_calls") or []:
+            if not isinstance(tc, dict):
+                continue
+            fn = tc.get("function") or {}
+            name = str(fn.get("name") or "")
+            if name not in tracked_tools:
+                continue
+            tc_id = str(tc.get("id") or "")
+            if not tc_id:
+                continue
+            if tc_id in tool_ok_by_id and not tool_ok_by_id[tc_id]:
+                continue
+            raw_args = fn.get("arguments") or "{}"
+            try:
+                args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
+            except (TypeError, ValueError, json.JSONDecodeError):
+                continue
+            if not isinstance(args, dict):
+                continue
+            display_path = str(args.get("path") or "").strip()
+            norm_path = _norm_tool_path(display_path)
+            if not norm_path:
+                continue
+
+            if name == "read_file":
+                try:
+                    start = max(1, int(args.get("start_line") or 1))
+                except (TypeError, ValueError):
+                    start = 1
+                try:
+                    end = max(start, int(args.get("end_line") or (start + 199)))
+                except (TypeError, ValueError):
+                    end = start + 199
+                if (end - start + 1) > 400:
+                    end = start + 399
+                prev_reads = reads_by_path.get(norm_path, [])
+                kept: list[tuple[str, str, int, int]] = []
+                for prev_id, prev_disp, p_start, p_end in prev_reads:
+                    if start <= p_start and end >= p_end:
+                        superseded[prev_id] = (
+                            f"Lectura previa de '{prev_disp}' reemplazada por una lectura posterior."
+                        )
+                    else:
+                        kept.append((prev_id, prev_disp, p_start, p_end))
+                kept.append((tc_id, display_path, start, end))
+                reads_by_path[norm_path] = kept
+            elif name == "file_outline":
+                prev_outlines = outlines_by_path.get(norm_path, [])
+                for prev_id, prev_disp in prev_outlines:
+                    superseded[prev_id] = (
+                        f"Lectura previa de '{prev_disp}' reemplazada por una lectura posterior."
+                    )
+                outlines_by_path[norm_path] = [(tc_id, display_path)]
+            else:
+                for prev_id, prev_disp, _, _ in reads_by_path.pop(norm_path, []):
+                    superseded[prev_id] = (
+                        f"Lectura previa de '{prev_disp}' reemplazada por modificacion posterior."
+                    )
+                for prev_id, prev_disp in outlines_by_path.pop(norm_path, []):
+                    superseded[prev_id] = (
+                        f"Lectura previa de '{prev_disp}' reemplazada por modificacion posterior."
+                    )
+
+    if not superseded:
+        return {}
+
+    eligible: dict[str, str] = {}
+    for msg in history:
+        if msg.get("role") != "tool":
+            continue
+        rid = int(msg.get("_rowid") or 0)
+        if not (0 < rid < before_rowid):
+            continue
+        tc_id = str(msg.get("tool_call_id") or "")
+        if tc_id in superseded:
+            eligible[tc_id] = superseded[tc_id]
+    return eligible
+
+
+_STUB_KEEP_KEYS = ("ok", "path", "start_line", "end_line", "total_lines", "symbol_count")
+
+
+def _stub_obsolete_tool_output(raw_content: str, reason: str) -> str:
+    """Reemplaza una salida de lectura obsoleta por un stub JSON compacto conservando metadatos."""
+    if not raw_content or len(raw_content) <= 320:
+        return raw_content
+    if '"attachment_id"' in raw_content:
+        return raw_content
+    try:
+        parsed = json.loads(raw_content)
+    except (json.JSONDecodeError, TypeError, ValueError):
+        return raw_content
+    if not isinstance(parsed, dict):
+        return raw_content
+
+    stub: dict[str, Any] = {}
+    for key in _STUB_KEEP_KEYS:
+        if key in parsed:
+            stub[key] = parsed[key]
+    stub["_superseded"] = True
+    stub["_note"] = reason
+    compact = json.dumps(stub, ensure_ascii=False)
+    return compact if len(compact) < len(raw_content) else raw_content
+
+
 def _fit_messages_to_context(
     messages: list[dict[str, Any]],
     *,
@@ -586,6 +734,28 @@ def _append_text_note(content: str | list[dict[str, Any]], note: str) -> str | l
     if isinstance(content, str):
         return content + note
     return [*content, {"type": "text", "text": note}]
+
+
+def _extract_slash_directive(user_text: str) -> tuple[str | None, str]:
+    """Detecta directivas slash de turno (/grill-me, /plan /grill-me, /learn) al inicio."""
+    raw = (user_text or "").strip()
+    if not raw.startswith("/"):
+        return None, user_text
+    m_grill = re.match(
+        r"^(?:/plan\s+/grill-me|/grill-me\s+/plan|/grill-me)(?:\s+(.*))?$",
+        raw,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    if m_grill:
+        return "grill_me", (m_grill.group(1) or "").strip()
+    m_learn = re.match(
+        r"^/learn(?:\s+(.*))?$",
+        raw,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    if m_learn:
+        return "learn", (m_learn.group(1) or "").strip()
+    return None, user_text
 
 
 def build_system_prefix(project_root: Path) -> str:

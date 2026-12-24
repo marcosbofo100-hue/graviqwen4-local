@@ -10,6 +10,7 @@ import {
   FileText,
   FolderOpen,
   Image as ImageIcon,
+  ListPlus,
   Loader2,
   Lock,
   Mic,
@@ -35,6 +36,7 @@ import type {
   LocalModelInfo,
   QualityProfile,
   ReasoningEffort,
+  SendShortcut,
 } from '../types';
 import {
   SLASH_COMMANDS,
@@ -72,6 +74,9 @@ interface ChatComposerProps {
   onActivateModel: (modelPath: string) => Promise<void>;
   onOpenModelManager: () => void;
   onCreateSession: () => void;
+  onOpenContextInspector?: () => void;
+  onCompactSession?: (focus?: string) => Promise<void> | void;
+  onAskBtw?: (question: string) => Promise<void> | void;
   dictationLanguage: DictationLanguage;
   autoRefineVoice: boolean;
   pendingAttachments: Attachment[];
@@ -84,6 +89,8 @@ interface ChatComposerProps {
     kind?: 'image' | 'video' | 'pdf',
   ) => void;
   onSendMessage: (content: string) => void;
+  onEnqueueMessage?: (content: string) => void;
+  sendShortcut?: SendShortcut;
   onStopRun: () => void;
   onOpenProjectModal: () => void;
   onReportError: (msg: string) => void;
@@ -194,6 +201,9 @@ export const ChatComposer = memo(function ChatComposer({
   onActivateModel,
   onOpenModelManager,
   onCreateSession,
+  onOpenContextInspector,
+  onCompactSession,
+  onAskBtw,
   dictationLanguage,
   autoRefineVoice,
   pendingAttachments,
@@ -202,6 +212,8 @@ export const ChatComposer = memo(function ChatComposer({
   onRemoveAttachment,
   onPreviewAttachment,
   onSendMessage,
+  onEnqueueMessage,
+  sendShortcut = 'enter',
   onStopRun,
   onOpenProjectModal,
   onReportError,
@@ -508,6 +520,60 @@ export const ChatComposer = memo(function ChatComposer({
     }
     const next = (draft.slice(0, trigger.start) + draft.slice(trigger.end)).replace(/^\s+/, '');
     setDraft(next);
+    if (item.command === '/context') {
+      onOpenContextInspector?.();
+      window.requestAnimationFrame(() => textareaRef.current?.focus());
+      return;
+    }
+    if (item.command === '/btw') {
+      setDraft('/btw ');
+      window.requestAnimationFrame(() => {
+        const ta = textareaRef.current;
+        if (ta) {
+          ta.focus();
+          ta.setSelectionRange(5, 5);
+        }
+      });
+      return;
+    }
+    if (item.command === '/compact') {
+      setDraft('/compact ');
+      window.requestAnimationFrame(() => {
+        const ta = textareaRef.current;
+        if (ta) {
+          ta.focus();
+          ta.setSelectionRange(9, 9);
+        }
+      });
+      return;
+    }
+    if (item.command === '/grill-me') {
+      const rest = next.trimStart();
+      const prefix = /^\/plan\b/i.test(rest) ? '/plan /grill-me ' : '/grill-me ';
+      const body = rest.replace(/^\/plan\s*/i, '').replace(/^\/grill-me\s*/i, '');
+      const updated = `${prefix}${body}`;
+      setDraft(updated);
+      window.requestAnimationFrame(() => {
+        const ta = textareaRef.current;
+        if (ta) {
+          ta.focus();
+          ta.setSelectionRange(prefix.length, prefix.length);
+        }
+      });
+      return;
+    }
+    if (item.command === '/learn') {
+      const updated = next.trim() ? `/learn ${next.trim()}` : '/learn ';
+      setDraft(updated);
+      window.requestAnimationFrame(() => {
+        const ta = textareaRef.current;
+        if (ta) {
+          ta.focus();
+          ta.setSelectionRange(updated.length, updated.length);
+        }
+      });
+      return;
+    }
     if (item.command === '/ejecutar') onChangeMode('execute');
     else if (item.command === '/orquestador') onChangeMode('orchestrator');
     else if (item.command === '/plan') onChangeMode('plan');
@@ -538,7 +604,43 @@ export const ChatComposer = memo(function ChatComposer({
 
   function submitDraft() {
     const trimmed = draft.trim();
-    if (!trimmed || !hasSession || isRunning) return;
+    if (!trimmed || !hasSession) return;
+    if (trimmed === '/context') {
+      setComposerTrigger(null);
+      setDraft('');
+      onOpenContextInspector?.();
+      return;
+    }
+    if (/^\/btw(?:\s+|$)/i.test(trimmed)) {
+      const q = trimmed.replace(/^\/btw\s*/i, '').trim();
+      if (!q) {
+        onReportError('Escribe tu pregunta rápida después de /btw (ej. /btw ¿qué archivo maneja auth?).');
+        return;
+      }
+      setComposerTrigger(null);
+      setDraft('');
+      void onAskBtw?.(q);
+      return;
+    }
+    if (/^\/compact(?:\s+|$)/i.test(trimmed)) {
+      if (isRunning) {
+        onReportError('Espera o detén la ejecución actual antes de usar /compact.');
+        return;
+      }
+      const focus = trimmed.replace(/^\/compact\s*/i, '').trim();
+      setComposerTrigger(null);
+      setDraft('');
+      void onCompactSession?.(focus);
+      return;
+    }
+    if (isRunning) {
+      if (onEnqueueMessage) {
+        setComposerTrigger(null);
+        setDraft('');
+        onEnqueueMessage(trimmed);
+      }
+      return;
+    }
     setComposerTrigger(null);
     setDraft('');
     // Marcar que el proximo cambio de `messages` (cuando el mensaje ya este
@@ -576,7 +678,11 @@ export const ChatComposer = memo(function ChatComposer({
         return;
       }
     }
-    if (e.key === 'Enter' && !e.shiftKey) {
+    const isSendCombo =
+      sendShortcut === 'ctrl_enter'
+        ? e.key === 'Enter' && (e.ctrlKey || e.metaKey)
+        : e.key === 'Enter' && !e.shiftKey;
+    if (isSendCombo) {
       e.preventDefault();
       submitDraft();
     }
@@ -769,11 +875,15 @@ export const ChatComposer = memo(function ChatComposer({
                 ? 'Procesando dictado...'
                 : !hasProject
                   ? 'Conectando con el espacio de trabajo...'
-                  : isScratchWorkspace
-                    ? 'Pregunta lo que quieras, / para acciones'
-                    : 'Pregunta lo que quieras, @ para mencionar archivos, / para acciones'
+                  : isRunning
+                    ? 'Escribe el siguiente mensaje para ponerlo en cola (o /btw para preguntar al margen)...'
+                    : sendShortcut === 'ctrl_enter'
+                      ? 'Pregunta lo que quieras, / para acciones (Ctrl+Enter para enviar)'
+                      : isScratchWorkspace
+                        ? 'Pregunta lo que quieras, / para acciones'
+                        : 'Pregunta lo que quieras, @ para mencionar archivos, / para acciones'
           }
-          disabled={!hasSession || isRunning || dictationState !== 'idle'}
+          disabled={!hasSession || dictationState !== 'idle'}
         />
 
         <div ref={footerRef} className="composer-footer">
@@ -1229,24 +1339,43 @@ export const ChatComposer = memo(function ChatComposer({
             </button>
 
             {isRunning ? (
-              <button
-                type="button"
-                className="composer-send-btn stop"
-                onClick={onStopRun}
-                title="Detener ejecución"
-                aria-label="Detener"
-              >
-                <svg width="11" height="11" viewBox="0 0 12 12" aria-hidden="true">
-                  <rect x="1.5" y="1.5" width="9" height="9" rx="2.2" fill="currentColor" />
-                </svg>
-              </button>
+              <div className="composer-running-actions">
+                {onEnqueueMessage && (
+                  <button
+                    type="button"
+                    className="composer-enqueue-btn"
+                    onClick={submitDraft}
+                    disabled={!hasSession || !draft.trim() || dictationState !== 'idle'}
+                    title={
+                      sendShortcut === 'ctrl_enter'
+                        ? 'Añadir a la cola (Ctrl+Enter)'
+                        : 'Añadir a la cola para enviarse al terminar este turno'
+                    }
+                    aria-label="Encolar mensaje"
+                  >
+                    <ListPlus size={14} />
+                    <span>Encolar</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="composer-send-btn stop"
+                  onClick={onStopRun}
+                  title="Detener ejecución"
+                  aria-label="Detener"
+                >
+                  <svg width="11" height="11" viewBox="0 0 12 12" aria-hidden="true">
+                    <rect x="1.5" y="1.5" width="9" height="9" rx="2.2" fill="currentColor" />
+                  </svg>
+                </button>
+              </div>
             ) : (
               <button
                 type="button"
                 className="composer-send-btn"
                 onClick={submitDraft}
                 disabled={!hasSession || !draft.trim() || uploadingMedia || dictationState !== 'idle'}
-                title="Enviar (Enter)"
+                title={sendShortcut === 'ctrl_enter' ? 'Enviar (Ctrl+Enter)' : 'Enviar (Enter)'}
                 aria-label="Enviar"
               >
                 <ArrowRight size={15} />

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import threading
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -21,6 +22,7 @@ from .agent_context import (
     _detect_project_verification_hint,
     _detect_redundant_shell_read_cmd,
     _estimate_payload_tokens,
+    _extract_slash_directive,
     _fit_messages_to_context,
     _is_verification_command,
     _resolve_auto_reasoning_effort,
@@ -67,6 +69,7 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
         self.gpu_yield = gpu_yield
         self._inference_lock = asyncio.Lock()
         self._cancel_events: dict[str, asyncio.Event] = {}
+        self._thread_cancel_events: dict[str, threading.Event] = {}
         self._running_sessions: set[str] = set()
 
     async def _resolve_vision_supported(self) -> bool:
@@ -88,11 +91,17 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
 
     def cancel_session(self, session_id: str) -> bool:
         ev = self._cancel_events.get(session_id)
-        if ev:
+        t_ev = self._thread_cancel_events.get(session_id)
+        hit = False
+        if ev is not None:
             ev.set()
+            hit = True
+        if t_ev is not None:
+            t_ev.set()
+            hit = True
+        if hit:
             self.approvals.cancel_session(session_id)
-            return True
-        return False
+        return hit
 
     @asynccontextmanager
     async def _inference_turn(
@@ -210,6 +219,7 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
         turn_edited_files: list[str] | None = None,
         emit_event: Callable[[dict[str, Any]], Awaitable[None]],
         cancel_ev: asyncio.Event,
+        thread_cancel_ev: threading.Event | None = None,
         args: dict[str, Any],
     ) -> dict[str, Any]:
         """Ejecuta un subagente secuencial con historial aislado sin saturar la ventana principal."""
@@ -265,6 +275,7 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
             subagent_runner=None,
             gpu_yield=self.gpu_yield,
             auto_yield_gpu=auto_yield_gpu,
+            cancel_event=thread_cancel_ev,
         )
 
         # Reutilizar build_system_prefix(project_root) preserva reglas/AGENTS.md y favorece el KV Prefix Cache
@@ -431,16 +442,19 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
         if not final_summary:
             final_summary = f"Subagente '{role}' completo {steps_used} pasos."
 
+        was_cancelled = cancel_ev.is_set()
         await emit_event(
             {
                 "type": "subagent_finished",
                 "role": role,
                 "steps_used": steps_used,
                 "files_touched": sorted(files_touched),
+                **({"cancelled": True} if was_cancelled else {}),
             }
         )
         result_payload: dict[str, Any] = {
-            "ok": True,
+            "ok": not was_cancelled,
+            **({"cancelled": True} if was_cancelled else {}),
             "role": role,
             "mode": sub_mode,
             "steps_used": steps_used,
@@ -470,8 +484,13 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
 
         project_root = self.storage.resolve_workspace_root(project, session_id)
         cancel_ev = asyncio.Event()
+        thread_cancel_ev = threading.Event()
         self._cancel_events[session_id] = cancel_ev
+        self._thread_cancel_events[session_id] = thread_cancel_ev
         self._running_sessions.add(session_id)
+        slash_directive, _ = _extract_slash_directive(req.content)
+        effective_mode = "plan" if slash_directive == "grill_me" else req.mode
+        all_edited_files_in_turn: list[str] = []
 
         try:
             self.storage.update_session_settings(
@@ -479,6 +498,13 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                 mode=req.mode,
                 reasoning_effort=req.reasoning_effort,
             )
+            if not session.get("frozen_system_prefix"):
+                fresh_prefix = build_system_prefix(project_root)
+                self.storage.update_session_settings(
+                    session_id,
+                    frozen_system_prefix=fresh_prefix,
+                )
+                session = {**session, "frozen_system_prefix": fresh_prefix}
             prior_msgs = self.storage.list_recent_llm_messages(
                 session_id,
                 int(session.get("compacted_before_rowid") or 0),
@@ -543,7 +569,7 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
             )
             user_context_note = await asyncio.to_thread(
                 self._build_turn_context_note,
-                mode=req.mode,
+                mode=effective_mode,
                 is_scratch=bool(project.get("is_scratch")),
                 editor_context=req.editor_context,
                 project_root=project_root if self.settings.ctx_size >= 4096 else None,
@@ -599,6 +625,7 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                     turn_edited_files=list(all_edited_files_in_turn) if all_edited_files_in_turn else None,
                     emit_event=emit_event,
                     cancel_ev=cancel_ev,
+                    thread_cancel_ev=thread_cancel_ev,
                     args=sa_args,
                 )
 
@@ -609,20 +636,21 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                 storage=self.storage,
                 approvals=self.approvals,
                 emit_event=emit_event,
-                mode=req.mode,
+                mode=effective_mode,
                 diff_policy=req.diff_policy,
                 auto_approve_readonly_cmds=req.auto_approve_readonly_cmds,
                 command_policy=effective_cmd_policy,
                 allowed_prefixes_provider=_allowed_prefixes_cb,
                 command_timeout_s=self.settings.command_timeout_s,
-                subagent_runner=_subagent_cb if req.mode in ("execute", "orchestrator") else None,
+                subagent_runner=_subagent_cb if effective_mode in ("execute", "orchestrator") else None,
                 prior_done_step_titles=prior_done_step_titles,
                 gpu_yield=self.gpu_yield,
                 auto_yield_gpu=effective_auto_yield_gpu,
+                cancel_event=thread_cancel_ev,
             )
-            if req.mode == "plan":
+            if effective_mode == "plan":
                 active_tools = PLAN_TOOLS_SCHEMA
-            elif req.mode == "orchestrator":
+            elif effective_mode == "orchestrator":
                 active_tools = ORCHESTRATOR_TOOLS_SCHEMA
             else:
                 active_tools = EXECUTE_TOOLS_SCHEMA
@@ -650,7 +678,6 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
             consecutive_cmd_failures = 0
             length_continuations = 0
             pending_length_continuation: str | None = None
-            all_edited_files_in_turn: list[str] = []
             edited_code_files_since_verify: list[str] = []
             unresolved_syntax_warnings: dict[str, str] = {}
             verification_commands_passed: list[str] = []
@@ -701,6 +728,13 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                         effective_ctx_size=effective_ctx_size,
                     )
                     if int(session.get("compacted_before_rowid") or 0) != prev_rowid:
+                        if not session.get("frozen_system_prefix"):
+                            refreshed_prefix = build_system_prefix(project_root)
+                            self.storage.update_session_settings(
+                                session_id,
+                                frozen_system_prefix=refreshed_prefix,
+                            )
+                            session = {**session, "frozen_system_prefix": refreshed_prefix}
                         last_prompt_tokens = 0
                         prune_tools_before_rowid = 0
                         recent_tool_counts.clear()
@@ -780,6 +814,13 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                             effective_ctx_size=effective_ctx_size,
                         )
                         if int(session.get("compacted_before_rowid") or 0) != prev_rowid:
+                            if not session.get("frozen_system_prefix"):
+                                refreshed_prefix = build_system_prefix(project_root)
+                                self.storage.update_session_settings(
+                                    session_id,
+                                    frozen_system_prefix=refreshed_prefix,
+                                )
+                                session = {**session, "frozen_system_prefix": refreshed_prefix}
                             last_prompt_tokens = 0
                             prune_tools_before_rowid = 0
                             recent_tool_counts.clear()
@@ -1129,6 +1170,13 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                             effective_ctx_size=effective_ctx_size,
                         )
                         if int(session.get("compacted_before_rowid") or 0) != prev_rowid:
+                            if not session.get("frozen_system_prefix"):
+                                refreshed_prefix = build_system_prefix(project_root)
+                                self.storage.update_session_settings(
+                                    session_id,
+                                    frozen_system_prefix=refreshed_prefix,
+                                )
+                                session = {**session, "frozen_system_prefix": refreshed_prefix}
                             last_prompt_tokens = 0
                             prune_tools_before_rowid = 0
                             recent_tool_counts.clear()
@@ -1254,6 +1302,7 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                             turn_edited_files=list(all_edited_files_in_turn),
                             emit_event=emit_event,
                             cancel_ev=cancel_ev,
+                            thread_cancel_ev=thread_cancel_ev,
                             args={
                                 "role": "Revisor de Diff (Maxima Calidad)",
                                 "mode": "review",
@@ -1576,6 +1625,27 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
         finally:
             self._running_sessions.discard(session_id)
             self._cancel_events.pop(session_id, None)
+            self._thread_cancel_events.pop(session_id, None)
+            if slash_directive == "learn" and all_edited_files_in_turn:
+                _rule_prefixes = (
+                    ".agents/rules/",
+                    ".qwen4/rules/",
+                    ".agents/skills/",
+                    ".qwen4/skills/",
+                )
+                touched_customization = any(
+                    (norm_p := re.sub(r"^(?:\./)+", "", str(p).replace("\\", "/"))) == "AGENTS.md"
+                    or norm_p.startswith(_rule_prefixes)
+                    for p in all_edited_files_in_turn
+                )
+                if touched_customization:
+                    try:
+                        self.storage.update_session_settings(
+                            session_id,
+                            clear_frozen_system_prefix=True,
+                        )
+                    except Exception:
+                        pass
             if cancel_ev.is_set():
                 try:
                     self.storage.cancel_pending_approvals_for_session(session_id)

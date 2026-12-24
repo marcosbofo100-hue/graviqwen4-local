@@ -1,5 +1,7 @@
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
+  Archive,
+  ArchiveRestore,
   ChevronDown,
   ChevronRight,
   ChevronsDownUp,
@@ -15,11 +17,14 @@ import {
   FolderOpen,
   FolderPlus,
   GitBranch,
+  GitFork,
   ListX,
   MessageSquare,
   Minimize2,
   MoreHorizontal,
   Pencil,
+  Pin,
+  PinOff,
   Plus,
   RefreshCw,
   Replace,
@@ -73,6 +78,8 @@ interface SidebarProps {
   onDeleteSession: (sessionId: string) => void;
   onRenameSession?: (sessionId: string, title: string) => Promise<void>;
   onExportSession?: (sessionId: string) => Promise<void>;
+  onTogglePinSession?: (sessionId: string, pinned: boolean) => Promise<void>;
+  onToggleArchiveSession?: (sessionId: string, archived: boolean) => Promise<void>;
   artifacts: Artifact[];
   onSelectArtifact: (artifact: Artifact) => void;
   hasProject: boolean;
@@ -171,6 +178,8 @@ export const Sidebar = memo(function Sidebar({
   onDeleteSession,
   onRenameSession,
   onExportSession,
+  onTogglePinSession,
+  onToggleArchiveSession,
   artifacts,
   onSelectArtifact,
   hasProject,
@@ -188,11 +197,30 @@ export const Sidebar = memo(function Sidebar({
   const [editingSessionId, setEditingSessionId] = useState<string | null>(null);
   const [editingSessionTitle, setEditingSessionTitle] = useState('');
 
+  const [sessionFilter, setSessionFilter] = useState<'active' | 'archived'>('active');
+  const activeSessions = useMemo(() => sessions.filter((s) => !s.archived), [sessions]);
+  const archivedSessions = useMemo(() => sessions.filter((s) => Boolean(s.archived)), [sessions]);
+  const displayedSessions = sessionFilter === 'archived' ? archivedSessions : activeSessions;
+
   useEffect(() => {
     setSessionQuery('');
     setSessionSearchResults([]);
     setEditingSessionId(null);
+    setSessionFilter('active');
   }, [projectId]);
+
+  useEffect(() => {
+    if (sessionFilter === 'archived' && archivedSessions.length === 0) {
+      setSessionFilter('active');
+    }
+  }, [sessionFilter, archivedSessions.length]);
+
+  useEffect(() => {
+    if (!activeSessionId) return;
+    const activeObj = sessions.find((s) => s.id === activeSessionId);
+    if (!activeObj) return;
+    setSessionFilter(activeObj.archived ? 'archived' : 'active');
+  }, [activeSessionId, sessions]);
 
   useEffect(() => {
     const q = sessionQuery.trim();
@@ -1317,6 +1345,30 @@ export const Sidebar = memo(function Sidebar({
                 </button>
               )}
             </div>
+            {!sessionQuery.trim() && hasProject && archivedSessions.length > 0 && (
+              <div className="session-filter-tabs" role="tablist" aria-label="Filtrar sesiones">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={sessionFilter === 'active'}
+                  className={`session-filter-tab ${sessionFilter === 'active' ? 'active' : ''}`}
+                  onClick={() => setSessionFilter('active')}
+                >
+                  <span>Activas</span>
+                  <span className="session-filter-count">{activeSessions.length}</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={sessionFilter === 'archived'}
+                  className={`session-filter-tab ${sessionFilter === 'archived' ? 'active' : ''}`}
+                  onClick={() => setSessionFilter('archived')}
+                >
+                  <span>Archivadas</span>
+                  <span className="session-filter-count">{archivedSessions.length}</span>
+                </button>
+              </div>
+            )}
             <div className="sidebar-scroll">
               {sessionQuery.trim() ? (
                 searchingSessions ? (
@@ -1342,12 +1394,21 @@ export const Sidebar = memo(function Sidebar({
                   ))
                 )
               ) : (
-                sessions.map((s) => {
+                displayedSessions.length === 0 ? (
+                  <p className="session-search-empty">
+                    {sessionFilter === 'archived'
+                      ? 'No hay sesiones archivadas.'
+                      : 'No hay sesiones activas.'}
+                  </p>
+                ) : (
+                displayedSessions.map((s) => {
                   const isEditing = editingSessionId === s.id;
                   return (
                     <div
                       key={s.id}
-                      className={`session-card ${s.id === activeSessionId ? 'active' : ''}`}
+                      className={`session-card ${s.id === activeSessionId ? 'active' : ''}${
+                        s.pinned ? ' is-pinned' : ''
+                      }${s.archived ? ' is-archived' : ''}`}
                     >
                       {isEditing ? (
                         <div className="session-card-main">
@@ -1390,7 +1451,13 @@ export const Sidebar = memo(function Sidebar({
                             setEditingSessionTitle(s.title);
                           }}
                         >
-                          <span className="session-title">{s.title}</span>
+                          <span className="session-title-row">
+                            {s.pinned && <Pin size={10} className="session-pin-badge" />}
+                            {s.forked_from_session_id && (
+                              <GitFork size={10} className="session-fork-badge" />
+                            )}
+                            <span className="session-title">{s.title}</span>
+                          </span>
                           <span className="session-meta">
                             <span>
                               {s.mode.toUpperCase()} · {s.reasoning_effort}
@@ -1402,6 +1469,34 @@ export const Sidebar = memo(function Sidebar({
                       )}
                       {!isEditing && (
                         <div className="session-card-actions">
+                          {!s.archived && onTogglePinSession && (
+                            <button
+                              type="button"
+                              className="session-action-btn"
+                              title={s.pinned ? 'Desfijar sesión' : 'Fijar sesión arriba'}
+                              aria-label={s.pinned ? 'Desfijar sesión' : 'Fijar sesión'}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void onTogglePinSession(s.id, !s.pinned);
+                              }}
+                            >
+                              {s.pinned ? <PinOff size={12} /> : <Pin size={12} />}
+                            </button>
+                          )}
+                          {onToggleArchiveSession && (
+                            <button
+                              type="button"
+                              className="session-action-btn"
+                              title={s.archived ? 'Restaurar sesión' : 'Archivar sesión'}
+                              aria-label={s.archived ? 'Restaurar sesión' : 'Archivar sesión'}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void onToggleArchiveSession(s.id, !s.archived);
+                              }}
+                            >
+                              {s.archived ? <ArchiveRestore size={12} /> : <Archive size={12} />}
+                            </button>
+                          )}
                           {onRenameSession && (
                             <button
                               type="button"
@@ -1448,6 +1543,7 @@ export const Sidebar = memo(function Sidebar({
                     </div>
                   );
                 })
+                )
               )}
             </div>
           </>

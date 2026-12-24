@@ -6,7 +6,9 @@ export type CommandPolicy = 'strict' | 'smart' | 'workspace_auto';
 export type DecisionType = 'approve' | 'reject';
 export type DiffReviewStatus = 'unreviewed' | 'accepted' | 'rejected' | 'reverted';
 export type ReviewDecision = 'accept' | 'reject';
-export type ThemeName = 'antigravity' | 'midnight' | 'monokai' | 'light';
+export type ThemeName = 'system' | 'antigravity' | 'midnight' | 'monokai' | 'light';
+export type SendShortcut = 'enter' | 'ctrl_enter';
+export type ChatContentWidth = 'compact' | 'normal' | 'wide';
 export type DictationLanguage = 'es' | 'en' | 'auto';
 export type WhisperModelName = 'small' | 'medium' | 'large-v3-turbo';
 export type FileKind = 'text' | 'image' | 'video' | 'audio' | 'pdf' | 'binary';
@@ -28,6 +30,8 @@ export interface UiSettings {
   whisper_model: WhisperModelName;
   sidebar_width: number;
   chat_width: number;
+  chat_content_width?: ChatContentWidth;
+  send_shortcut?: SendShortcut;
   terminal_height: number;
   sidebar_open: boolean;
   terminal_open: boolean;
@@ -109,6 +113,10 @@ export interface Session {
   total_prompt_tokens: number;
   total_completion_tokens: number;
   compacted_summary: string | null;
+  pinned?: boolean;
+  archived?: boolean;
+  forked_from_session_id?: string | null;
+  forked_from_message_id?: string | null;
   steps?: TaskStepItem[];
   is_running?: boolean;
   has_pending_question?: boolean;
@@ -403,6 +411,12 @@ export interface SubagentStatus {
   max_steps?: number;
 }
 
+export interface QueuedMessage {
+  id: string;
+  content: string;
+  createdAt: number;
+}
+
 export type ViewerTarget =
   | { kind: 'file'; path: string; content: string; line?: number }
   | { kind: 'artifact'; artifact: Artifact }
@@ -449,6 +463,7 @@ export type EditorTab =
       path: string;
       status: string;
       diffText: string;
+      isConsolidated?: boolean;
     }
   | {
       id: string;
@@ -566,4 +581,58 @@ export interface SessionSearchResult {
   role: string;
   snippet: string;
   created_at: string;
+}
+
+export interface SessionContextBreakdown {
+  session_id: string;
+  mode: AgentMode;
+  system_tokens: number;
+  compacted_summary_tokens: number;
+  conversation_tokens: number;
+  tool_outputs_tokens: number;
+  media_tokens: number;
+  tool_schemas_tokens: number;
+  total_tokens: number;
+  effective_ctx_size: number;
+  compaction_threshold: number;
+  usage_pct: number;
+  prunable_tool_count: number;
+  prunable_tool_tokens: number;
+  kv_prefix_frozen: boolean;
+  has_compacted_summary: boolean;
+  message_count: number;
+  active_files: string[];
+}
+
+export interface SessionCompactResponse {
+  ok: boolean;
+  compacted: boolean;
+  summary: string;
+  tokens_before: number;
+  tokens_after: number;
+  effective_ctx_size: number;
+  session: Session;
+}
+
+export interface SessionBtwResponse {
+  ok: boolean;
+  question: string;
+  answer: string;
+  elapsed_ms: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+}
+
+export interface BtwItem {
+  id: string;
+  question: string;
+  answer?: string;
+  error?: string;
+  loading: boolean;
+  elapsedMs?: number;
+}
+
+export interface SessionForkResponse {
+  session: Session;
+  copied_messages: number;
 }

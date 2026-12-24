@@ -251,32 +251,265 @@ def find_matching_file(root: Path, ref: str) -> str | None:
     return matches[0]
 
 
-_RULES_CACHE: dict[tuple[str, int], tuple[int, int, str]] = {}
+_RULES_CACHE: dict[tuple[str, int], tuple[tuple[tuple[str, int, int], ...], dict[str, Any]]] = {}
+_RULE_TRIGGERS_VALID = frozenset({"always_on", "model_decision", "manual"})
+_CUSTOMIZATION_RULE_DIRS = ((".agents", "rules"), (".qwen4", "rules"))
+_CUSTOMIZATION_SKILL_DIRS = ((".agents", "skills"), (".qwen4", "skills"))
+_MAX_DISCOVERED_SKILLS = 30
+_MAX_ON_DEMAND_CATALOG_CHARS = 2500
 
 
-def read_project_rules(root: Path, max_chars: int = 6000) -> str:
-    """Lee AGENTS.md del proyecto activo con cache por mtime/tamano para evitar I/O repetido."""
+def _parse_markdown_frontmatter(raw_text: str) -> tuple[dict[str, str], str]:
+    """Extrae frontmatter YAML plano (clave: valor) al inicio de un archivo Markdown."""
+    normalized = (raw_text or "").lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    if not normalized.startswith("---\n"):
+        return {}, normalized.strip()
+    end_idx = normalized.find("\n---\n", 4)
+    if end_idx == -1:
+        if normalized.endswith("\n---"):
+            end_idx = len(normalized) - 4
+            body = ""
+        else:
+            return {}, normalized.strip()
+    else:
+        body = normalized[end_idx + 5 :]
+    meta: dict[str, str] = {}
+    for line in normalized[4:end_idx].split("\n"):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or ":" not in stripped:
+            continue
+        key, val = stripped.split(":", 1)
+        clean_key = key.strip().lower()
+        clean_val = val.strip()
+        if len(clean_val) >= 2 and clean_val[0] == clean_val[-1] and clean_val[0] in ("'", '"'):
+            clean_val = clean_val[1:-1].strip()
+        if clean_key:
+            meta[clean_key] = clean_val
+    return meta, body.strip()
+
+
+def _first_summary_line(body: str, max_len: int = 160) -> str:
+    """Devuelve una descripcion breve usando el primer encabezado o linea no vacia."""
+    for line in (body or "").splitlines():
+        clean = line.strip()
+        if not clean:
+            continue
+        clean = re.sub(r"^#+\s*", "", clean).strip()
+        clean = re.sub(r"^[-*]\s+", "", clean).strip()
+        if clean:
+            if len(clean) > max_len:
+                return clean[: max_len - 3].rstrip() + "..."
+            return clean
+    return ""
+
+
+def _collect_customization_candidates(
+    root: Path,
+) -> tuple[Path | None, list[Path], list[Path]]:
+    """Lista AGENTS.md, reglas modulares y SKILL.md candidatos en orden de prioridad."""
     agents_file = root / "AGENTS.md"
-    try:
-        st = agents_file.stat()
-    except OSError:
-        return ""
-    if not agents_file.is_file():
-        return ""
+    agents_path = agents_file if agents_file.is_file() else None
 
-    cache_key = (str(agents_file.resolve()), max_chars)
+    rule_paths: list[Path] = []
+    seen_rules: set[str] = set()
+    for rel_parts in _CUSTOMIZATION_RULE_DIRS:
+        rules_dir = root.joinpath(*rel_parts)
+        if not rules_dir.is_dir():
+            continue
+        try:
+            entries = sorted(
+                (p for p in rules_dir.glob("*.md") if p.is_file()),
+                key=lambda p: p.name.lower(),
+            )
+        except OSError:
+            continue
+        for p in entries:
+            try:
+                key = str(p.resolve()).lower()
+            except OSError:
+                continue
+            if key in seen_rules:
+                continue
+            seen_rules.add(key)
+            rule_paths.append(p)
+
+    skill_paths: list[Path] = []
+    seen_skills: set[str] = set()
+    for rel_parts in _CUSTOMIZATION_SKILL_DIRS:
+        skills_dir = root.joinpath(*rel_parts)
+        if not skills_dir.is_dir():
+            continue
+        try:
+            subdirs = sorted(
+                (d for d in skills_dir.iterdir() if d.is_dir()),
+                key=lambda d: d.name.lower(),
+            )
+        except OSError:
+            continue
+        for d in subdirs:
+            skill_file = d / "SKILL.md"
+            if not skill_file.is_file():
+                continue
+            try:
+                key = str(skill_file.resolve()).lower()
+            except OSError:
+                continue
+            if key in seen_skills:
+                continue
+            seen_skills.add(key)
+            skill_paths.append(skill_file)
+
+    return agents_path, rule_paths, skill_paths
+
+
+def discover_project_customizations(root: Path, max_always_on_chars: int = 8000) -> dict[str, Any]:
+    """Descubre AGENTS.md, reglas (.agents/.qwen4/rules) y skills con progressive disclosure."""
+    empty: dict[str, Any] = {
+        "agents_md": "",
+        "always_on": [],
+        "on_demand_rules": [],
+        "skills": [],
+    }
+    try:
+        resolved_root = root.resolve()
+    except OSError:
+        return empty
+
+    agents_path, rule_paths, skill_paths = _collect_customization_candidates(resolved_root)
+    if agents_path is None and not rule_paths and not skill_paths:
+        return empty
+
+    fp_items: list[tuple[str, int, int]] = []
+    all_files: list[Path] = []
+    if agents_path is not None:
+        all_files.append(agents_path)
+    all_files.extend(rule_paths)
+    all_files.extend(skill_paths)
+
+    for p in all_files:
+        try:
+            st = p.stat()
+            fp_items.append((str(p.resolve()).lower(), st.st_mtime_ns, st.st_size))
+        except OSError:
+            continue
+    fingerprint = tuple(fp_items)
+
+    cache_key = (str(resolved_root).lower(), max_always_on_chars)
     cached = _RULES_CACHE.get(cache_key)
-    if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
-        return cached[2]
+    if cached and cached[0] == fingerprint:
+        return cached[1]
 
-    try:
-        text = agents_file.read_text(encoding="utf-8", errors="replace").strip()
-        if len(text) > max_chars:
-            text = text[:max_chars] + "\n...[AGENTS.md truncado]"
-        _RULES_CACHE[cache_key] = (st.st_mtime_ns, st.st_size, text)
-        return text
-    except OSError:
-        return ""
+    agents_md_text = ""
+    always_on: list[dict[str, str]] = []
+    on_demand_rules: list[dict[str, str]] = []
+    skills: list[dict[str, str]] = []
+    used_chars = 0
+
+    if agents_path is not None:
+        try:
+            agents_limit = min(6000, max_always_on_chars)
+            raw_agents = agents_path.read_text(encoding="utf-8-sig", errors="replace").strip()
+            if len(raw_agents) > agents_limit:
+                raw_agents = raw_agents[:agents_limit] + "\n...[AGENTS.md truncado]"
+            agents_md_text = raw_agents
+            used_chars += len(agents_md_text)
+        except OSError:
+            agents_md_text = ""
+
+    for rule_file in rule_paths:
+        try:
+            raw = rule_file.read_text(encoding="utf-8-sig", errors="replace")
+            rel_posix = rule_file.relative_to(resolved_root).as_posix()
+        except (OSError, ValueError):
+            continue
+        meta, body = _parse_markdown_frontmatter(raw)
+        if not body:
+            continue
+        raw_trigger = meta.get("trigger", "always_on").strip().lower()
+        trigger = raw_trigger if raw_trigger in _RULE_TRIGGERS_VALID else "always_on"
+        if trigger == "manual":
+            continue
+        desc = meta.get("description") or _first_summary_line(body) or f"Regla en {rel_posix}"
+        if trigger == "model_decision":
+            on_demand_rules.append({"rel_path": rel_posix, "description": desc})
+        elif used_chars + len(body) <= max_always_on_chars:
+            always_on.append({"rel_path": rel_posix, "content": body})
+            used_chars += len(body)
+        else:
+            on_demand_rules.append({"rel_path": rel_posix, "description": desc})
+
+    seen_skill_names: set[str] = set()
+    for skill_file in skill_paths:
+        if len(skills) >= _MAX_DISCOVERED_SKILLS:
+            break
+        try:
+            raw = skill_file.read_text(encoding="utf-8-sig", errors="replace")
+            rel_posix = skill_file.relative_to(resolved_root).as_posix()
+        except (OSError, ValueError):
+            continue
+        meta, body = _parse_markdown_frontmatter(raw)
+        skill_name = (meta.get("name") or skill_file.parent.name).strip()
+        if not skill_name:
+            continue
+        name_key = skill_name.lower()
+        if name_key in seen_skill_names:
+            continue
+        seen_skill_names.add(name_key)
+        desc = meta.get("description") or _first_summary_line(body) or f"Skill en {rel_posix}"
+        skills.append({"name": skill_name, "rel_path": rel_posix, "description": desc})
+
+    result: dict[str, Any] = {
+        "agents_md": agents_md_text,
+        "always_on": always_on,
+        "on_demand_rules": on_demand_rules,
+        "skills": skills,
+    }
+    _RULES_CACHE[cache_key] = (fingerprint, result)
+    return result
+
+
+def read_project_rules(root: Path, max_chars: int = 8000) -> str:
+    """Lee AGENTS.md y reglas/skills del proyecto con progressive disclosure y cache."""
+    custom = discover_project_customizations(root, max_always_on_chars=max_chars)
+    agents_md: str = custom["agents_md"]
+    always_on: list[dict[str, str]] = custom["always_on"]
+    on_demand_rules: list[dict[str, str]] = custom["on_demand_rules"]
+    skills: list[dict[str, str]] = custom["skills"]
+
+    if not always_on and not on_demand_rules and not skills:
+        return agents_md
+
+    sections: list[str] = []
+    if agents_md:
+        sections.append(agents_md)
+
+    for rule in always_on:
+        sections.append(f"### Regla activa ({rule['rel_path']}):\n{rule['content']}")
+
+    if on_demand_rules or skills:
+        catalog_lines: list[str] = [
+            "Reglas condicionales y Skills disponibles bajo demanda "
+            "(lee el archivo con `read_file` SOLO cuando la tarea actual aplique):"
+        ]
+        used_catalog = len(catalog_lines[0])
+        for rule in on_demand_rules:
+            line = f"- [regla] `{rule['rel_path']}`: {rule['description']}"
+            if used_catalog + len(line) + 1 > _MAX_ON_DEMAND_CATALOG_CHARS and len(catalog_lines) > 1:
+                catalog_lines.append("- ...(mas reglas/skills omitidas por presupuesto)")
+                break
+            catalog_lines.append(line)
+            used_catalog += len(line) + 1
+        else:
+            for skill in skills:
+                line = f"- [skill] `{skill['name']}` (`{skill['rel_path']}`): {skill['description']}"
+                if used_catalog + len(line) + 1 > _MAX_ON_DEMAND_CATALOG_CHARS and len(catalog_lines) > 1:
+                    catalog_lines.append("- ...(mas reglas/skills omitidas por presupuesto)")
+                    break
+                catalog_lines.append(line)
+                used_catalog += len(line) + 1
+        sections.append("\n".join(catalog_lines))
+
+    return "\n\n".join(sections)
 
 
 def _parse_git_branch_header(header: str) -> str:

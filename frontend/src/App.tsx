@@ -27,6 +27,9 @@ const OpenProjectModal = lazy(() =>
 const QuickOpenModal = lazy(() =>
   import('./components/QuickOpenModal').then((m) => ({ default: m.QuickOpenModal })),
 );
+const ContextInspectorModal = lazy(() =>
+  import('./components/ContextInspectorModal').then((m) => ({ default: m.ContextInspectorModal })),
+);
 const SettingsModal = lazy(() =>
   import('./components/SettingsModal').then((m) => ({ default: m.SettingsModal })),
 );
@@ -43,6 +46,7 @@ import type {
   Artifact,
   Attachment,
   BasaltPackInfo,
+  BtwItem,
   CommandApproval,
   CommandPolicy,
   DecisionType,
@@ -60,10 +64,12 @@ import type {
   Project,
   QualityProfile,
   QuestionSubmitPayload,
+  QueuedMessage,
   ReasoningEffort,
   ReviewDecision,
   RunPhase,
   Session,
+  SessionContextBreakdown,
   StreamingToolDraft,
   SubagentStatus,
   TaskStepItem,
@@ -91,6 +97,8 @@ const DEFAULT_UI_SETTINGS: UiSettings = {
   whisper_model: 'small',
   sidebar_width: 250,
   chat_width: 440,
+  chat_content_width: 'normal',
+  send_shortcut: 'enter',
   terminal_height: 210,
   sidebar_open: true,
   terminal_open: true,
@@ -127,6 +135,20 @@ export function App() {
   const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffort>('auto');
   const [qualityProfile, setQualityProfile] = useState<QualityProfile>('max_quality');
   const [handoffBusy, setHandoffBusy] = useState(false);
+  const [contextInspectorOpen, setContextInspectorOpen] = useState(false);
+  const [contextBreakdown, setContextBreakdown] = useState<SessionContextBreakdown | null>(null);
+  const [contextLoading, setContextLoading] = useState(false);
+  const [contextError, setContextError] = useState<string | null>(null);
+  const [compactingBusy, setCompactingBusy] = useState(false);
+  const [btwBySession, setBtwBySession] = useState<Record<string, BtwItem[]>>({});
+  const [queuedMessagesBySession, setQueuedMessagesBySession] = useState<Record<string, QueuedMessage[]>>({});
+  const queuedBySessionRef = useRef<Record<string, QueuedMessage[]>>({});
+  queuedBySessionRef.current = queuedMessagesBySession;
+  const sessionsRef = useRef<Session[]>([]);
+  sessionsRef.current = sessions;
+  const handleSendMessageRef = useRef<
+    (content: string, options?: { usePendingAttachments?: boolean }) => void
+  >(() => {});
   const [lastVerificationBySession, setLastVerificationBySession] = useState<
     Record<string, TurnVerificationSummary>
   >({});
@@ -213,7 +235,23 @@ export function App() {
   useEffect(() => {
     soundEnabledRef.current = uiSettings.sound_enabled;
     uiSettingsRef.current = uiSettings;
+    if (uiSettings.theme === 'system') {
+      const mq =
+        typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+          ? window.matchMedia('(prefers-color-scheme: light)')
+          : null;
+      const applySystemTheme = () => {
+        document.documentElement.dataset.theme = mq?.matches ? 'light' : 'antigravity';
+      };
+      applySystemTheme();
+      if (mq) {
+        mq.addEventListener('change', applySystemTheme);
+        return () => mq.removeEventListener('change', applySystemTheme);
+      }
+      return undefined;
+    }
     document.documentElement.dataset.theme = uiSettings.theme;
+    return undefined;
   }, [uiSettings]);
 
   useEffect(() => {
@@ -640,10 +678,12 @@ export function App() {
               preferredSessionId && sessList.some((s) => s.id === preferredSessionId)
                 ? preferredSessionId
                 : readPreferredSessionForProject(project.id, true);
+            const candidateObj = candidateSid ? sessList.find((s) => s.id === candidateSid) : undefined;
+            const explicitUrlPick = Boolean(preferredSessionId && preferredSessionId === candidateSid);
             const targetSessionId =
-              candidateSid && sessList.some((s) => s.id === candidateSid)
-                ? candidateSid
-                : sessList[0].id;
+              candidateObj && (explicitUrlPick || !candidateObj.archived)
+                ? candidateObj.id
+                : (sessList.find((s) => !s.archived)?.id ?? sessList[0].id);
             await loadSessionDetail(targetSessionId, {
               expectedProjectId: project.id,
               expectedWorkspaceSeq: wsSeq,
@@ -758,10 +798,12 @@ export function App() {
             preferredSessionId && sessList.some((s) => s.id === preferredSessionId)
               ? preferredSessionId
               : readPreferredSessionForProject(project.id, false);
+          const candidateObj = candidateSid ? sessList.find((s) => s.id === candidateSid) : undefined;
+          const explicitUrlPick = Boolean(preferredSessionId && preferredSessionId === candidateSid);
           const targetSessionId =
-            candidateSid && sessList.some((s) => s.id === candidateSid)
-              ? candidateSid
-              : sessList[0].id;
+            candidateObj && (explicitUrlPick || !candidateObj.archived)
+              ? candidateObj.id
+              : (sessList.find((s) => !s.archived)?.id ?? sessList[0].id);
           await loadSessionDetail(targetSessionId, {
             expectedProjectId: project.id,
             expectedWorkspaceSeq: wsSeq,
@@ -1112,6 +1154,17 @@ export function App() {
               }
             }
             break;
+          case 'context_compacted':
+            if (typeof ev.summary === 'string') {
+              const nextSummary = ev.summary;
+              setActiveSession((prev) =>
+                prev && prev.id === sid ? { ...prev, compacted_summary: nextSummary } : prev,
+              );
+              setSessions((prev) =>
+                prev.map((s) => (s.id === sid ? { ...s, compacted_summary: nextSummary } : s)),
+              );
+            }
+            break;
           case 'checkpoint_restored':
             if (Array.isArray(ev.reverted_paths) && ev.reverted_paths.length > 0 && sameProject && curProj) {
               reloadCleanFileTabs(ev.reverted_paths);
@@ -1292,6 +1345,24 @@ export function App() {
             }
             void loadSessionDetail(sid, { expectedProjectId: projId });
             void refreshTelemetry();
+            const finishedCleanly = !ev.reason || ev.reason === 'completed';
+            if (finishedCleanly && activeSessionRef.current?.id === sid) {
+              const queueNow = queuedBySessionRef.current[sid] ?? [];
+              if (queueNow.length > 0) {
+                window.setTimeout(() => {
+                  if (activeSessionRef.current?.id !== sid) return;
+                  if (isRunningRef.current) return;
+                  if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
+                  const latestQueue = queuedBySessionRef.current[sid] ?? [];
+                  if (latestQueue.length === 0) return;
+                  const nextItem = latestQueue[0];
+                  const rest = latestQueue.slice(1);
+                  queuedBySessionRef.current = { ...queuedBySessionRef.current, [sid]: rest };
+                  setQueuedMessagesBySession((prev) => ({ ...prev, [sid]: rest }));
+                  handleSendMessageRef.current(nextItem.content, { usePendingAttachments: false });
+                }, 120);
+              }
+            }
             break;
           }
           case 'gpu_yield_status': {
@@ -1419,7 +1490,7 @@ export function App() {
       mode,
       reasoning_effort: reasoningEffort,
     });
-    setSessions((prev) => [created, ...prev]);
+    setSessions((prev) => sortSessionsList([created, ...prev]));
     notifyProjectSessionsChanged(activeProject.id);
     await loadSessionDetail(created.id, { expectedProjectId: activeProject.id });
   }
@@ -1431,7 +1502,7 @@ export function App() {
     try {
       const res = await api.handoffSession(activeSession.id);
       const created = res.session;
-      setSessions((prev) => [created, ...prev]);
+      setSessions((prev) => sortSessionsList([created, ...prev]));
       notifyProjectSessionsChanged(activeProject.id);
       await loadSessionDetail(created.id, { expectedProjectId: activeProject.id });
     } catch (err) {
@@ -1439,6 +1510,155 @@ export function App() {
     } finally {
       setHandoffBusy(false);
     }
+  }
+
+  async function refreshContextBreakdown(sessionId: string) {
+    setContextLoading(true);
+    setContextError(null);
+    try {
+      const data = await api.getSessionContext(sessionId);
+      setContextBreakdown(data);
+    } catch (err) {
+      setContextError(err instanceof Error ? err.message : 'No se pudo obtener el uso de contexto.');
+    } finally {
+      setContextLoading(false);
+    }
+  }
+
+  async function handleOpenContextInspector() {
+    if (!activeSession) return;
+    setContextInspectorOpen(true);
+    await refreshContextBreakdown(activeSession.id);
+  }
+
+  async function handleCompactSession(focus = '') {
+    if (!activeSession || compactingBusy) return;
+    if (isRunning) {
+      setErrorMsg('Espera o detén la ejecución actual antes de compactar el contexto.');
+      return;
+    }
+    const sid = activeSession.id;
+    setCompactingBusy(true);
+    setErrorMsg(null);
+    setContextError(null);
+    try {
+      const res = await api.compactSession(sid, focus);
+      if (res.session) {
+        setActiveSession((prev) => (prev && prev.id === sid ? res.session : prev));
+        setSessions((prev) => prev.map((s) => (s.id === sid ? res.session : s)));
+      }
+      if (contextInspectorOpen) {
+        await refreshContextBreakdown(sid);
+      }
+      if (!res.compacted) {
+        setContextError('Aún hay pocos mensajes para compactar.');
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'No se pudo compactar la sesión.';
+      setErrorMsg(msg);
+      setContextError(msg);
+    } finally {
+      setCompactingBusy(false);
+    }
+  }
+
+  async function handleAskBtw(question: string) {
+    if (!activeSession) return;
+    const cleanQ = question.trim();
+    if (!cleanQ) return;
+    const sid = activeSession.id;
+    const itemId = `btw-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const pending: BtwItem = { id: itemId, question: cleanQ, loading: true };
+    setBtwBySession((prev) => ({
+      ...prev,
+      [sid]: [...(prev[sid] ?? []).slice(-3), pending],
+    }));
+    try {
+      const res = await api.askBtw(sid, cleanQ);
+      setBtwBySession((prev) => ({
+        ...prev,
+        [sid]: (prev[sid] ?? []).map((x) =>
+          x.id === itemId
+            ? { ...x, loading: false, answer: res.answer, elapsedMs: res.elapsed_ms }
+            : x,
+        ),
+      }));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'No se pudo responder la pregunta rápida.';
+      setBtwBySession((prev) => ({
+        ...prev,
+        [sid]: (prev[sid] ?? []).map((x) =>
+          x.id === itemId ? { ...x, loading: false, error: msg } : x,
+        ),
+      }));
+    }
+  }
+
+  function handleDismissBtw(itemId: string) {
+    if (!activeSession) return;
+    const sid = activeSession.id;
+    setBtwBySession((prev) => ({
+      ...prev,
+      [sid]: (prev[sid] ?? []).filter((x) => x.id !== itemId),
+    }));
+  }
+
+  function handleClearBtw() {
+    if (!activeSession) return;
+    const sid = activeSession.id;
+    setBtwBySession((prev) => ({ ...prev, [sid]: [] }));
+  }
+
+  function handleEnqueueMessage(content: string) {
+    if (!activeSession) return;
+    const clean = content.trim();
+    if (!clean) return;
+    const sid = activeSession.id;
+    const id =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const nextItem: QueuedMessage = { id, content: clean, createdAt: Date.now() };
+    setQueuedMessagesBySession((prev) => ({
+      ...prev,
+      [sid]: [...(prev[sid] ?? []), nextItem],
+    }));
+  }
+
+  function handleRemoveQueuedMessage(id: string) {
+    if (!activeSession) return;
+    const sid = activeSession.id;
+    setQueuedMessagesBySession((prev) => ({
+      ...prev,
+      [sid]: (prev[sid] ?? []).filter((item) => item.id !== id),
+    }));
+  }
+
+  function handleEditQueuedMessage(id: string) {
+    if (!activeSession) return;
+    const sid = activeSession.id;
+    const target = (queuedBySessionRef.current[sid] ?? []).find((item) => item.id === id);
+    if (!target) return;
+    setQueuedMessagesBySession((prev) => ({
+      ...prev,
+      [sid]: (prev[sid] ?? []).filter((item) => item.id !== id),
+    }));
+    setChatInsertReq({ text: target.content, nonce: Date.now(), replace: true });
+  }
+
+  function handleSendQueuedNow(id: string) {
+    if (!activeSession || isRunning) return;
+    if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
+      setErrorMsg('WebSocket no conectado. Verifica que el backend FastAPI este corriendo.');
+      return;
+    }
+    const sid = activeSession.id;
+    const target = (queuedBySessionRef.current[sid] ?? []).find((item) => item.id === id);
+    if (!target) return;
+    const rest = (queuedBySessionRef.current[sid] ?? []).filter((item) => item.id !== id);
+    queuedBySessionRef.current = { ...queuedBySessionRef.current, [sid]: rest };
+    setQueuedMessagesBySession((prev) => ({ ...prev, [sid]: rest }));
+    handleSendMessage(target.content, { usePendingAttachments: false });
   }
 
   async function handleDeleteSession(sessionId: string) {
@@ -1452,6 +1672,23 @@ export function App() {
       await api.deleteSession(sessionId);
       const remaining = sessions.filter((s) => s.id !== sessionId);
       setSessions(remaining);
+      setBtwBySession((prev) => {
+        if (!(sessionId in prev)) return prev;
+        const copy = { ...prev };
+        delete copy[sessionId];
+        return copy;
+      });
+      if (sessionId in queuedBySessionRef.current) {
+        const qCopy = { ...queuedBySessionRef.current };
+        delete qCopy[sessionId];
+        queuedBySessionRef.current = qCopy;
+      }
+      setQueuedMessagesBySession((prev) => {
+        if (!(sessionId in prev)) return prev;
+        const copy = { ...prev };
+        delete copy[sessionId];
+        return copy;
+      });
       if (activeProject) notifyProjectSessionsChanged(activeProject.id);
       if (activeSession?.id === sessionId) {
         if (remaining.length > 0) {
@@ -1467,6 +1704,64 @@ export function App() {
       }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'No se pudo eliminar la sesion');
+    }
+  }
+
+  function sortSessionsList(list: Session[]): Session[] {
+    return [...list].sort((a, b) => {
+      const archDiff = Number(Boolean(a.archived)) - Number(Boolean(b.archived));
+      if (archDiff !== 0) return archDiff;
+      const pinDiff = Number(Boolean(b.pinned)) - Number(Boolean(a.pinned));
+      if (pinDiff !== 0) return pinDiff;
+      return String(b.updated_at || '').localeCompare(String(a.updated_at || ''));
+    });
+  }
+
+  async function handleTogglePinSession(sessionId: string, pinned: boolean) {
+    try {
+      const updated = await api.updateSession(sessionId, { pinned });
+      setSessions((prev) => sortSessionsList(prev.map((s) => (s.id === sessionId ? updated : s))));
+      setActiveSession((prev) => (prev?.id === sessionId ? updated : prev));
+      notifyProjectSessionsChanged(updated.project_id);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'No se pudo fijar la sesión');
+    }
+  }
+
+  async function handleToggleArchiveSession(sessionId: string, archived: boolean) {
+    try {
+      const patch = archived ? { archived: true, pinned: false } : { archived: false };
+      const updated = await api.updateSession(sessionId, patch);
+      const nextList = sortSessionsList(
+        sessionsRef.current.map((s) => (s.id === sessionId ? updated : s)),
+      );
+      const nextActiveCandidate =
+        archived && activeSessionRef.current?.id === sessionId
+          ? (nextList.find((s) => !s.archived && s.id !== sessionId)?.id ?? null)
+          : null;
+      sessionsRef.current = nextList;
+      setSessions(nextList);
+      setActiveSession((prev) => (prev?.id === sessionId ? updated : prev));
+      notifyProjectSessionsChanged(updated.project_id);
+      if (nextActiveCandidate) {
+        void loadSessionDetail(nextActiveCandidate, { expectedProjectId: updated.project_id });
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'No se pudo archivar la sesión');
+    }
+  }
+
+  async function handleForkSession(upToMessageId: string) {
+    if (!activeSession || !activeProject || isRunning) return;
+    try {
+      const res = await api.forkSession(activeSession.id, { up_to_message_id: upToMessageId });
+      const forked = res.session;
+      setSessions((prev) => sortSessionsList([forked, ...prev.filter((s) => s.id !== forked.id)]));
+      writeTabSession(activeProject.id, forked.id, Boolean(activeProject.is_scratch));
+      await loadSessionDetail(forked.id, { expectedProjectId: activeProject.id });
+      notifyProjectSessionsChanged(activeProject.id);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'No se pudo bifurcar la sesión');
     }
   }
 
@@ -1812,16 +2107,27 @@ export function App() {
       return;
     }
 
-    const hasUnreviewed = matching.some(
-      (d) => d.review_status === 'unreviewed' || d.status === 'pending',
+    const isConsolidated = Boolean(
+      diffTextOverride &&
+        matching.length === 0 &&
+        (relPath.startsWith('Todos los cambios') || diffTextOverride.includes('\ndiff --git ')),
     );
-    const tabId = `diff:${relPath}`;
+    const hasUnreviewed = isConsolidated
+      ? diffs.some(
+          (d) =>
+            d.status !== 'rejected' &&
+            d.status !== 'reverted' &&
+            (d.review_status === 'unreviewed' || d.status === 'pending'),
+        )
+      : matching.some((d) => d.review_status === 'unreviewed' || d.status === 'pending');
+    const tabId = isConsolidated ? 'diff:__consolidated__' : `diff:${relPath}`;
     const nextTab: EditorTab = {
       id: tabId,
       kind: 'diff',
       path: relPath,
       status: hasUnreviewed ? 'Por revisar' : 'Aceptado',
       diffText: combinedText,
+      ...(isConsolidated ? { isConsolidated: true } : {}),
     };
 
     setOpenTabs((prev) => {
@@ -1981,7 +2287,10 @@ export function App() {
     }
   }
 
-  function handleSendMessage(content: string) {
+  function handleSendMessage(
+    content: string,
+    options?: { usePendingAttachments?: boolean },
+  ) {
     if (!activeSession || !wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
       setErrorMsg('WebSocket no conectado. Verifica que el backend FastAPI este corriendo.');
       return;
@@ -2003,8 +2312,11 @@ export function App() {
     setDraftingTools([]);
     setLiveTools([]);
 
-    const attachmentIds = pendingAttachments.map((a) => a.id);
-    setPendingAttachments([]);
+    const usePending = options?.usePendingAttachments !== false;
+    const attachmentIds = usePending ? pendingAttachments.map((a) => a.id) : [];
+    if (usePending) {
+      setPendingAttachments([]);
+    }
 
     const openFilePaths = openTabs
       .filter((t): t is EditorTab & { kind: 'file' } => t.kind === 'file')
@@ -2355,6 +2667,24 @@ export function App() {
     handleRenameSession(sid, title),
   );
   const stableExportSession = useEventCallback((sid: string) => handleExportSession(sid));
+  const stableTogglePinSession = useEventCallback((sid: string, pinned: boolean) =>
+    handleTogglePinSession(sid, pinned),
+  );
+  const stableToggleArchiveSession = useEventCallback((sid: string, archived: boolean) =>
+    handleToggleArchiveSession(sid, archived),
+  );
+  const stableForkSession = useEventCallback((upToMessageId: string) =>
+    handleForkSession(upToMessageId),
+  );
+  const forkSourceSession = useMemo(() => {
+    const srcId = activeSession?.forked_from_session_id;
+    if (!srcId) return null;
+    const found = sessions.find((s) => s.id === srcId);
+    return found ? { id: found.id, title: found.title } : null;
+  }, [activeSession?.forked_from_session_id, sessions]);
+  const forkedFromMissing = Boolean(
+    activeSession?.forked_from_session_id && !forkSourceSession,
+  );
   const stableSelectArtifact = useEventCallback(handleSelectArtifact);
 
   const stableSelectTab = useEventCallback((tid: string) => {
@@ -2435,6 +2765,11 @@ export function App() {
     void persistUiSettings({ command_policy: policy });
   });
   const stableHandoffSession = useEventCallback(handleHandoffSession);
+  const stableOpenContextInspector = useEventCallback(handleOpenContextInspector);
+  const stableCompactSession = useEventCallback(handleCompactSession);
+  const stableAskBtw = useEventCallback(handleAskBtw);
+  const stableDismissBtw = useEventCallback(handleDismissBtw);
+  const stableClearBtw = useEventCallback(handleClearBtw);
   const stableActivateModel = useEventCallback(handleActivateModel);
   const stableOpenModelManager = useEventCallback(() => {
     void refreshModels();
@@ -2447,7 +2782,13 @@ export function App() {
     (id: string) => setPendingAttachments((prev) => prev.filter((a) => a.id !== id)),
     [],
   );
+  handleSendMessageRef.current = handleSendMessage;
+
   const stableSendMessage = useEventCallback(handleSendMessage);
+  const stableEnqueueMessage = useEventCallback(handleEnqueueMessage);
+  const stableRemoveQueuedMessage = useEventCallback(handleRemoveQueuedMessage);
+  const stableEditQueuedMessage = useEventCallback(handleEditQueuedMessage);
+  const stableSendQueuedNow = useEventCallback(handleSendQueuedNow);
   const stableStopRun = useEventCallback(() => {
     void handleStopRun();
   });
@@ -2553,6 +2894,8 @@ export function App() {
               onDeleteSession={stableDeleteSession}
               onRenameSession={stableRenameSession}
               onExportSession={stableExportSession}
+              onTogglePinSession={stableTogglePinSession}
+              onToggleArchiveSession={stableToggleArchiveSession}
               artifacts={artifacts}
               onSelectArtifact={stableSelectArtifact}
               hasProject={Boolean(activeProject)}
@@ -2669,6 +3012,17 @@ export function App() {
               onCreateSession={stableCreateSession}
               onHandoffSession={stableHandoffSession}
               handoffBusy={handoffBusy}
+              onForkSession={stableForkSession}
+              forkSourceSession={forkSourceSession}
+              forkedFromMissing={forkedFromMissing}
+              onJumpToSession={stableSelectSession}
+              onOpenContextInspector={stableOpenContextInspector}
+              onCompactSession={stableCompactSession}
+              onAskBtw={stableAskBtw}
+              btwItems={activeSession ? (btwBySession[activeSession.id] ?? []) : []}
+              onDismissBtw={stableDismissBtw}
+              onClearBtw={stableClearBtw}
+              compactingBusy={compactingBusy}
               lastVerificationSummary={
                 activeSession ? (lastVerificationBySession[activeSession.id] ?? null) : null
               }
@@ -2726,6 +3080,13 @@ export function App() {
               onRemoveAttachment={stableRemoveAttachment}
               onPreviewAttachment={stablePreviewAttachment}
               onSendMessage={stableSendMessage}
+              queuedMessages={activeSession ? (queuedMessagesBySession[activeSession.id] ?? []) : []}
+              onEnqueueMessage={stableEnqueueMessage}
+              onRemoveQueuedMessage={stableRemoveQueuedMessage}
+              onEditQueuedMessage={stableEditQueuedMessage}
+              onSendQueuedNow={stableSendQueuedNow}
+              sendShortcut={uiSettings.send_shortcut ?? 'enter'}
+              chatContentWidth={uiSettings.chat_content_width ?? 'normal'}
               onStopRun={stableStopRun}
               onOpenProjectModal={stableOpenProjectModal}
               onOpenFile={stableSelectFile}
@@ -2796,6 +3157,21 @@ export function App() {
               setQuickOpenVisible(false);
               stableSelectFile(path);
             }}
+          />
+        )}
+
+        {contextInspectorOpen && (
+          <ContextInspectorModal
+            open={contextInspectorOpen}
+            data={contextBreakdown}
+            loading={contextLoading}
+            compacting={compactingBusy}
+            isRunning={isRunning}
+            errorMsg={contextError}
+            onRefresh={() => (activeSession ? refreshContextBreakdown(activeSession.id) : undefined)}
+            onCompact={handleCompactSession}
+            onOpenFile={(fp) => stableSelectFile(fp)}
+            onClose={() => setContextInspectorOpen(false)}
           />
         )}
       </Suspense>

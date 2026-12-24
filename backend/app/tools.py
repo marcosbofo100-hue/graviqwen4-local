@@ -8,6 +8,7 @@ import json
 import os
 import re
 import subprocess
+import threading
 import uuid
 from pathlib import Path
 from typing import Any, Awaitable, Callable
@@ -500,6 +501,7 @@ class ToolExecutor:
         prior_done_step_titles: set[str] | None = None,
         gpu_yield: GpuYieldManager | None = None,
         auto_yield_gpu: bool = False,
+        cancel_event: threading.Event | None = None,
     ) -> None:
         self.project_id = project_id
         self.project_root = project_root.resolve()
@@ -516,6 +518,7 @@ class ToolExecutor:
         self.subagent_runner = subagent_runner
         self.gpu_yield = gpu_yield
         self.auto_yield_gpu = bool(auto_yield_gpu)
+        self.cancel_event = cancel_event
         self._prior_done_step_titles = {
             str(t).strip().lower() for t in (prior_done_step_titles or set()) if str(t).strip()
         }
@@ -1119,6 +1122,14 @@ class ToolExecutor:
         command = str(args.get("command", "")).strip()
         if not command:
             return {"ok": False, "error": "El comando no puede estar vacio."}
+        if self.cancel_event is not None and self.cancel_event.is_set():
+            return {
+                "ok": False,
+                "cancelled": True,
+                "exit_code": -2,
+                "command": command,
+                "error": "Comando cancelado por el usuario.",
+            }
         cwd_path = resolve_safe_path(self.project_root, str(args.get("cwd", ".")))
         if not cwd_path.exists() or not cwd_path.is_dir():
             return {"ok": False, "error": f"Directorio de trabajo invalido: {args.get('cwd', '.')}"}
@@ -1243,14 +1254,25 @@ class ToolExecutor:
                 gpu_yield_note = f"auto_yield_warning: {yield_res.get('error', 'no se pudo ceder GPU')}"
 
         try:
-            exit_code, stdout, stderr = await asyncio.to_thread(
-                execute_powershell_command,
-                self.project_root,
-                cwd_rel,
-                command,
-                eff_timeout_s,
-                _on_cmd_output,
-            )
+            if self.cancel_event is None:
+                exit_code, stdout, stderr = await asyncio.to_thread(
+                    execute_powershell_command,
+                    self.project_root,
+                    cwd_rel,
+                    command,
+                    eff_timeout_s,
+                    _on_cmd_output,
+                )
+            else:
+                exit_code, stdout, stderr = await asyncio.to_thread(
+                    execute_powershell_command,
+                    self.project_root,
+                    cwd_rel,
+                    command,
+                    eff_timeout_s,
+                    _on_cmd_output,
+                    cancel_event=self.cancel_event,
+                )
             if pending_tasks:
                 await asyncio.gather(*list(pending_tasks), return_exceptions=True)
         except Exception as exc:
@@ -1263,9 +1285,10 @@ class ToolExecutor:
                     emit_event=self.emit_event,
                 )
 
+        cmd_cancelled = exit_code == -2
         updated = self.storage.update_command_approval(
             approval_row["id"],
-            status="executed",
+            status="rejected" if cmd_cancelled else "executed",
             exit_code=exit_code,
             stdout=stdout,
             stderr=stderr,
@@ -1276,6 +1299,7 @@ class ToolExecutor:
             "ok": exit_code == 0,
             "exit_code": exit_code,
             "command": command,
+            **({"cancelled": True} if cmd_cancelled else {}),
             **({"summary": summary} if summary else {}),
             "stdout": _truncate(stdout),
             "stderr": _truncate(stderr, 4000),

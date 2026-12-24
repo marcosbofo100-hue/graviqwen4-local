@@ -21,7 +21,11 @@ import type {
   SearchMatch,
   SearchProjectOptions,
   Session,
+  SessionBtwResponse,
+  SessionCompactResponse,
+  SessionContextBreakdown,
   SessionDetail,
+  SessionForkResponse,
   SessionSearchResult,
   MessagesPage,
   Telemetry,
@@ -73,6 +77,8 @@ export function buildTerminalWsUrl(
 
 export const api = {
   getTelemetry: () => request<Telemetry>('/api/telemetry'),
+
+  buildDiagnosticsZipUrl: () => '/api/system/diagnostics.zip',
 
   releaseGpuYield: () =>
     request<{ ok: boolean; state: string; owner?: string | null }>('/api/gpu/yield/release', {
@@ -425,11 +431,31 @@ export const api = {
       method: 'DELETE',
     }),
 
+  updateSession: (
+    sessionId: string,
+    patch: { title?: string; pinned?: boolean; archived?: boolean },
+  ) =>
+    request<Session>(`/api/sessions/${sessionId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    }),
+
   renameSession: (sessionId: string, title: string) =>
     request<Session>(`/api/sessions/${sessionId}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ title }),
+    }),
+
+  forkSession: (
+    sessionId: string,
+    payload: { up_to_message_id?: string | null; title?: string | null } = {},
+  ) =>
+    request<SessionForkResponse>(`/api/sessions/${sessionId}/fork`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
     }),
 
   searchSessions: (projectId: string, query: string, limit = 40) =>
@@ -447,6 +473,26 @@ export const api = {
       `/api/sessions/${sessionId}/handoff`,
       { method: 'POST' },
     ),
+
+  getSessionContext: (sessionId: string) =>
+    request<SessionContextBreakdown>(`/api/sessions/${sessionId}/context`),
+
+  compactSession: (sessionId: string, focus = '', keepRecent?: number) =>
+    request<SessionCompactResponse>(`/api/sessions/${sessionId}/compact`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        focus,
+        ...(keepRecent !== undefined ? { keep_recent: keepRecent } : {}),
+      }),
+    }),
+
+  askBtw: (sessionId: string, question: string) =>
+    request<SessionBtwResponse>(`/api/sessions/${sessionId}/btw`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ question }),
+    }),
 
   decideDiff: (diffId: string, decision: DecisionType) =>
     request<{ ok: boolean; resolved_live: boolean; decision?: DecisionType; diff?: DiffProposal }>(
