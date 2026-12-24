@@ -109,3 +109,29 @@ Hardware durante la prueba: `RTX 5070 Ti 16 GB` (`14,815 MiB` libres) + `Ryzen 5
 
 - **Nota práctica:** en `scripts/start_basalt.ps1`, `-Pack mistral` calcula automáticamente `--resident-budget-gib` (`FreeRAM_GiB - 11.5` sin visión o `- 14.6` con visión, acotado `28–40 GiB`) con `--pool-workers 10`, `--spec 4`, `--kv fp8`, `--max-context 65536` y `ConvCache=1024 MiB` para evitar `ERR RAM low` (`< 2,048 MiB` guard), mantener el `checkpoint pool` activo y aprovechar automáticamente más RAM si cierras navegador/apps.
 - **Hallazgo clave:** `--prefill-cpu-share` no existe en `basalt` `f4f4a07` (devuelve `unknown argument`).
+
+---
+
+## 6. Comparativa Real Basalt `v0.11.0` (`14a54d723`, parche SWA `I8`) vs. Anterior (`2026-12-23`)
+
+Compilado desde el tag oficial `v0.11.0` (`454/454` targets en `344.1 s`, instalado en `C:\basalt\basalt-v0.11.1-dev-14a54d723-windows-x64`; se conserva `basalt-v0.10.1-dev-f4f4a07-windows-x64` como respaldo). Condiciones: `RTX 5070 Ti 16 GB` (`14,861 MiB` libres), `41.17 GiB` RAM libres de `61.64 GiB`, `--seed 42`.
+
+| Modelo / Prueba | Anterior (`v0.9.0` / `f4f4a07`) | **`v0.11.0` (`14a54d7`)** | Cambio real en tu PC |
+| :--- | ---: | ---: | :--- |
+| **Muse 1.5 STQ (`int8`, `spec=16`)** `pp16384` | `2,583 tok/s` | **`2,620 tok/s`** | `+1.4 %` |
+| **Muse 1.5 STQ (`int8`, `spec=16`)** `tg conv` | `169.8 tok/s` | **`173.3 tok/s`** | `+2.1 %` |
+| **Muse 1.5 STQ (`int8`, `spec=16`)** `tg struct` | `593.9 tok/s` | **`604.7 tok/s`** | `+1.8 %` |
+| **Muse 1.5 STQ (`int8`, `spec=16`)** `tg prose` | `115.6 tok/s` | **`118.7 tok/s`** | `+2.7 %` |
+| **Muse 1.5 STQ (`nvfp4`, `D:ON`, `V:ON`)** techo ctx | **`128K`** (`1,765 MiB` disp.) | **`48K`** (`1,504 MiB` disp.) | **Regresión de planificador** (`#3810` / `ddeec9a`) |
+| **Qwen 4 (`int8`, `spec=8` default)** `pp16384` | **`19,102 tok/s`** | `18,048 tok/s` | `−5.5 %` (menos RAM libre) |
+| **Qwen 4 (`int8`, `spec=8` default)** `tg conv` | **`322.2 tok/s`** | `314.1 tok/s` | `−2.5 %` |
+| **Qwen 4 (`int8`, `spec=8` default)** `tg struct` | `730.9 tok/s` | **`771.3 tok/s`** | **`+5.5 %`** |
+| **Qwen 4 (`int8`, `spec=8` default)** `tg prose` | `266.6 tok/s` | **`288.0 tok/s`** | **`+8.0 %`** |
+| **Qwen 4 (`int8`, `--spec 32`)** `pp / struct / prose` | — | `15,469 / 664 / 236 tok/s` | **Descartada en 16 GB** (`−14 %` a `−18 %`) |
+| **Mistral 5 (`budget=35`, `pool=10`, `spec=4`)** `conv / struct / prose` | `52.7 / 166.4 / 57.4` *(36G)* | `45.2 / 137.6 / 46.0` *(35G)* | `10.5 GiB` SSD; reveló límite `pagefile` |
+
+### Hallazgos clave de `v0.11.0` en Windows 11
+- **Qwen 4 `--spec 32` NO conviene en 16 GB VRAM:** reduce la caché de expertos (`39.7 → 38.7 GiB`) y empeora todas las métricas (`struct 771 → 664`, `prose 288 → 236`, `pp16K 18,048 → 15,469`). Mantener `--spec` por defecto (`8`).
+- **Mistral 5 Nano reveló el cuello de botella real de Windows (`#3956`):** `pagefile.sys` actual es de **`19.5 GiB`** (límite de *commit charge* = `80.6 GiB` entre RAM + GPU + pagefile). Durante la carga quedó en **`281 MiB` de commit libre** aunque quedaban `7,728 MiB` de RAM física libre — ampliar el *pagefile* de Windows (ej. a `32–48 GiB`) evitará que desactive el `checkpoint pool` y los aparcados.
+- **Muse Glimmer `nvfp4` con `v0.11.0`:** aunque el requisito `needs` bajó (`1,756 → 1,725 MiB` en `131K`), la nueva secuencia `vis_.stage()` antes de `plan()` y el cálculo más estricto bajaron `available` de `1,765 → 1,504 MiB` (`V:ON`) y `1,527 MiB` (`V:OFF`), limitando a **`48K` (`V:ON`)** y **`96K` (`V:OFF`)** con `D:ON`.
+- **Enrutamiento óptimo activo en `scripts/start_basalt.ps1`:** `-Pack muse` usa automáticamente **`basalt-v0.10.1-dev-f4f4a07-windows-x64`** (`128K` `D:ON + V:ON + K:FP4`), mientras **`qwen4`** y **`mistral`** usan **`basalt-v0.11.1-dev-14a54d723-windows-x64`** (`+5.5% struct` / `+8.0% prose` en Qwen 4 y fixes `v0.11.0` en Mistral 5). Si se borra `f4f4a07` o se pasa `-BasaltDir`, Muse cae automáticamente al build más reciente.

@@ -21,7 +21,7 @@
 
 param(
     [switch]$NoAutoStart,   # No arrancar servicios automaticamente al abrir
-    [ValidateSet("", "basalt", "basalt-muse", "basalt-mistral", "llama", "remote")]
+    [ValidateSet("", "basalt", "basalt-muse", "basalt-mistral", "basalt-custom", "llama", "remote")]
     [string]$Engine = "",   # Preseleccionar motor sin mostrar el menu inicial
     [switch]$AllowLan,      # Exponer LLM en 0.0.0.0:8080 con API Key para clientes remotos
     [switch]$NoVision,      # Arrancar sin soporte de imagenes (mas memoria de conversacion / RAM)
@@ -99,6 +99,20 @@ function Get-LocalGpuSummary {
     return $info
 }
 
+function Get-BasaltPackFile([string]$Pattern) {
+    $modelsRoot = if ($env:QWEN4_MODELS_DIR) { $env:QWEN4_MODELS_DIR } else { "C:\models" }
+    foreach ($dir in @((Join-Path $modelsRoot "basalt"), $modelsRoot)) {
+        if (Test-Path $dir) {
+            $pack = Get-ChildItem $dir -Filter $Pattern -File -ErrorAction SilentlyContinue |
+                Where-Object { $_.Length -gt 0 } |
+                Sort-Object Length -Descending |
+                Select-Object -First 1
+            if ($pack) { return $pack }
+        }
+    }
+    return $null
+}
+
 function Test-BasaltReady {
     $hasExe = $false
     $exeCandidates = @()
@@ -113,57 +127,167 @@ function Test-BasaltReady {
         if (Test-Path $c) { $hasExe = $true; break }
     }
 
-    $modelsRoot = if ($env:QWEN4_MODELS_DIR) { $env:QWEN4_MODELS_DIR } else { "C:\models" }
-    $hasPack = $false
-    foreach ($dir in @((Join-Path $modelsRoot "basalt"), $modelsRoot)) {
-        if (Test-Path $dir) {
-            $pack = Get-ChildItem $dir -Filter "*.basalt" -File -ErrorAction SilentlyContinue | Select-Object -First 1
-            if ($pack) { $hasPack = $true; break }
-        }
-    }
+    $qwenPack = Get-BasaltPackFile "*Qwen4*.basalt"
+    $hasQwen = ($null -ne $qwenPack)
+    $anyPack = if ($hasQwen) { $qwenPack } else { Get-BasaltPackFile "*.basalt" }
     return [PSCustomObject]@{
-        Ready   = ($hasExe -and $hasPack)
-        HasExe  = $hasExe
-        HasPack = $hasPack
+        Ready    = ($hasExe -and $hasQwen)
+        HasExe   = $hasExe
+        HasPack  = $hasQwen
+        HasAny   = ($null -ne $anyPack)
+        PackFile = $qwenPack
     }
 }
 
 function Test-BasaltMuseReady {
     $b = Test-BasaltReady
-    $modelsRoot = if ($env:QWEN4_MODELS_DIR) { $env:QWEN4_MODELS_DIR } else { "C:\models" }
-    $hasMuseStq = $false
-    foreach ($dir in @((Join-Path $modelsRoot "basalt"), $modelsRoot)) {
-        if (Test-Path $dir) {
-            $pack = Get-ChildItem $dir -Filter "*Muse*STQ*.basalt" -File -ErrorAction SilentlyContinue |
-                Where-Object { $_.Length -gt 0 } |
-                Select-Object -First 1
-            if ($pack) { $hasMuseStq = $true; break }
-        }
-    }
+    $pack = Get-BasaltPackFile "*Muse*STQ*.basalt"
+    $hasMuseStq = ($null -ne $pack)
     return [PSCustomObject]@{
-        Ready   = ($b.HasExe -and $hasMuseStq)
-        HasExe  = $b.HasExe
-        HasPack = $hasMuseStq
+        Ready    = ($b.HasExe -and $hasMuseStq)
+        HasExe   = $b.HasExe
+        HasPack  = $hasMuseStq
+        PackFile = $pack
     }
 }
 
 function Test-BasaltMistralReady {
     $b = Test-BasaltReady
+    $pack = Get-BasaltPackFile "*Mistral*5*Nano*.basalt"
+    $hasMistral = ($null -ne $pack)
+    return [PSCustomObject]@{
+        Ready    = ($b.HasExe -and $hasMistral)
+        HasExe   = $b.HasExe
+        HasPack  = $hasMistral
+        PackFile = $pack
+    }
+}
+
+function Get-LlamaGgufSummary {
     $modelsRoot = if ($env:QWEN4_MODELS_DIR) { $env:QWEN4_MODELS_DIR } else { "C:\models" }
-    $hasMistral = $false
-    foreach ($dir in @((Join-Path $modelsRoot "basalt"), $modelsRoot)) {
+    $totalBytes = [int64]0
+    $count = 0
+    foreach ($dir in @((Join-Path $modelsRoot "qwen4"), $modelsRoot)) {
         if (Test-Path $dir) {
-            $pack = Get-ChildItem $dir -Filter "*Mistral*5*Nano*.basalt" -File -ErrorAction SilentlyContinue |
-                Where-Object { $_.Length -gt 0 } |
-                Select-Object -First 1
-            if ($pack) { $hasMistral = $true; break }
+            $files = Get-ChildItem $dir -Recurse -Depth 2 -Filter "*.gguf" -File -ErrorAction SilentlyContinue |
+                Where-Object { $_.Name -notmatch "mmproj" -and $_.Length -gt 0 }
+            foreach ($f in $files) {
+                $totalBytes += $f.Length
+                $count++
+            }
+            if ($count -gt 0) { break }
         }
     }
     return [PSCustomObject]@{
-        Ready   = ($b.HasExe -and $hasMistral)
-        HasExe  = $b.HasExe
-        HasPack = $hasMistral
+        Ready   = ($count -gt 0)
+        SizeGiB = [Math]::Round($totalBytes / 1GB, 1)
     }
+}
+
+function Get-LocalModelCatalog {
+    $bQwen = Test-BasaltReady
+    $bMuse = Test-BasaltMuseReady
+    $bMistral = Test-BasaltMistralReady
+    $llamaInfo = Get-LlamaGgufSummary
+    $canBasalt = $gpuInfo.IsBlackwell -and $bQwen.HasExe
+
+    $knownPaths = @{}
+    foreach ($pf in @($bMuse.PackFile, $bQwen.PackFile, $bMistral.PackFile)) {
+        if ($pf) { $knownPaths[$pf.FullName.ToLowerInvariant()] = $true }
+    }
+
+    $items = New-Object System.Collections.ArrayList
+
+    # 3 modelos destacados en portada (Basalt predeterminado; Muse Glimmer 1.5 como opcion principal)
+    [void]$items.Add([PSCustomObject]@{
+        Id        = "basalt-muse"
+        Name      = "Muse Glimmer 1.5"
+        Engine    = "Basalt"
+        EngineTag = "[Basalt]"
+        Detail    = "Especialista en codigo | 100% en VRAM (128K, NVFP4)"
+        SizeGiB   = if ($bMuse.PackFile) { [Math]::Round($bMuse.PackFile.Length / 1GB, 1) } else { 0.0 }
+        Ready     = ($canBasalt -and $bMuse.Ready)
+        Installed = $bMuse.HasPack
+        Featured  = $true
+        ModelPath = if ($bMuse.PackFile) { $bMuse.PackFile.FullName } else { "" }
+        ShortName = "Muse 1.5"
+    })
+
+    [void]$items.Add([PSCustomObject]@{
+        Id        = "basalt"
+        Name      = "Qwen 4 (35B-A3B)"
+        Engine    = "Basalt"
+        EngineTag = "[Basalt]"
+        Detail    = "Uso general ultra rapido | contexto largo (131K, INT8)"
+        SizeGiB   = if ($bQwen.PackFile) { [Math]::Round($bQwen.PackFile.Length / 1GB, 1) } else { 0.0 }
+        Ready     = ($canBasalt -and $bQwen.Ready)
+        Installed = $bQwen.HasPack
+        Featured  = $true
+        ModelPath = if ($bQwen.PackFile) { $bQwen.PackFile.FullName } else { "" }
+        ShortName = "Qwen 4"
+    })
+
+    [void]$items.Add([PSCustomObject]@{
+        Id        = "basalt-mistral"
+        Name      = "Mistral 5 Nano (95B)"
+        Engine    = "Basalt"
+        EngineTag = "[Basalt]"
+        Detail    = "Razonamiento profundo | mas lento en tok/s (64K, FP8)"
+        SizeGiB   = if ($bMistral.PackFile) { [Math]::Round($bMistral.PackFile.Length / 1GB, 1) } else { 0.0 }
+        Ready     = ($canBasalt -and $bMistral.Ready)
+        Installed = $bMistral.HasPack
+        Featured  = $true
+        ModelPath = if ($bMistral.PackFile) { $bMistral.PackFile.FullName } else { "" }
+        ShortName = "Mistral 5"
+    })
+
+    # Deteccion automatica de cualquier pack .basalt adicional en C:\models\basalt o C:\models
+    $modelsRoot = if ($env:QWEN4_MODELS_DIR) { $env:QWEN4_MODELS_DIR } else { "C:\models" }
+    $seenExtra = @{}
+    foreach ($dir in @((Join-Path $modelsRoot "basalt"), $modelsRoot)) {
+        if (-not (Test-Path $dir)) { continue }
+        $extraPacks = Get-ChildItem $dir -Filter "*.basalt" -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.Length -gt 0 } |
+            Sort-Object Name
+        foreach ($ep in $extraPacks) {
+            $key = $ep.FullName.ToLowerInvariant()
+            if ($knownPaths.ContainsKey($key) -or $seenExtra.ContainsKey($key)) { continue }
+            $seenExtra[$key] = $true
+            $stem = [System.IO.Path]::GetFileNameWithoutExtension($ep.Name)
+            $short = if ($stem.Length -gt 18) { $stem.Substring(0, 18) } else { $stem }
+            $sizeG = [Math]::Round($ep.Length / 1GB, 1)
+            [void]$items.Add([PSCustomObject]@{
+                Id        = "basalt-custom"
+                Name      = $stem
+                Engine    = "Basalt"
+                EngineTag = "[Basalt]"
+                Detail    = ("Pack .basalt detectado automaticamente ({0:N1} GB)" -f $sizeG)
+                SizeGiB   = $sizeG
+                Ready     = $canBasalt
+                Installed = $true
+                Featured  = $false
+                ModelPath = $ep.FullName
+                ShortName = $short
+            })
+        }
+    }
+
+    # Respaldo universal con llama.cpp
+    [void]$items.Add([PSCustomObject]@{
+        Id        = "llama"
+        Name      = "Qwen 4 (GGUF)"
+        Engine    = "llama.cpp"
+        EngineTag = "[llama.cpp]"
+        Detail    = "Modo compatible universal (funciona en cualquier GPU/CPU)"
+        SizeGiB   = $llamaInfo.SizeGiB
+        Ready     = $true
+        Installed = $llamaInfo.Ready
+        Featured  = $false
+        ModelPath = ""
+        ShortName = "Compat."
+    })
+
+    return @($items.ToArray())
 }
 
 $gpuInfo = Get-LocalGpuSummary
@@ -173,11 +297,14 @@ $basaltMistralStatus = Test-BasaltMistralReady
 $script:lanEnabled = [bool]$AllowLan
 $script:visionEnabled = (-not $NoVision.IsPresent)
 $script:specEnabled = (-not $NoSpec.IsPresent)
+$script:customBasaltPath = ""
+$script:customBasaltLabel = ""
 # Perfil optimo independiente por modelo (al cambiar con E nunca se mezclan flags ni se pierden optimizaciones)
 $script:engineProfiles = @{
-    "basalt"         = @{ Vision = (-not $NoVision.IsPresent); Spec = (-not $NoSpec.IsPresent); Kv = if ($KvFormat -in @("int8", "nvfp4", "fp8")) { $KvFormat } else { "int8" } }
     "basalt-muse"    = @{ Vision = (-not $NoVision.IsPresent); Spec = (-not $NoSpec.IsPresent); Kv = if ($KvFormat -in @("int8", "nvfp4")) { $KvFormat } else { "nvfp4" } }
+    "basalt"         = @{ Vision = (-not $NoVision.IsPresent); Spec = (-not $NoSpec.IsPresent); Kv = if ($KvFormat -in @("int8", "nvfp4", "fp8")) { $KvFormat } else { "int8" } }
     "basalt-mistral" = @{ Vision = (-not $NoVision.IsPresent); Spec = (-not $NoSpec.IsPresent); Kv = if ($KvFormat -in @("fp8", "int8")) { $KvFormat } else { "fp8" } }
+    "basalt-custom"  = @{ Vision = (-not $NoVision.IsPresent); Spec = (-not $NoSpec.IsPresent); Kv = if ($KvFormat -in @("int8", "nvfp4", "fp8")) { $KvFormat } else { "int8" } }
     "llama"          = @{ Vision = (-not $NoVision.IsPresent); Spec = $false; Kv = "int8" }
 }
 $script:kvFormat = if ($KvFormat -eq "nvfp4") { "nvfp4" } elseif ($KvFormat -eq "fp8") { "fp8" } else { "int8" }
@@ -199,96 +326,264 @@ function Save-EngineProfile([string]$Eng) {
     }
 }
 
+function Get-CompactSettingsLine {
+    $vStr = if ($script:visionEnabled) { "ON" } else { "OFF" }
+    $dStr = if ($script:specEnabled) { "ON" } else { "OFF" }
+    $kStr = if ($script:kvFormat -eq "nvfp4") { "NVFP4" } elseif ($script:kvFormat -eq "fp8") { "FP8" } else { "Auto" }
+    $lStr = if ($script:lanEnabled) { "LAN" } else { "Local" }
+    return ("  Ajustes: [V] Imagenes:{0}  [D] Drafter:{1}  [K] KV:{2}  [L] Red:{3}" -f $vStr, $dStr, $kStr, $lStr)
+}
+
+function Show-OptionsMenu {
+    while ($true) {
+        try { Clear-Host } catch {}
+        Write-Host "===============================================================================" -ForegroundColor Cyan
+        Write-Host "  GraviQwen 4 Local - Opciones avanzadas de arranque" -ForegroundColor Cyan
+        Write-Host "===============================================================================" -ForegroundColor Cyan
+        Write-Host ""
+
+        $visLabel = if ($script:visionEnabled) { "ACTIVADA (puedes subir imagenes y capturas)" } else { "DESACTIVADA (libera VRAM/RAM para contexto y expertos)" }
+        $visColor = if ($script:visionEnabled) { "Green" } else { "Yellow" }
+        Write-Host ("  [V] Imagenes (Vision) : {0}" -f $visLabel) -ForegroundColor $visColor
+        Write-Host "      En Mistral 5, V:OFF ahorra 3.1 GiB de RAM pinned." -ForegroundColor DarkGray
+        Write-Host ""
+
+        $specLabel = if ($script:specEnabled) { "ACTIVADO (DFlash 2 / MTP: maxima velocidad)" } else { "DESACTIVADO (--spec 0: libera 1.74 GiB en Muse -> 256K-512K)" }
+        $specColor = if ($script:specEnabled) { "Green" } else { "Cyan" }
+        Write-Host ("  [D] Drafter (Spec)    : {0}" -f $specLabel) -ForegroundColor $specColor
+        Write-Host "      Recomendado ON en todos los modelos." -ForegroundColor DarkGray
+        Write-Host ""
+
+        $kvLabel = if ($script:kvFormat -eq "nvfp4") { "NVFP4 en Muse (128K + D:ON + V:ON) | INT8 Qwen | FP8 Mistral" } else { "AUTO optimo por modelo (Muse=NVFP4 128K | Qwen=INT8 | Mistral=FP8)" }
+        $kvColor = if ($script:kvFormat -eq "nvfp4") { "Cyan" } else { "Green" }
+        Write-Host ("  [K] Memoria KV        : {0}" -f $kvLabel) -ForegroundColor $kvColor
+        Write-Host "      Alterna NVFP4 (128K) / INT8 (48K max fidelidad) para Muse." -ForegroundColor DarkGray
+        Write-Host ""
+
+        $netLabel = if ($script:lanEnabled) { "COMPARTIR EN RED (LAN 0.0.0.0:8080 + API Key)" } else { "Solo esta computadora (127.0.0.1, privado)" }
+        $netColor = if ($script:lanEnabled) { "Yellow" } else { "DarkCyan" }
+        Write-Host ("  [L] Red local (LAN)   : {0}" -f $netLabel) -ForegroundColor $netColor
+        Write-Host ""
+        Write-Host "-------------------------------------------------------------------------------" -ForegroundColor DarkGray
+        Write-Host "  Pulsa [V/D/K/L] para cambiar o [Enter / Esc] para volver al menu principal: " -ForegroundColor Cyan -NoNewline
+
+        $k = [Console]::ReadKey($true)
+        if ($k.Key -eq [ConsoleKey]::Enter -or $k.Key -eq [ConsoleKey]::Escape -or $k.KeyChar -eq 'b' -or $k.KeyChar -eq 'B') {
+            return
+        }
+        if ($k.KeyChar -eq 'v' -or $k.KeyChar -eq 'V') {
+            $script:visionEnabled = -not $script:visionEnabled
+            foreach ($ek in @($script:engineProfiles.Keys)) { $script:engineProfiles[$ek].Vision = $script:visionEnabled }
+        } elseif ($k.KeyChar -eq 'd' -or $k.KeyChar -eq 'D') {
+            $script:specEnabled = -not $script:specEnabled
+            foreach ($ek in @($script:engineProfiles.Keys)) { $script:engineProfiles[$ek].Spec = $script:specEnabled }
+        } elseif ($k.KeyChar -eq 'k' -or $k.KeyChar -eq 'K') {
+            $script:kvFormat = if ($script:kvFormat -eq "int8") { "nvfp4" } else { "int8" }
+            $script:engineProfiles["basalt-muse"].Kv = $script:kvFormat
+        } elseif ($k.KeyChar -eq 'l' -or $k.KeyChar -eq 'L') {
+            $script:lanEnabled = -not $script:lanEnabled
+        }
+    }
+}
+
+function Show-MoreModelsMenu {
+    param([array]$Catalog)
+    $filters = @("Todos", "Basalt", "llama.cpp")
+    $filterIdx = 0
+    $cursor = 0
+    $pageSize = 9
+
+    while ($true) {
+        $activeFilter = $filters[$filterIdx]
+        $list = @($Catalog | Where-Object { $activeFilter -eq "Todos" -or $_.Engine -eq $activeFilter })
+        if ($list.Count -eq 0) { $cursor = 0 }
+        elseif ($cursor -ge $list.Count) { $cursor = $list.Count - 1 }
+        if ($cursor -lt 0) { $cursor = 0 }
+
+        $page = [int][Math]::Floor($cursor / $pageSize)
+        $totalPages = [Math]::Max(1, [int][Math]::Ceiling($list.Count / [double]$pageSize))
+        $startIdx = $page * $pageSize
+        $endIdx = [Math]::Min($list.Count - 1, $startIdx + $pageSize - 1)
+
+        try { Clear-Host } catch {}
+        Write-Host "===============================================================================" -ForegroundColor Cyan
+        Write-Host ("  Mas modelos y motores   |   Filtro [Tab]: {0}   |   Pag {1}/{2}" -f $activeFilter, ($page + 1), $totalPages) -ForegroundColor Cyan
+        Write-Host (Get-CompactSettingsLine) -ForegroundColor DarkGray
+        Write-Host "===============================================================================" -ForegroundColor Cyan
+        Write-Host ""
+
+        if ($list.Count -eq 0) {
+            Write-Host "  (No hay modelos para este filtro)" -ForegroundColor Yellow
+        } else {
+            for ($i = $startIdx; $i -le $endIdx; $i++) {
+                $item = $list[$i]
+                $rowNum = ($i - $startIdx) + 1
+                $isSel = ($i -eq $cursor)
+                $marker = if ($isSel) { " > " } else { "   " }
+                $sizeStr = if ($item.SizeGiB -gt 0) { ("{0,5:N1} GB" -f $item.SizeGiB) } else { "   --   " }
+                $stateStr = if ($item.Ready) { "Listo" } elseif (-not $gpuInfo.IsBlackwell -and $item.Engine -eq "Basalt") { "Req. RTX 50" } else { "No instalado" }
+                $nameCol = if ($item.Name.Length -gt 32) { $item.Name.Substring(0, 29) + "..." } else { $item.Name }
+
+                $rowColor = if ($isSel) { "Cyan" } elseif (-not $item.Ready) { "DarkGray" } elseif ($item.Engine -eq "Basalt") { "White" } else { "Gray" }
+                Write-Host ("{0}[{1}] {2,-32} {3,-11} {4}  ({5})" -f $marker, $rowNum, $nameCol, $item.EngineTag, $sizeStr, $stateStr) -ForegroundColor $rowColor
+                if ($isSel) {
+                    Write-Host ("       {0}" -f $item.Detail) -ForegroundColor DarkGray
+                }
+            }
+        }
+
+        Write-Host ""
+        Write-Host "-------------------------------------------------------------------------------" -ForegroundColor DarkGray
+        Write-Host "  [Up/Down] Mover | [1-9 / Enter] Iniciar | [Tab] Motor | [Esc] Volver" -ForegroundColor Gray
+
+        $k = [Console]::ReadKey($true)
+        if ($k.Key -eq [ConsoleKey]::Escape -or $k.KeyChar -eq 'b' -or $k.KeyChar -eq 'B') {
+            return $null
+        }
+        if ($k.Key -eq [ConsoleKey]::Tab) {
+            $filterIdx = ($filterIdx + 1) % $filters.Count
+            $cursor = 0
+            continue
+        }
+        if ($k.Key -eq [ConsoleKey]::UpArrow) {
+            if ($list.Count -gt 0) { $cursor = ($cursor - 1 + $list.Count) % $list.Count }
+            continue
+        }
+        if ($k.Key -eq [ConsoleKey]::DownArrow) {
+            if ($list.Count -gt 0) { $cursor = ($cursor + 1) % $list.Count }
+            continue
+        }
+        if ($k.Key -eq [ConsoleKey]::PageUp -and $page -gt 0) {
+            $cursor = ($page - 1) * $pageSize
+            continue
+        }
+        if ($k.Key -eq [ConsoleKey]::PageDown -and ($page + 1) -lt $totalPages) {
+            $cursor = ($page + 1) * $pageSize
+            continue
+        }
+        if ($k.Key -eq [ConsoleKey]::Enter -and $list.Count -gt 0) {
+            $chosen = $list[$cursor]
+            if (-not $chosen.Ready) {
+                Write-Host ""
+                Write-Host ("  AVISO: '{0}' no esta disponible en esta PC." -f $chosen.Name) -ForegroundColor Yellow
+                Start-Sleep -Seconds 2
+                continue
+            }
+            return $chosen
+        }
+        if ($k.KeyChar -ge '1' -and $k.KeyChar -le '9') {
+            $pickIdx = $startIdx + ([int][string]$k.KeyChar - 1)
+            if ($pickIdx -ge $startIdx -and $pickIdx -le $endIdx) {
+                $chosen = $list[$pickIdx]
+                if (-not $chosen.Ready) {
+                    Write-Host ""
+                    Write-Host ("  AVISO: '{0}' no esta disponible en esta PC." -f $chosen.Name) -ForegroundColor Yellow
+                    Start-Sleep -Seconds 2
+                    continue
+                }
+                return $chosen
+            }
+        }
+    }
+}
+
 function Select-InitialEngine {
     param([string]$Requested)
-    if ($Requested -in @("basalt", "basalt-muse", "basalt-mistral", "llama", "remote")) {
+    if ($Requested -in @("basalt", "basalt-muse", "basalt-mistral", "basalt-custom", "llama", "remote")) {
         Apply-EngineProfile $Requested
         return $Requested
     }
-    $recommended = if ($gpuInfo.IsBlackwell -and $basaltStatus.Ready) { "basalt" } else { "llama" }
+
+    $catalog = Get-LocalModelCatalog
+    $featured = @($catalog | Where-Object { $_.Featured })
+    $extraCount = @($catalog | Where-Object { -not $_.Featured }).Count
+
+    # Predeterminado inteligente: Basalt + Muse Glimmer 1.5 -> Qwen 4 [Basalt] -> Mistral 5 [Basalt] -> llama.cpp
+    $recItem = $featured | Where-Object { $_.Ready } | Select-Object -First 1
+    if ($null -eq $recItem) {
+        $recItem = $catalog | Where-Object { $_.Id -eq "llama" } | Select-Object -First 1
+    }
+    $recommended = if ($recItem) { $recItem.Id } else { "llama" }
     if ([Console]::IsInputRedirected) {
         Apply-EngineProfile $recommended
         return $recommended
     }
 
     $vramLabel = if ($gpuInfo.VramMiB -gt 0) { " ($([Math]::Round($gpuInfo.VramMiB / 1024, 1)) GB)" } else { "" }
-    $defaultNum = if ($recommended -eq "basalt") { "1" } else { "4" }
-    $defaultName = if ($recommended -eq "basalt") { "Qwen 4" } else { "Modo Compatible" }
+    $prefEngineLabel = if ($gpuInfo.IsBlackwell -and $basaltStatus.HasExe) { "Basalt" } else { "llama.cpp" }
 
     while ($true) {
+        $recNum = 0
+        for ($idx = 0; $idx -lt $featured.Count; $idx++) {
+            if ($featured[$idx].Id -eq $recommended) { $recNum = $idx + 1; break }
+        }
+        $defaultHint = if ($recNum -gt 0) {
+            "[{0}] {1} {2}" -f $recNum, $recItem.Name, $recItem.EngineTag
+        } else {
+            "{0} {1}" -f $recItem.Name, $recItem.EngineTag
+        }
+
         try { Clear-Host } catch {}
         Write-Host "===============================================================================" -ForegroundColor Cyan
-        Write-Host "  GraviQwen 4 Local - Elige tu asistente de IA" -ForegroundColor Cyan
+        Write-Host ("  GraviQwen 4 Local   |   {0}{1}   |   Motor: {2}" -f $gpuInfo.Name, $vramLabel, $prefEngineLabel) -ForegroundColor Cyan
+        Write-Host (Get-CompactSettingsLine) -ForegroundColor DarkGray
         Write-Host "===============================================================================" -ForegroundColor Cyan
-        Write-Host ("  Tarjeta grafica : {0}{1}" -f $gpuInfo.Name, $vramLabel) -ForegroundColor White
+        Write-Host ""
+        Write-Host "  MODELOS DESTACADOS (Enter inicia el recomendado)" -ForegroundColor White
+        Write-Host ""
 
-        $visLabel = if ($script:visionEnabled) {
-            "ACTIVADA (puedes subir imagenes y capturas)"
-        } else {
-            "DESACTIVADA (mas memoria VRAM/RAM para contexto y expertos)"
+        for ($i = 0; $i -lt $featured.Count; $i++) {
+            $it = $featured[$i]
+            $num = $i + 1
+            $isRec = ($it.Id -eq $recommended)
+            $statusBadge = if ($isRec) {
+                " * Recomendado"
+            } elseif ($it.Ready) {
+                " (Listo)"
+            } elseif (-not $gpuInfo.IsBlackwell) {
+                " (Req. RTX 50)"
+            } else {
+                " (No instalado)"
+            }
+            $titleColor = if ($isRec) { "Green" } elseif ($it.Ready) { "Cyan" } else { "DarkGray" }
+            $sizeHint = if ($it.SizeGiB -gt 0) { (" [{0:N1} GB]" -f $it.SizeGiB) } else { "" }
+            Write-Host ("  [{0}] {1,-22} {2,-10}{3}{4}" -f $num, $it.Name, $it.EngineTag, $sizeHint, $statusBadge) -ForegroundColor $titleColor
+            Write-Host ("      {0}" -f $it.Detail) -ForegroundColor DarkGray
+            Write-Host ""
         }
-        $visColor = if ($script:visionEnabled) { "Green" } else { "Yellow" }
-        $specLabel = if ($script:specEnabled) {
-            "ACTIVADO (DFlash 2 / MTP: maxima velocidad)"
-        } else {
-            "DESACTIVADO (libera 1.74 GiB en Muse -> hasta 256K-512K)"
-        }
-        $specColor = if ($script:specEnabled) { "Green" } else { "Cyan" }
-        $kvLabel = if ($script:kvFormat -eq "nvfp4") {
-            "NVFP4 en Muse (128K + D:ON + V:ON) | INT8 Qwen | FP8 Mistral"
-        } elseif ($script:kvFormat -eq "fp8") {
-            "FP8 en Mistral | INT8 Qwen/Muse"
-        } else {
-            "AUTO optimo por modelo (Qwen=INT8 | Muse=NVFP4 128K | Mistral=FP8)"
-        }
-        $kvColor = if ($script:kvFormat -eq "nvfp4") { "Cyan" } else { "Green" }
-        $netLabel = if ($script:lanEnabled) {
-            "COMPARTIR EN RED (otras PCs/laptops pueden conectarse)"
-        } else {
-            "Solo esta computadora (privado)"
-        }
-        $netColor = if ($script:lanEnabled) { "Yellow" } else { "DarkCyan" }
 
-        Write-Host ("  Imagenes [V]    : {0}" -f $visLabel) -ForegroundColor $visColor
-        Write-Host ("  Drafter [D]     : {0}" -f $specLabel) -ForegroundColor $specColor
-        Write-Host ("  Memoria KV [K]  : {0}" -f $kvLabel) -ForegroundColor $kvColor
-        Write-Host ("  Red local [L]   : {0}" -f $netLabel) -ForegroundColor $netColor
-        Write-Host ""
-        Write-Host "  Que IA quieres usar hoy?" -ForegroundColor White
-        Write-Host ""
-
-        $qTag = if ($gpuInfo.IsBlackwell -and $basaltStatus.Ready) { " (Recomendado)" } elseif (-not $basaltStatus.Ready) { " (No instalado)" } else { " (Requiere RTX 50)" }
-        Write-Host ("  [1] Qwen 4 - Uso general, muy rapido (INT8, 131K, D:ON){0}" -f $qTag) -ForegroundColor $(if ($recommended -eq "basalt") { "Green" } else { "Gray" })
-        Write-Host "      Ideal para proyectos grandes, conversaciones largas y subir imagenes." -ForegroundColor DarkGray
-        Write-Host ""
-
-        $mTag = if ($gpuInfo.IsBlackwell -and $basaltMuseStatus.Ready) { " (Listo)" } else { " (No instalado)" }
-        Write-Host ("  [2] Muse Glimmer 1.5 - Especialista en codigo (NVFP4, 128K, D:ON){0}" -f $mTag) -ForegroundColor $(if ($basaltMuseStatus.Ready) { "Cyan" } else { "DarkGray" })
-        Write-Host "      100% en VRAM 16 GB. Pulsa K para cambiar entre NVFP4 (128K) e INT8 (48K)." -ForegroundColor DarkGray
-        Write-Host ""
-
-        $miTag = if ($gpuInfo.IsBlackwell -and $basaltMistralStatus.Ready) { " (Listo)" } else { " (No instalado)" }
-        Write-Host ("  [3] Mistral 5 Nano - Maxima inteligencia 95B-A7B (FP8, 64K, MTP){0}" -f $miTag) -ForegroundColor $(if ($basaltMistralStatus.Ready) { "Yellow" } else { "DarkGray" })
-        Write-Host "      Mas lento en tok/s (~85-180), pero mayor razonamiento. V:OFF libera 3.1 GiB RAM." -ForegroundColor DarkGray
-        Write-Host ""
-
-        $lTag = if ($recommended -eq "llama") { " (Recomendado para esta PC)" } else { " (Respaldo)" }
-        Write-Host ("  [4] Modo Compatible - Funciona en cualquier PC{0}" -f $lTag) -ForegroundColor $(if ($recommended -eq "llama") { "Green" } else { "Gray" })
-        Write-Host "      Alternativa universal (llama.cpp) si no tienes tarjeta RTX 50." -ForegroundColor DarkGray
-        Write-Host ""
-
-        Write-Host "  [5] Conectar a otra PC (Cliente remoto)" -ForegroundColor Magenta
-        Write-Host "      Usa la IA de tu PC principal desde una laptop sin tarjeta grafica." -ForegroundColor DarkGray
-        Write-Host ""
-        Write-Host "  Opciones rapidas:  [V] Imagenes | [D] Drafter | [K] KV | [L] LAN" -ForegroundColor DarkGray
-        Write-Host "-------------------------------------------------------------------------------" -ForegroundColor DarkGray
-        Write-Host ("  Elige [1/2/3/4/5] o pulsa Enter para iniciar [{0}] ({1}): " -f $defaultNum, $defaultName) -ForegroundColor Cyan -NoNewline
+        Write-Host "  -----------------------------------------------------------------------------" -ForegroundColor DarkGray
+        Write-Host ("  [M] Mas modelos y motores ({0} extra: llama.cpp y packs .basalt)" -f $extraCount) -ForegroundColor Gray
+        Write-Host "  [C] Conectar a otra PC (Cliente remoto)" -ForegroundColor Magenta
+        Write-Host "  [O] Opciones avanzadas (V Imagenes | D Drafter | K KV | L Red LAN)" -ForegroundColor DarkGray
+        Write-Host "===============================================================================" -ForegroundColor DarkGray
+        Write-Host ("  Elige [1-3 / M / C / O] o Enter para {0}: " -f $defaultHint) -ForegroundColor Cyan -NoNewline
 
         $k = [Console]::ReadKey($true)
         if ($k.Key -eq [ConsoleKey]::Enter) {
-            Write-Host $defaultNum -ForegroundColor Green
+            Write-Host "Enter" -ForegroundColor Green
             Apply-EngineProfile $recommended
             return $recommended
+        }
+        if ($k.KeyChar -eq 'm' -or $k.KeyChar -eq 'M') {
+            $picked = Show-MoreModelsMenu -Catalog $catalog
+            if ($null -ne $picked) {
+                if ($picked.Id -eq "basalt-custom") {
+                    $script:customBasaltPath = $picked.ModelPath
+                    $script:customBasaltLabel = $picked.ShortName
+                }
+                Apply-EngineProfile $picked.Id
+                return $picked.Id
+            }
+            continue
+        }
+        if ($k.KeyChar -eq 'o' -or $k.KeyChar -eq 'O') {
+            Show-OptionsMenu
+            continue
+        }
+        if ($k.KeyChar -eq 'c' -or $k.KeyChar -eq 'C') {
+            Write-Host "C" -ForegroundColor Magenta
+            return "remote"
         }
         if ($k.KeyChar -eq 'l' -or $k.KeyChar -eq 'L') {
             $script:lanEnabled = -not $script:lanEnabled
@@ -309,50 +604,20 @@ function Select-InitialEngine {
             $script:engineProfiles["basalt-muse"].Kv = $script:kvFormat
             continue
         }
-        if ($k.KeyChar -eq '1') {
-            Write-Host "1" -ForegroundColor Green
-            if (-not $basaltStatus.Ready) {
-                Write-Host ""
-                Write-Host "  AVISO: Falta instalar Basalt o el modelo Qwen 4. Arrancando en Modo Compatible..." -ForegroundColor Yellow
-                Start-Sleep -Seconds 2
-                Apply-EngineProfile "llama"
-                return "llama"
+        if ($k.KeyChar -ge '1' -and $k.KeyChar -le '3') {
+            $selIdx = [int][string]$k.KeyChar - 1
+            if ($selIdx -ge 0 -and $selIdx -lt $featured.Count) {
+                $selItem = $featured[$selIdx]
+                Write-Host $k.KeyChar -ForegroundColor Green
+                if (-not $selItem.Ready) {
+                    Write-Host ""
+                    Write-Host ("  AVISO: '{0}' {1} no esta disponible. Elige otro modelo o pulsa M." -f $selItem.Name, $selItem.EngineTag) -ForegroundColor Yellow
+                    Start-Sleep -Seconds 2
+                    continue
+                }
+                Apply-EngineProfile $selItem.Id
+                return $selItem.Id
             }
-            Apply-EngineProfile "basalt"
-            return "basalt"
-        }
-        if ($k.KeyChar -eq '2') {
-            Write-Host "2" -ForegroundColor Green
-            if (-not $basaltMuseStatus.Ready) {
-                Write-Host ""
-                Write-Host "  AVISO: Falta instalar Muse Glimmer 1.5 en C:\models\basalt. Arrancando opcion recomendada..." -ForegroundColor Yellow
-                Start-Sleep -Seconds 2
-                Apply-EngineProfile $recommended
-                return $recommended
-            }
-            Apply-EngineProfile "basalt-muse"
-            return "basalt-muse"
-        }
-        if ($k.KeyChar -eq '3') {
-            Write-Host "3" -ForegroundColor Green
-            if (-not $basaltMistralStatus.Ready) {
-                Write-Host ""
-                Write-Host "  AVISO: Falta instalar Mistral 5 Nano en C:\models\basalt. Arrancando opcion recomendada..." -ForegroundColor Yellow
-                Start-Sleep -Seconds 2
-                Apply-EngineProfile $recommended
-                return $recommended
-            }
-            Apply-EngineProfile "basalt-mistral"
-            return "basalt-mistral"
-        }
-        if ($k.KeyChar -eq '4') {
-            Write-Host "4" -ForegroundColor Green
-            Apply-EngineProfile "llama"
-            return "llama"
-        }
-        if ($k.KeyChar -eq '5') {
-            Write-Host "5" -ForegroundColor Green
-            return "remote"
         }
     }
 }
@@ -455,8 +720,16 @@ function Get-LlmServiceSpec([string]$Eng) {
             Block       = [scriptblock]::Create("& '$basaltScript' -Pack mistral -Port 8080 -KvFormat $mKv$noVisBasalt$noSpecBasalt$lanFlag")
         }
     }
+    if ($Eng -eq "basalt-custom" -and $script:customBasaltPath) {
+        $escModelPath = $script:customBasaltPath -replace "'", "''"
+        $lbl = if ($script:customBasaltLabel) { $script:customBasaltLabel } else { "Custom" }
+        return @{
+            Description = "Basalt ($lbl) [$visTag$specTag$kvTag$lanTag]"
+            Block       = [scriptblock]::Create("& '$basaltScript' -ModelPath '$escModelPath' -Port 8080 -KvFormat $($script:kvFormat)$noVisBasalt$noSpecBasalt$lanFlag")
+        }
+    }
     return @{
-        Description = "llama-server (Compat.) [$visTag$lanTag]"
+        Description = "llama-server (Qwen 4) [$visTag$lanTag]"
         Block       = [scriptblock]::Create("& '$llamaScript' -Port 8080$noVisLlama$lanFlag")
     }
 }
@@ -620,8 +893,8 @@ function Switch-LlmEngine {
         return
     }
     $order = @()
-    if ((Test-BasaltReady).Ready) { $order += "basalt" }
     if ((Test-BasaltMuseReady).Ready) { $order += "basalt-muse" }
+    if ((Test-BasaltReady).Ready) { $order += "basalt" }
     if ((Test-BasaltMistralReady).Ready) { $order += "basalt-mistral" }
     $order += "llama"
     $idx = [Array]::IndexOf($order, $script:activeEngine)

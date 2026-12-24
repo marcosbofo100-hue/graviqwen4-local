@@ -39,12 +39,20 @@ function Sort-BasaltVersionDirs($Dirs) {
     )
 }
 
-function Resolve-BasaltDir([string]$Explicit) {
+function Resolve-BasaltDir([string]$Explicit, [string]$PackHint = "") {
     if ($Explicit -and (Test-Path (Join-Path $Explicit "bin\basalt.exe"))) {
         return (Resolve-Path $Explicit).Path
     }
     if ($env:BASALT_DIR -and (Test-Path (Join-Path $env:BASALT_DIR "bin\basalt.exe"))) {
         return (Resolve-Path $env:BASALT_DIR).Path
+    }
+    # Muse Glimmer 1.5 STQ en 16 GB VRAM: v0.10.1-dev-f4f4a07 (con parche SWA I8) alcanza 128K D:ON+V:ON,
+    # mientras v0.11.0 reduce el techo a 48K V:ON / 96K V:OFF por el nuevo orden de staging de vision/plan().
+    if ($PackHint -eq "muse" -or ($ModelPath -match "muse[-_]?glimmer.*stq")) {
+        $musePinned = "C:\basalt\basalt-v0.10.1-dev-f4f4a07-windows-x64"
+        if (Test-Path (Join-Path $musePinned "bin\basalt.exe")) {
+            return (Resolve-Path $musePinned).Path
+        }
     }
     $candidates = @()
     if (Test-Path "C:\basalt") {
@@ -126,7 +134,7 @@ function Resolve-BasaltModel([string]$Explicit, [string]$PackHint) {
     return ""
 }
 
-$resolvedDir = Resolve-BasaltDir $BasaltDir
+$resolvedDir = Resolve-BasaltDir $BasaltDir $Pack
 if (-not $resolvedDir) {
     throw "No se encontro basalt.exe (busca en C:\basalt\basalt-*-windows-x64 o define BASALT_DIR). Descargalo desde https://github.com/jesdga95/basalt/releases"
 }
@@ -193,17 +201,18 @@ $profileFile = Join-Path $profilesDir "$safeStem.prof"
 
 $isDenseMuse = ($modelName -match "muse[-_]?glimmer")
 $isMistral5 = ($modelName -match "mistral[-_]?5|nemochonk")
+$isQwen4 = ($modelName -match "qwen4|flash[-_]?next")
 $effectiveHost = $ListenHost
 $effectiveApiKeyFile = $ApiKeyFile
 $effectiveMaxRunning = $MaxRunning
 $configDir = Join-Path $repoRoot "config"
 $defaultKeyFile = Join-Path $configDir "basalt_api_key.txt"
 
-if ($AllowLan) {
-    $effectiveHost = "0.0.0.0"
-    # En modelos densos 30B (Muse) y MoE 95B (Mistral 5) sobre 16 GB VRAM, mantener 1 slot + ConvCache
-    # preserva VRAM para contexto/cache de expertos y atiende clientes LAN en cola sin OOM.
-    if (-not $isDenseMuse -and -not $isMistral5 -and $effectiveMaxRunning -lt 2) { $effectiveMaxRunning = 2 }
+    if ($AllowLan) {
+        $effectiveHost = "0.0.0.0"
+        # Solo Qwen 4 MoE 35B tiene holgura en 16 GB VRAM para 2 slots simultaneos en LAN;
+        # modelos densos 30B (Muse), MoE grandes (Mistral 5) o packs nuevos mantienen 1 slot seguro.
+        if ($isQwen4 -and $effectiveMaxRunning -lt 2) { $effectiveMaxRunning = 2 }
     if (-not $effectiveApiKeyFile) {
         if (-not (Test-Path $configDir)) { New-Item -ItemType Directory -Path $configDir -Force | Out-Null }
         if (-not (Test-Path $defaultKeyFile)) {
@@ -276,16 +285,25 @@ if ($isDenseMuse) {
     if (-not $PSBoundParameters.ContainsKey("MaxContext")) {
         if ($freeVramMiB -gt 13500) {
             # Formula calibrada contra engine.log real de RTX 5070 Ti 16 GB (Windows 11 WDDM + iGPU offload):
-            # - Con DFlash 2 (spec=16): FreeVRAM=14,757 MiB -> Basalt vio 1,765 MiB libres (overhead ~12,992 MiB; pre-iGPU ~13,121 MiB).
-            # - Sin DFlash 2 (spec=0): ahorra 1.74 GiB (1,782 MiB) del drafter -> overhead ~11,220 MiB -> hasta 256K-512K.
-            # - Base fija de planificacion: int8 ~1,050/1,245 MiB (V:OFF/ON); nvfp4 parcheado (anillos SWA I8 en
-            #   C:\basalt\src\include\basalt\models\museglimmer\kernels.hpp:58, $kvRingExtra=0) ~1,023/1,218 MiB.
-            # - KV int8: 55.2 MiB por 8K (~6.9 KiB/tok). KV nvfp4 (I8 SWA): 29.6 MiB por 8K (~3.7 KiB/tok).
-            # - Verificado en vivo (2026-12-21): 131,072 + D:ON + V:ON + nvfp4 cargo en 6.7 s (1,081 MiB libres reales).
+            # - Basalt v0.10.1-dev (f4f4a07): FreeVRAM=14,757 MiB -> 1,765 MiB libres -> Muse nvfp4 128K D:ON+V:ON.
+            # - Basalt v0.11.0+ (14a54d7): el planificador es ~240-320 MiB mas estricto (14,819 -> 1,504 MiB libres V:ON,
+            #   1,527 MiB V:OFF; stage_cells + vision init antes de plan()) -> 48K V:ON / 96K V:OFF con D:ON.
+            # - Sin DFlash 2 (spec=0): ahorra 1.74 GiB (1,782 MiB) del drafter -> hasta 256K-512K.
             $isNvfp4Kv = ($KvFormat -eq "nvfp4")
-            $kvPer8k = if ($isNvfp4Kv) { 29.6 } elseif ($KvFormat -eq "fp8") { 53.0 } elseif ($KvFormat -eq "fp16") { 104.0 } else { 55.2 }
+            $isBasalt011Plus = ($resolvedDir -match 'v?0\.(?:1[1-9]|[2-9]\d)\.')
+            $kvPer8k = if ($isNvfp4Kv) {
+                if ($isBasalt011Plus -and $effNoVision) { 37.3 } else { 29.6 }
+            } elseif ($KvFormat -eq "fp8") { 53.0 } elseif ($KvFormat -eq "fp16") { 104.0 } else { 55.2 }
             $kvRingExtra = 0
-            $baseOverhead = if ($effNoSpec) { 11220 } else { if ($isNvfp4Kv) { 13000 } else { 13080 } }
+            $baseOverhead = if ($effNoSpec) {
+                if ($isBasalt011Plus) { 11520 } else { 11220 }
+            } elseif ($isNvfp4Kv) {
+                if ($isBasalt011Plus) {
+                    if ($effNoVision) { 13290 } else { 13350 }
+                } else { 13000 }
+            } else {
+                if ($isBasalt011Plus) { 13320 } else { 13080 }
+            }
             $availForConv = $freeVramMiB - $baseOverhead
             $extraSlotsMiB = [Math]::Max(0, $effectiveMaxRunning - 1) * 235
             $tiers = if ($effNoSpec) {
@@ -303,7 +321,11 @@ if ($isDenseMuse) {
             }
             $picked = 0
             $fixedBase = if ($isNvfp4Kv) {
-                if ($effNoVision) { 1023 } else { 1218 }
+                if ($isBasalt011Plus) {
+                    if ($effNoVision) { 925 } else { 1192 }
+                } else {
+                    if ($effNoVision) { 1023 } else { 1218 }
+                }
             } else {
                 if ($effNoVision) { 1050 } else { 1245 }
             }
@@ -320,7 +342,12 @@ if ($isDenseMuse) {
                 Write-Host "  Aviso VRAM : $freeVramMiB MiB libres en Windows (Muse+Vision requiere ~14,550 MiB con DFlash 2). Auto-desactivando vision." -ForegroundColor Yellow
                 Write-Host "               Tip: pulsa D para apagar DFlash 2 (128K-262K + Vision ON), o pulsa K para KV nvfp4." -ForegroundColor DarkYellow
                 $effNoVision = $true
-                $fixedBase = if ($isNvfp4Kv) { 1023 } else { 1050 }
+                $kvPer8k = if ($isNvfp4Kv -and $isBasalt011Plus) { 37.3 } else { $kvPer8k }
+                $baseOverhead = if ($isNvfp4Kv -and $isBasalt011Plus -and -not $effNoSpec) { 13290 } else { $baseOverhead }
+                $availForConv = $freeVramMiB - $baseOverhead
+                $fixedBase = if ($isNvfp4Kv) {
+                    if ($isBasalt011Plus) { 925 } else { 1023 }
+                } else { 1050 }
                 $fixedBase += $kvRingExtra + $extraSlotsMiB
                 foreach ($t in $tiers) {
                     $need = $fixedBase + [int][Math]::Ceiling(($t / 8192.0) * $kvPer8k) + $effVramReserve
@@ -355,8 +382,13 @@ if ($isDenseMuse) {
     if ($effResidentBudgetGiB -gt 0) {
         $argsList += @("--resident-budget-gib", "$effResidentBudgetGiB")
     }
-} else {
+} elseif ($isQwen4) {
     $argsList += @("--ple-io", $PleIo)
+    if ($effNoSpec) {
+        $argsList += @("--spec", "0")
+    }
+} else {
+    # Packs .basalt genericos detectados automaticamente (Gemma, DeepSeek, ERNIE, etc.): no pasar flags exclusivos de qwen4exp
     if ($effNoSpec) {
         $argsList += @("--spec", "0")
     }
@@ -378,9 +410,9 @@ if (-not $effNoVision) {
     $argsList += @("--vision", "dynamic")
 }
 
-# Persistir perfil de expertos aprendido solo en modelos MoE que lo soportan (Qwen4 / DeepSeek; no Muse ni Mistral 5)
-$profileTag = if ($isDenseMuse) { "dense" } elseif ($isMistral5) { "none" } else { "default" }
-if (-not $NoExpertProfileSave -and -not $isDenseMuse -and -not $isMistral5) {
+# Persistir perfil de expertos aprendido solo en modelos qwen4exp que soportan --expert-profile-save
+$profileTag = if ($isDenseMuse) { "dense" } elseif ($isQwen4) { "default" } else { "none" }
+if (-not $NoExpertProfileSave -and $isQwen4) {
     if (-not (Test-Path $profilesDir)) {
         New-Item -ItemType Directory -Path $profilesDir -Force | Out-Null
     }
@@ -436,8 +468,10 @@ $pleTag = if ($isDenseMuse) {
     $specStr = if ($effNoSpec) { " | Spec=0 (no MTP)" } else { " | Spec=4 (MTP)" }
     $budStr = if ($effResidentBudgetGiB -gt 0) { " | RamBudget=${effResidentBudgetGiB}GiB" } else { "" }
     "$specStr$budStr"
-} else {
+} elseif ($isQwen4) {
     if ($effNoSpec) { " | PLE=$PleIo | Spec=0" } else { " | PLE=$PleIo" }
+} else {
+    if ($effNoSpec) { " | Spec=0" } else { "" }
 }
 $vramTag = if ($isDenseMuse -and $freeVramMiB -gt 0) { " | FreeVRAM=${freeVramMiB}MiB" } else { "" }
 Write-Host "  Contexto   : $effMaxContext (elastico) | KV=$effKvFormat$pleTag | Profile=$profileTag$cacheTag$resTag$poolTag$slotsTag$vramTag | Vision=$(if ($effNoVision) { 'off' } else { 'dynamic' })$idleTag"

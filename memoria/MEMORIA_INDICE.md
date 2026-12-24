@@ -6,11 +6,12 @@
 | :--- | :---: | :--- |
 | `backend` | 6 (6 VERIFIED / 0 PROVISIONAL) | [`backend.md`](diarios/backend.md) |
 | `frontend` | 3 (3 VERIFIED / 0 PROVISIONAL) | [`frontend.md`](diarios/frontend.md) |
-| `inference` | 6 activas + 1 retirada (`QW4-EP-015`) | [`inference.md`](diarios/inference.md) |
+| `inference` | 7 activas + 1 retirada (`QW4-EP-015`) | [`inference.md`](diarios/inference.md) |
 | `infra` | 1 (1 VERIFIED / 0 PROVISIONAL) | [`infra.md`](diarios/infra.md) |
 | `tools` | 0 (0 VERIFIED / 0 PROVISIONAL) | [`tools.md`](diarios/tools.md) |
 
 ## Mapa Compacto de Entradas Activas
+- `QW4-EP-019` [V x1] Basalt v0.11.0 (parche SWA I8) en RTX 5070 Ti: Qwen 4 +5.5/+8.0% (`--spec 32` empeora), Muse +1.4–2.7% (regresión planificador 128K->48K V:ON), pagefile 19.5G limita Mistral 5...
 - `QW4-EP-018` [V x1] Mistral 5 Nano 95B-A7B MXFP4 (55.15 GiB) en Basalt 64 GB RAM: A/B ganador (`pool=10, spec=4, fp8, budget auto`), `pp16K 2,706 / struct 164 / conv 54`, perfiles independientes por modelo...
 - `QW4-EP-017` [V x1] Offload iGPU (+535 MiB) + teclas V/D/K + parche SWA I8 bajo `--kv nvfp4`: Muse STQ a 128K con D:ON+V:ON (1,081 MiB libres, 217 tok/s)...
 - `QW4-EP-016` [V x1] Compilación reproducible de Basalt main (CUDA 13.5 + MSVC + Ninja) y Muse STQ 3.00bpw (170/594/116 tok/s, 3 s carga, Visión ON + tecla V)...

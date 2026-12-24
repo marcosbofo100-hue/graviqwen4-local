@@ -4,6 +4,21 @@ Descubrimientos técnicos verificados y trampas semánticas del ámbito `inferen
 
 ---
 
+## [QW4-EP-019] Basalt `v0.11.0` (`14a54d7`, parche SWA `I8`) en RTX 5070 Ti 16 GB + Windows 11: mejoras reales, trampa `--spec 32`, pagefile y regresión de planificación Muse `V:ON`
+- **Estado:** `VERIFIED`
+- **Fecha:** `2026-12-23`
+- **Ámbito:** `inference`
+- **Entorno / Herramientas:** `Windows 11 Pro, Ryzen 5 9600X (6C/12T), 61.64 GiB DDR5-4800 (41.2 GiB libres), pagefile.sys 19.5 GiB (commit 80.6 GiB), RTX 5070 Ti 16 GB (14,861 MiB libres), jesdga95/basalt tag v0.11.0 (14a54d723) + parche local kernels.hpp:58 (F16->I8)`
+- **Ocurrencias:** `1`
+- **Regla Promovida:** `Ninguna`
+- **Síntoma / Log Exacto:** Al probar `v0.11.0` en vivo: (1) Muse Glimmer `nvfp4` rechazó `131072` (`needs 1725 MiB, 1504 MiB available`), `98304` (`1608 / 1447 MiB`) y `65536` (`1491 / 1446 MiB`) pese a tener `14,819 MiB` libres en `nvidia-smi` y dejar `1,026 MiB` reales libres al cargar `49152`. (2) Qwen 4 `--spec 32` empeoró todas las métricas. (3) Mistral 5 Nano reportó `commit charge low: 281 MiB free (RAM plus page file; GPU memory counts too), 7728 MiB of RAM free`.
+- **Trampa Semántica (Hipótesis Descartadas):** Asumir que los números de RTX 5090 del changelog (`--spec 32` -> `2,336 tok/s`, Muse `struct` -> `1,805 tok/s`) se trasladan directo a una RTX 5070 Ti 16 GB en Windows 11, o que `v0.11.0` ya incluye el parche SWA `I8` (sigue `KvType::F16` en `kernels.hpp:58`).
+- **Causa Raíz:** En `v0.11.0`: (1) `vis_.stage()` corre antes de `plan()` (`ddeec9a1a` + `#3810`) y el planificador queda ~240–320 MiB más estricto en Windows (`14,819 -> 1,504 MiB` `V:ON`, `1,527 MiB` `V:OFF`), limitando `Muse nvfp4 D:ON` a `48K` (`V:ON`) / `96K` (`V:OFF`). (2) `--spec 32` en Qwen 4 consume ~1 GiB extra de VRAM (`39.7 -> 38.7 GiB`), expulsando expertos cacheados. (3) `pagefile.sys` de `19.5 GiB` agota el *commit charge* (`80.6 GiB`) bajo Mistral 5 Nano antes que la RAM física.
+- **Solución Determinista:** `v0.11.0` instalado en `C:\basalt\basalt-v0.11.1-dev-14a54d723-windows-x64` (`454/454`, `344.1 s`, `doctor` OK), conservando `basalt-v0.10.1-dev-f4f4a07-windows-x64` en disco. `scripts/start_basalt.ps1` fija `-Pack muse` a `basalt-v0.10.1-dev-f4f4a07-windows-x64` (`128K D:ON+V:ON+K:FP4`, con fallback automático si se elimina) mientras `qwen4` y `mistral` corren en `v0.11.0` (`+5.5% struct / +8.0% prose` en Qwen 4, fixes SSD/commit en Mistral 5). Mantener `--spec` default (`8`) en Qwen 4.
+- **Evidencia de Verificación (Provenance):** `basalt-bench --seed 42`: Muse `int8` `pp16K 2,583->2,620 (+1.4%), conv 169.8->173.3 (+2.1%), struct 593.9->604.7 (+1.8%), prose 115.6->118.7 (+2.7%)`; Qwen 4 default `struct 730.9->771.3 (+5.5%), prose 266.6->288.0 (+8.0%), conv 322.2->314.1, pp16K 19,102->18,048` (vs `--spec 32`: `15,469 / 303 / 664 / 236`). `AST: 0 errores · 0 no-ASCII`. Consolidado en `benchmarks/BASALT_RESULTADOS.md` secc. 6.
+
+---
+
 ## [QW4-EP-018] Mistral 5 Nano (`95B-A7B MXFP4`, `55.15 GiB`) en Basalt sobre Windows 11 + 64 GB RAM: calibración A/B y guardia `ERR RAM low`
 - **Estado:** `VERIFIED`
 - **Fecha:** `2026-12-21`

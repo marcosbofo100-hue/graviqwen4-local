@@ -3,15 +3,16 @@ setlocal
 set "ROOT=%~dp0"
 if "%ROOT:~-1%"=="\" set "ROOT=%ROOT:~0,-1%"
 
-rem === Lanzador unificado de GraviQwen 4 Local (Qwen4 / Muse / llama.cpp / LAN / Remoto) ===
-rem === Uso: Lanzar_Qwen4_Local.bat                   -> menu interactivo facil de elegir  ===
-rem ===      Lanzar_Qwen4_Local.bat Basalt [LAN]      -> Qwen 4 (Basalt, recomendado)      ===
-rem ===      Lanzar_Qwen4_Local.bat Qwen4 [LAN]       -> alias de Basalt                   ===
-rem ===      Lanzar_Qwen4_Local.bat Muse [LAN]        -> Muse Glimmer 1.5 (Basalt)         ===
-rem ===      Lanzar_Qwen4_Local.bat Llama [LAN]       -> Modo compatible (llama.cpp)       ===
-rem ===      Lanzar_Qwen4_Local.bat LAN               -> menu interactivo con red LAN ON   ===
-rem ===      Lanzar_Qwen4_Local.bat Remoto [-Reconfigure] -> conectar a otra PC            ===
-rem ===      Lanzar_Qwen4_Local.bat Legacy            -> 3 pestanas (estilo antiguo)       ===
+rem === Lanzador unificado de GraviQwen 4 Local (Muse / Qwen4 / Mistral / llama.cpp / LAN / Remoto) ===
+rem === Uso: Lanzar_Qwen4_Local.bat                   -> menu interactivo (Muse [Basalt] default)   ===
+rem ===      Lanzar_Qwen4_Local.bat Muse [LAN]        -> Muse Glimmer 1.5 [Basalt] (recomendado)    ===
+rem ===      Lanzar_Qwen4_Local.bat Qwen4 [LAN]       -> Qwen 4 35B-A3B [Basalt]                    ===
+rem ===      Lanzar_Qwen4_Local.bat Basalt [LAN]      -> alias de Qwen 4 [Basalt]                   ===
+rem ===      Lanzar_Qwen4_Local.bat Mistral [LAN]     -> Mistral 5 Nano 95B [Basalt]                ===
+rem ===      Lanzar_Qwen4_Local.bat Llama [LAN]       -> Qwen 4 [llama.cpp] (modo compatible)       ===
+rem ===      Lanzar_Qwen4_Local.bat LAN               -> menu interactivo con red LAN ON            ===
+rem ===      Lanzar_Qwen4_Local.bat Remoto [-Reconfigure] -> conectar a otra PC                     ===
+rem ===      Lanzar_Qwen4_Local.bat Legacy            -> 3 pestanas (estilo antiguo)                ===
 
 set "ENGINE_ARG="
 set "LAN_ARG="
@@ -25,6 +26,8 @@ if /I "%~1"=="Basalt"      set "ENGINE_ARG=-Engine basalt"
 if /I "%~1"=="Qwen4"       set "ENGINE_ARG=-Engine basalt"
 if /I "%~1"=="Muse"        set "ENGINE_ARG=-Engine basalt-muse"
 if /I "%~1"=="BasaltMuse"  set "ENGINE_ARG=-Engine basalt-muse"
+if /I "%~1"=="Mistral"     set "ENGINE_ARG=-Engine basalt-mistral"
+if /I "%~1"=="BasaltMistral" set "ENGINE_ARG=-Engine basalt-mistral"
 if /I "%~1"=="Llama"       set "ENGINE_ARG=-Engine llama"
 if /I "%~1"=="Remoto"      set "ENGINE_ARG=-Engine remote"
 if /I "%~1"=="Remote"      set "ENGINE_ARG=-Engine remote"
