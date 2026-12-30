@@ -272,6 +272,84 @@ def test_detect_model_family_and_effort_mapping() -> None:
         "enable_thinking": True,
         "reasoning_effort": "high",
     }
+    # Dynamic effort mapping from /props chat_template_caps for future models.
+    assert LlamaClient.build_chat_template_kwargs(
+        "xhigh",
+        "generic",
+        supported_effort_levels=["low", "high", "max"],
+    ) == {"enable_thinking": True, "reasoning_effort": "max"}
+    assert LlamaClient.build_chat_template_kwargs(
+        "medium",
+        "museglimmer",
+    ) == {"enable_thinking": True, "reasoning_effort": "medium"}
+
+
+def test_dynamic_sampling_params_per_model_and_props() -> None:
+    # 1) Fallbacks por familia sin /props
+    muse_s = LlamaClient.build_sampling_params(
+        model_family="museglimmer",
+        reasoning_effort="high",
+        temperature=0.4,
+        has_tools=True,
+    )
+    assert muse_s == {"temperature": 0.4, "top_p": 0.95, "top_k": 64, "min_p": 0.0}
+
+    qwen_s = LlamaClient.build_sampling_params(
+        model_family="qwen4",
+        reasoning_effort="high",
+        temperature=0.4,
+        has_tools=True,
+    )
+    assert qwen_s == {"temperature": 0.4, "top_p": 0.95, "top_k": 20, "min_p": 0.0}
+
+    mistral_s = LlamaClient.build_sampling_params(
+        model_family="mistral5",
+        reasoning_effort="high",
+        temperature=0.4,
+        has_tools=True,
+    )
+    assert mistral_s == {"temperature": 0.4, "top_p": 0.95, "min_p": 0.005}
+    assert "top_k" not in mistral_s
+
+    # Modelo generico sin /props: no inyecta top_k/top_p para respetar defaults del motor
+    gen_s = LlamaClient.build_sampling_params(
+        model_family="generic",
+        reasoning_effort="high",
+        temperature=0.6,
+        has_tools=False,
+    )
+    assert gen_s == {"temperature": 0.6}
+
+    # 2) Defaults dinamicos leidos desde /props del pack activo (cualquier modelo nuevo)
+    pack_defaults = {"temperature": 1.0, "top_p": 0.92, "top_k": 40, "min_p": 0.02}
+    chat_s = LlamaClient.build_sampling_params(
+        model_family="generic",
+        reasoning_effort="high",
+        temperature=0.6,
+        has_tools=False,
+        model_defaults=pack_defaults,
+    )
+    assert chat_s == {"temperature": 1.0, "top_p": 0.92, "top_k": 40, "min_p": 0.02}
+
+    # Con tools activos mantiene temperatura calibrada (0.4) pero respeta top_p/top_k/min_p del pack
+    tools_s = LlamaClient.build_sampling_params(
+        model_family="museglimmer",
+        reasoning_effort="high",
+        temperature=0.4,
+        has_tools=True,
+        model_defaults={"temperature": 1.0, "top_p": 0.95, "top_k": 64},
+    )
+    assert tools_s == {"temperature": 0.4, "top_p": 0.95, "top_k": 64}
+
+    # En effort='off' fuerza temperatura determinista baja
+    off_s = LlamaClient.build_sampling_params(
+        model_family="museglimmer",
+        reasoning_effort="off",
+        temperature=0.4,
+        has_tools=True,
+        model_defaults={"temperature": 1.0, "top_p": 0.95, "top_k": 64},
+    )
+    assert off_s == {"temperature": 0.1}
 
 
 def test_execute_powershell_command_cancels_quickly(tmp_path: Path) -> None:

@@ -145,6 +145,8 @@ class LlamaClient:
         self._llama_props_ts: float = 0.0
         self._detected_model_label: str | None = None
         self._detected_engine: str | None = None
+        self._model_sampling_defaults: dict[str, Any] = {}
+        self._model_effort_levels: list[str] = []
         self._client: httpx.AsyncClient | None = None
         self._client_loop: asyncio.AbstractEventLoop | None = None
 
@@ -187,6 +189,8 @@ class LlamaClient:
                 self._llama_props_ts = 0.0
                 self._detected_model_label = None
                 self._detected_engine = None
+                self._model_sampling_defaults = {}
+                self._model_effort_levels = []
                 return {"online": False, "status_code": r.status_code, "details": data}
             raw_ctx = data.get("max_context") or data.get("n_ctx")
             if raw_ctx is not None:
@@ -200,39 +204,59 @@ class LlamaClient:
             online = bool(data.get("loaded", True))
             svc = str(data.get("service") or "").lower()
             next_engine = "basalt" if svc == "basalt" else "llama.cpp"
+            model_changed = False
             if self._detected_engine and self._detected_engine != next_engine:
                 self._detected_model_label = None
+                model_changed = True
             self._detected_engine = next_engine
             raw_model = str(data.get("model") or "").strip()
             if raw_model:
+                if self._detected_model_label and self._detected_model_label != raw_model:
+                    model_changed = True
                 self._detected_model_label = raw_model
-            # En llama-server, consultar /props (con cache 30s) para saber si realmente arranco con vision (mmproj).
-            if online and svc != "basalt" and ("images" not in data or not self._detected_model_label):
+            if model_changed:
+                self._llama_props_ts = 0.0
+                self._model_sampling_defaults = {}
+                self._model_effort_levels = []
+            # Consultar /props (con cache 30s o al cambiar de modelo) tanto en Basalt como en llama-server
+            # para leer dinamicamente los parametros recomendados del pack (sampling + reasoning_effort_levels + vision).
+            if online:
                 now = time.monotonic()
-                if (
-                    self._llama_vision_supported is None
-                    or not self._detected_model_label
-                    or (now - self._llama_props_ts) >= 30.0
-                ):
+                if self._llama_props_ts == 0.0 or (now - self._llama_props_ts) >= 30.0:
                     try:
                         pr = await client.get(f"{self.base_url}/props", headers=self._auth_headers(), timeout=1.5)
                         if pr.status_code == 200:
                             pdata = pr.json() if pr.content else {}
                             if isinstance(pdata, dict):
                                 modalities = pdata.get("modalities")
-                                if isinstance(modalities, dict) and "vision" in modalities:
+                                if svc != "basalt" and isinstance(modalities, dict) and "vision" in modalities:
                                     self._llama_vision_supported = bool(modalities.get("vision"))
                                 dgs = pdata.get("default_generation_settings")
+                                if isinstance(dgs, dict):
+                                    params = dgs.get("params")
+                                    if isinstance(params, dict):
+                                        self._model_sampling_defaults = {
+                                            k: params[k]
+                                            for k in ("temperature", "top_p", "top_k", "min_p", "repetition_penalty")
+                                            if k in params and params[k] is not None
+                                        }
                                 raw_mp = pdata.get("model_path") or (dgs.get("model") if isinstance(dgs, dict) else None)
-                                if isinstance(raw_mp, str) and raw_mp.strip():
+                                if not self._detected_model_label and isinstance(raw_mp, str) and raw_mp.strip():
                                     base_mp = os.path.basename(raw_mp.strip().replace("\\", "/"))
-                                    if base_mp and base_mp != self._detected_model_label:
+                                    if base_mp:
                                         self._detected_model_label = base_mp
+                                caps = pdata.get("chat_template_caps")
+                                if isinstance(caps, dict):
+                                    raw_levels = caps.get("reasoning_effort_levels")
+                                    if isinstance(raw_levels, list):
+                                        self._model_effort_levels = [
+                                            str(lv).strip().lower() for lv in raw_levels if str(lv).strip()
+                                        ]
                     except (httpx.HTTPError, ValueError):
                         pass
                     finally:
                         self._llama_props_ts = now
-                if self._llama_vision_supported is not None:
+                if svc != "basalt" and "images" not in data and self._llama_vision_supported is not None:
                     data = {**data, "images": self._llama_vision_supported}
             return {"online": online, "status_code": r.status_code, "details": data}
         except httpx.HTTPError:
@@ -240,6 +264,8 @@ class LlamaClient:
             self._llama_props_ts = 0.0
             self._detected_model_label = None
             self._detected_engine = None
+            self._model_sampling_defaults = {}
+            self._model_effort_levels = []
             return {"online": False, "details": {}}
 
     async def vision_supported(self) -> bool:
@@ -303,6 +329,7 @@ class LlamaClient:
     def build_chat_template_kwargs(
         reasoning_effort: str,
         model_family: str = "generic",
+        supported_effort_levels: list[str] | None = None,
     ) -> dict[str, Any]:
         eff = str(reasoning_effort or "high").strip().lower()
         fam = (model_family or "generic").strip().lower()
@@ -317,11 +344,84 @@ class LlamaClient:
         if fam == "museglimmer":
             if eff == "off":
                 return {"enable_thinking": False, "reasoning_effort": "low"}
-            mapped = eff if eff in ("low", "high", "xhigh") else "high"
+            mapped = eff if eff in ("low", "medium", "high", "xhigh") else "high"
             return {"enable_thinking": True, "reasoning_effort": mapped}
         if eff == "off":
             return {"enable_thinking": False}
+        if supported_effort_levels:
+            levels = [str(lv).strip().lower() for lv in supported_effort_levels if str(lv).strip()]
+            if eff in levels:
+                return {"enable_thinking": True, "reasoning_effort": eff}
+            if eff == "xhigh" and "max" in levels:
+                return {"enable_thinking": True, "reasoning_effort": "max"}
+            if eff == "max" and "xhigh" in levels:
+                return {"enable_thinking": True, "reasoning_effort": "xhigh"}
+            if "high" in levels:
+                return {"enable_thinking": True, "reasoning_effort": "high"}
+            if levels:
+                return {"enable_thinking": True, "reasoning_effort": levels[-1]}
         return {"enable_thinking": True, "reasoning_effort": eff}
+
+    @staticmethod
+    def build_sampling_params(
+        *,
+        model_family: str,
+        reasoning_effort: str,
+        temperature: float,
+        has_tools: bool,
+        model_defaults: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Resuelve dinamicamente sampling por modelo priorizando los defaults del pack (/props)."""
+        fam = (model_family or "generic").strip().lower()
+        eff = str(reasoning_effort or "high").strip().lower()
+        defaults = model_defaults if isinstance(model_defaults, dict) else {}
+
+        # 1) Temperatura: determinista en 'off'; calibrada (ej. 0.4) con tools para precision en edit_file;
+        #    y en chat libre sin tools respeta la temperatura recomendada del pack (/props) si existe.
+        if eff == "off":
+            eff_temp = min(temperature, 0.3) if fam == "mistral5" else 0.1
+        elif has_tools:
+            eff_temp = temperature
+        elif isinstance(defaults.get("temperature"), (int, float)):
+            eff_temp = float(defaults["temperature"])
+        else:
+            eff_temp = temperature
+
+        out: dict[str, Any] = {"temperature": eff_temp}
+        if eff == "off":
+            if fam == "mistral5":
+                out["top_p"] = float(defaults["top_p"]) if isinstance(defaults.get("top_p"), (int, float)) else 0.95
+                out["min_p"] = float(defaults["min_p"]) if isinstance(defaults.get("min_p"), (int, float)) else 0.005
+            return out
+
+        # 2) Si el motor reporto defaults nativos del pack via /props, usarlos dinamicamente para cualquier modelo.
+        has_props_sampling = any(k in defaults for k in ("top_p", "top_k", "min_p"))
+        if has_props_sampling:
+            if isinstance(defaults.get("top_p"), (int, float)):
+                out["top_p"] = float(defaults["top_p"])
+            if isinstance(defaults.get("top_k"), (int, float)):
+                tk = int(defaults["top_k"])
+                if tk > 0:
+                    out["top_k"] = tk
+            if isinstance(defaults.get("min_p"), (int, float)):
+                out["min_p"] = float(defaults["min_p"])
+            return out
+
+        # 3) Fallbacks verificados por familia cuando /props no esta disponible.
+        if fam == "museglimmer":
+            out["top_p"] = 0.95
+            out["top_k"] = 64
+            out["min_p"] = 0.0
+        elif fam == "mistral5":
+            out["top_p"] = 0.95
+            out["min_p"] = 0.005
+        elif fam == "qwen4":
+            out["top_p"] = 0.95
+            out["top_k"] = 20
+            out["min_p"] = 0.0
+        # Para cualquier modelo generico desconocido sin /props, omitir top_k/top_p/min_p
+        # para que Basalt/llama.cpp aplique automaticamente los defaults embebidos en el archivo del modelo.
+        return out
 
     async def stream_chat(
         self,
@@ -335,29 +435,26 @@ class LlamaClient:
     ) -> AsyncIterator[dict[str, Any]]:
         """Emite eventos incrementales y al final un evento 'done' con StreamResult."""
         family = self.active_model_family()
-        if family == "mistral5":
-            eff_temp = min(temperature, 0.3) if reasoning_effort == "off" else temperature
-        else:
-            eff_temp = 0.1 if reasoning_effort == "off" else temperature
+        sampling = self.build_sampling_params(
+            model_family=family,
+            reasoning_effort=reasoning_effort,
+            temperature=temperature,
+            has_tools=bool(tools),
+            model_defaults=self._model_sampling_defaults,
+        )
         payload: dict[str, Any] = {
             "model": self.model_name,
             "messages": messages,
-            "temperature": eff_temp,
+            **sampling,
             "max_tokens": max_tokens,
             "stream": True,
             "stream_options": {"include_usage": True},
             "chat_template_kwargs": self.build_chat_template_kwargs(
                 reasoning_effort,
                 model_family=family,
+                supported_effort_levels=self._model_effort_levels or None,
             ),
         }
-        if family == "mistral5":
-            payload["top_p"] = 0.95
-            payload["min_p"] = 0.005
-        elif reasoning_effort != "off":
-            payload["top_p"] = 0.95
-            payload["top_k"] = 20
-            payload["min_p"] = 0.0
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = "auto"
