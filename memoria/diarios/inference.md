@@ -4,6 +4,21 @@ Descubrimientos técnicos verificados y trampas semánticas del ámbito `inferen
 
 ---
 
+## [QW4-EP-020] Basalt `v0.12.0+` (`main` @ `71258ef30`, parche SWA `I8`): Muse STQ +29 % prefill/+27 % struct, 128K `INT8` y 256K `NVFP4` 100 % en VRAM
+- **Estado:** `VERIFIED`
+- **Fecha:** `2026-12-30`
+- **Ámbito:** `inference`
+- **Entorno / Herramientas:** `Windows 11 Pro, Ryzen 5 9600X (6C/12T), 61.64 GiB DDR5-4800 (43 GiB libres), RTX 5070 Ti 16 GB (15,072–15,205 MiB libres), jesdga95/basalt main @ 71258ef30 (post-v0.12.0) + parche local kernels.hpp:58 (F16->I8), C:\basalt\basalt-v0.12.1-dev-71258ef30-windows-x64`
+- **Ocurrencias:** `1`
+- **Regla Promovida:** `Ninguna`
+- **Síntoma / Log Exacto:** En `v0.11.0`, Muse Glimmer 1.5 STQ quedaba limitado a `48K` (`V:ON`) / `96K` (`V:OFF`), obligando a mantener un anclaje al build antiguo `f4f4a07` y usar `--kv nvfp4` para llegar a `128K`. Además, al probar `int8 256K` con `--kv-resident auto` en `71258ef30`, el planificador reportó `host-VMM auto: the whole KV fits` tras mover `token_embd` (0.70 GiB) a RAM, pero luego falló con `--max-context 262144 needs 2008 MiB of KV, 1954 MiB available`.
+- **Trampa Semántica (Hipótesis Descartadas):** Asumir que en `v0.12.0+` se debe mantener el anclaje viejo `f4f4a07` para Muse, o que `--kv-resident auto` garantiza cualquier contexto en `int8` sin validar el techo de `KV pool` (256K `int8` falla por 54 MiB con `D:ON`).
+- **Causa Raíz:** En `v0.12.0+` (`#5204` −232 MiB en buffers de prompt STQ, `#4794` chunks 4K, `#4703` verificación STQ de 32 filas, `#4414`/`#5449` `--kv-resident auto` con chunks 2K y `c2aa009`/`#5420` kernels CUDA STQ), la memoria VRAM liberada permite alojar las 13 capas globales completas en VRAM hasta **`128K` en `int8`** (`1.10 GiB` KV pool, `1,414 MiB` libres reales) y **`256K` en `nvfp4`** (`1.15 GiB` KV pool, `1,417 MiB` libres reales) con `D:ON + V:ON`.
+- **Solución Determinista:** Compilado `C:\basalt\basalt-v0.12.1-dev-71258ef30-windows-x64` (`707/707` targets en `371.9 s`, `basalt doctor: no problems found`). `scripts/start_basalt.ps1` elimina el pin a `f4f4a07` (conservándolo solo como fallback si el build activo fuese `v0.11.x`), pasa `--kv-resident auto` para Muse en `v0.12+` y calibra techos seguros (`128K` `int8` / `256K` `nvfp4` con `D:ON + V:ON`). `scripts/supervisor/SupervisorUI.ps1` cambia el default de Muse a `int8` (`128K` máxima fidelidad STQ) con tecla `K` hacia `nvfp4` (`256K`).
+- **Evidencia de Verificación (Provenance):** `basalt-bench --seed 42` en `71258ef30`: Muse `int8 spec=16`: `pp16384 = 3,375 tok/s (+28.8%)`, `tg conv = 177.7 tok/s (+2.5%)`, `tg struct = 770.5 tok/s (+27.4%, dl=24.57)`, `tg prose = 120.4 tok/s (+1.4%)`. Pruebas en vivo `basalt serve`: `int8 131072` -> `READY (1,414 MiB free, all 13 global layers in VRAM)`, `nvfp4 262144` -> `READY (1,417 MiB free, all 13 global layers in VRAM)`. Consolidado en `benchmarks/BASALT_RESULTADOS.md` secc. 7.
+
+---
+
 ## [QW4-EP-019] Basalt `v0.11.0` (`14a54d7`, parche SWA `I8`) en RTX 5070 Ti 16 GB + Windows 11: mejoras reales, trampa `--spec 32`, pagefile y regresión de planificación Muse `V:ON`
 - **Estado:** `VERIFIED`
 - **Fecha:** `2026-12-23`

@@ -134,4 +134,26 @@ Compilado desde el tag oficial `v0.11.0` (`454/454` targets en `344.1 s`, instal
 - **Qwen 4 `--spec 32` NO conviene en 16 GB VRAM:** reduce la caché de expertos (`39.7 → 38.7 GiB`) y empeora todas las métricas (`struct 771 → 664`, `prose 288 → 236`, `pp16K 18,048 → 15,469`). Mantener `--spec` por defecto (`8`).
 - **Mistral 5 Nano reveló el cuello de botella real de Windows (`#3956`):** `pagefile.sys` actual es de **`19.5 GiB`** (límite de *commit charge* = `80.6 GiB` entre RAM + GPU + pagefile). Durante la carga quedó en **`281 MiB` de commit libre** aunque quedaban `7,728 MiB` de RAM física libre — ampliar el *pagefile* de Windows (ej. a `32–48 GiB`) evitará que desactive el `checkpoint pool` y los aparcados.
 - **Muse Glimmer `nvfp4` con `v0.11.0`:** aunque el requisito `needs` bajó (`1,756 → 1,725 MiB` en `131K`), la nueva secuencia `vis_.stage()` antes de `plan()` y el cálculo más estricto bajaron `available` de `1,765 → 1,504 MiB` (`V:ON`) y `1,527 MiB` (`V:OFF`), limitando a **`48K` (`V:ON`)** y **`96K` (`V:OFF`)** con `D:ON`.
-- **Enrutamiento óptimo activo en `scripts/start_basalt.ps1`:** `-Pack muse` usa automáticamente **`basalt-v0.10.1-dev-f4f4a07-windows-x64`** (`128K` `D:ON + V:ON + K:FP4`), mientras **`qwen4`** y **`mistral`** usan **`basalt-v0.11.1-dev-14a54d723-windows-x64`** (`+5.5% struct` / `+8.0% prose` en Qwen 4 y fixes `v0.11.0` en Mistral 5). Si se borra `f4f4a07` o se pasa `-BasaltDir`, Muse cae automáticamente al build más reciente.
+- **Enrutamiento óptimo anterior (`v0.11.0`):** superado el `2026-12-30` por `v0.12.1-dev-71258ef30` (ver secc. 7).
+
+---
+
+## 7. Comparativa Real Basalt `v0.12.0+` (`main` @ `71258ef30`, `2026-12-30`) vs. `v0.11.0`
+
+Compilado desde `jesdga95/basalt` `main` (`71258ef30`, post-`v0.12.0`, `707/707` targets en `371.9 s` con `-Models "qwen4exp;museglimmer;mistral5"` + parche SWA `I8` en `kernels.hpp:58`, instalado en `C:\basalt\basalt-v0.12.1-dev-71258ef30-windows-x64`, `basalt doctor: no problems found`). Condiciones: `RTX 5070 Ti 16 GB` (`15,072–15,205 MiB` libres), `43 GiB` RAM libres de `61.64 GiB`, `--seed 42`.
+
+| Modelo / Prueba | Anterior (`v0.11.0` / `f4f4a07`) | **`v0.12.0+` (`71258ef30`)** | Cambio real en tu PC |
+| :--- | ---: | ---: | :--- |
+| **Muse 1.5 STQ (`int8`, `spec=16`)** `pp16384` | `2,620 tok/s` | **`3,375 tok/s`** | **`+28.8 %`** (`#4794` chunks 4K + kernels STQ) |
+| **Muse 1.5 STQ (`int8`, `spec=16`)** `tg conv` | `173.3 tok/s` | **`177.7 tok/s`** | **`+2.5 %`** |
+| **Muse 1.5 STQ (`int8`, `spec=16`)** `tg struct` | `604.7 tok/s` | **`770.5 tok/s`** | **`+27.4 %`** (`#4703` verify 32 filas, `dl=24.57`) |
+| **Muse 1.5 STQ (`int8`, `spec=16`)** `tg prose` | `118.7 tok/s` | **`120.4 tok/s`** | **`+1.4 %`** |
+| **Muse 1.5 STQ (`int8`, `D:ON`, `V:ON`, `--kv-resident auto`)** | `48K` (`V:OFF`) / `16–24K` (`V:ON`) | **`128K` (100 % VRAM)** | **`1,414 MiB` libres** (`#5204` −232 MiB + `#4414/#5449`) |
+| **Muse 1.5 STQ (`nvfp4`, `D:ON`, `V:ON`, `--kv-resident auto`)** | `128K` (`f4f4a07`) / `48K` (`v0.11.0`) | **`256K` (100 % VRAM)** | **`1,417 MiB` libres** (`2×` contexto en VRAM) |
+| **Qwen 4 (`int8`, `spec=8`, `pool=10`)** `pp16384` | `18,048 tok/s` | `16,753 tok/s` | Variación de RAM/cache fría (`40.1 GiB`) |
+| **Qwen 4 (`int8`, `spec=8`, `pool=10`)** `tg conv / struct / prose` | `314 / 771 / 288 tok/s` | `270 / 715 / 268 tok/s` | Sin perfil experto cargado (cold run 1) |
+
+### Hallazgos clave de `v0.12.0+` en RTX 5070 Ti 16 GB
+- **Unificación total de binarios:** `scripts/start_basalt.ps1` elimina el anclaje al build viejo `f4f4a07`; **Muse, Qwen 4 y Mistral 5** corren todos sobre **`basalt-v0.12.1-dev-71258ef30-windows-x64`**.
+- **Muse 1.5 STQ da un salto de generación en 16 GB VRAM:** gracias a `−232 MiB` en buffers de prompt STQ (`#5204`) + `--kv-resident auto` (`#4414`/`#5449`), **`--kv int8` a `128K` (máxima fidelidad STQ)** y **`--kv nvfp4` a `256K`** caben ambos **100 % en VRAM** (`all 13 global layers in VRAM`) con DFlash 2 ON, Visión ON y **`~1,415 MiB` libres reales** tras cargar.
+- **Nuevo perfil predeterminado de Muse en `SupervisorUI.ps1`:** `INT8` (`128K`, máxima fidelidad STQ) por defecto, alternando con tecla **`K`** a `NVFP4` (`256K`, contexto extra largo).

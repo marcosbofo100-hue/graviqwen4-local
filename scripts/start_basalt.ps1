@@ -46,20 +46,21 @@ function Resolve-BasaltDir([string]$Explicit, [string]$PackHint = "") {
     if ($env:BASALT_DIR -and (Test-Path (Join-Path $env:BASALT_DIR "bin\basalt.exe"))) {
         return (Resolve-Path $env:BASALT_DIR).Path
     }
-    # Muse Glimmer 1.5 STQ en 16 GB VRAM: v0.10.1-dev-f4f4a07 (con parche SWA I8) alcanza 128K D:ON+V:ON,
-    # mientras v0.11.0 reduce el techo a 48K V:ON / 96K V:OFF por el nuevo orden de staging de vision/plan().
-    if ($PackHint -eq "muse" -or ($ModelPath -match "muse[-_]?glimmer.*stq")) {
-        $musePinned = "C:\basalt\basalt-v0.10.1-dev-f4f4a07-windows-x64"
-        if (Test-Path (Join-Path $musePinned "bin\basalt.exe")) {
-            return (Resolve-Path $musePinned).Path
-        }
-    }
     $candidates = @()
     if (Test-Path "C:\basalt") {
         if (Test-Path "C:\basalt\bin\basalt.exe") { $candidates += "C:\basalt" }
         $subs = Sort-BasaltVersionDirs (Get-ChildItem "C:\basalt" -Directory -ErrorAction SilentlyContinue)
         foreach ($d in $subs) {
             if (Test-Path (Join-Path $d.FullName "bin\basalt.exe")) { $candidates += $d.FullName }
+        }
+    }
+    # Respaldo solo si el build mas reciente es exactamente v0.11.x (que tenia regresion de planificador en Muse)
+    if (($PackHint -eq "muse" -or ($ModelPath -match "muse[-_]?glimmer.*stq")) -and $candidates.Count -gt 0) {
+        if ($candidates[0] -match 'v?0\.11\.') {
+            $museFallback = "C:\basalt\basalt-v0.10.1-dev-f4f4a07-windows-x64"
+            if (Test-Path (Join-Path $museFallback "bin\basalt.exe")) {
+                return (Resolve-Path $museFallback).Path
+            }
         }
     }
     $repoTools = Join-Path (Split-Path -Parent $PSScriptRoot) "tools\basalt"
@@ -263,6 +264,7 @@ if ($isMistral5) {
     }
 }
 
+$isBasalt012Plus = ($resolvedDir -match 'v?0\.(?:1[2-9]|[2-9]\d)\.')
 if ($isDenseMuse) {
     $freeVramMiB = 0
     # Si Basalt acaba de reiniciarse (tecla V/D/E/R), esperar brevemente a que WDDM termine de liberar VRAM
@@ -278,19 +280,35 @@ if ($isDenseMuse) {
     }
 
     if ($effVramReserve -le 0) {
-        # Basalt aplica una comprobacion conservadora en planificacion (~700+ MiB libres reales tras cargar)
+        # Basalt aplica una comprobacion conservadora en planificacion (~700-1,400 MiB libres reales tras cargar)
         $effVramReserve = 64
     }
 
     if (-not $PSBoundParameters.ContainsKey("MaxContext")) {
-        if ($freeVramMiB -gt 13500) {
-            # Formula calibrada contra engine.log real de RTX 5070 Ti 16 GB (Windows 11 WDDM + iGPU offload):
-            # - Basalt v0.10.1-dev (f4f4a07): FreeVRAM=14,757 MiB -> 1,765 MiB libres -> Muse nvfp4 128K D:ON+V:ON.
-            # - Basalt v0.11.0+ (14a54d7): el planificador es ~240-320 MiB mas estricto (14,819 -> 1,504 MiB libres V:ON,
-            #   1,527 MiB V:OFF; stage_cells + vision init antes de plan()) -> 48K V:ON / 96K V:OFF con D:ON.
-            # - Sin DFlash 2 (spec=0): ahorra 1.74 GiB (1,782 MiB) del drafter -> hasta 256K-512K.
+        if ($isBasalt012Plus) {
+            # Basalt v0.12.0+ (71258ef30): -232 MiB en buffers de prompt STQ (#5204) + --kv-resident auto (#4414/#5449).
+            # Medido real en RTX 5070 Ti 16 GB (Windows 11, D:ON + V:ON, FreeVRAM ~15,194 MiB):
+            # - int8  131072 (128K): 100% en VRAM (all 13 global layers), KV pool 1.10 GiB, 1,414 MiB libres tras carga.
+            # - nvfp4 262144 (256K): 100% en VRAM (all 13 global layers), KV pool 1.15 GiB, 1,417 MiB libres tras carga.
+            # - int8  262144 (256K): excede por ~54 MiB (needs 2,008 vs 1,954 MiB), por eso int8 D:ON se acota a 128K.
+            $isNvfp4Kv = ($effKvFormat -eq "nvfp4")
+            if ($effNoSpec) {
+                $effMaxContext = if ($isNvfp4Kv) { 393216 } else { 262144 }
+            } elseif ($freeVramMiB -ge 14750) {
+                $effMaxContext = if ($isNvfp4Kv) { 262144 } else { 131072 }
+            } elseif ($freeVramMiB -ge 14450) {
+                $effMaxContext = if ($isNvfp4Kv) { 196608 } else { 131072 }
+            } elseif ($freeVramMiB -ge 14100) {
+                $effMaxContext = if ($isNvfp4Kv) { 131072 } else { 98304 }
+            } elseif ($freeVramMiB -ge 13500) {
+                $effMaxContext = if ($isNvfp4Kv) { 98304 } else { 65536 }
+            } else {
+                $effMaxContext = if ($effNoVision) { 65536 } else { 32768 }
+            }
+        } elseif ($freeVramMiB -gt 13500) {
+            # Formula calibrada para builds anteriores (v0.10.1-dev f4f4a07 / v0.11.0 14a54d7)
             $isNvfp4Kv = ($KvFormat -eq "nvfp4")
-            $isBasalt011Plus = ($resolvedDir -match 'v?0\.(?:1[1-9]|[2-9]\d)\.')
+            $isBasalt011Plus = ($resolvedDir -match 'v?0\.11\.')
             $kvPer8k = if ($isNvfp4Kv) {
                 if ($isBasalt011Plus -and $effNoVision) { 37.3 } else { 29.6 }
             } elseif ($KvFormat -eq "fp8") { 53.0 } elseif ($KvFormat -eq "fp16") { 104.0 } else { 55.2 }
@@ -338,7 +356,6 @@ if ($isDenseMuse) {
                 }
             }
             if ($picked -eq 0 -and -not $effNoVision) {
-                # Si el escritorio/navegador ocupa >1.7 GiB VRAM, desactivar vision libera ~195 MiB y evita que Basalt falle al cargar
                 Write-Host "  Aviso VRAM : $freeVramMiB MiB libres en Windows (Muse+Vision requiere ~14,550 MiB con DFlash 2). Auto-desactivando vision." -ForegroundColor Yellow
                 Write-Host "               Tip: pulsa D para apagar DFlash 2 (128K-262K + Vision ON), o pulsa K para KV nvfp4." -ForegroundColor DarkYellow
                 $effNoVision = $true
@@ -376,6 +393,10 @@ $argsList = @(
 
 if ($isDenseMuse) {
     $argsList += @("--spec", $(if ($effNoSpec) { "0" } else { "16" }))
+    if ($isBasalt012Plus) {
+        # Mantiene las 13 capas globales en VRAM si caben (128K int8 / 256K nvfp4) y usa RAM solo si falta margen
+        $argsList += @("--kv-resident", "auto")
+    }
 } elseif ($isMistral5) {
     # MTP nativo de Mistral 5 Nano: --spec 4 (anchor + 3 drafts, default optimo; --spec 0 hunde struct -52%).
     $argsList += @("--spec", $(if ($effNoSpec) { "0" } else { "4" }))
@@ -463,7 +484,8 @@ $resTag = if ($effVramReserve -gt 0) { " | VramRes=${effVramReserve}MiB" } else 
 $poolTag = if ($effPoolWorkers -gt 0) { " | Pool=$effPoolWorkers" } else { "" }
 $slotsTag = if ($effectiveMaxRunning -gt 1) { " | Slots=$effectiveMaxRunning" } else { "" }
 $pleTag = if ($isDenseMuse) {
-    if ($effNoSpec) { " | Spec=0 (no drafter)" } else { " | Spec=16" }
+    $resKvTag = if ($isBasalt012Plus) { " | KvRes=auto" } else { "" }
+    if ($effNoSpec) { " | Spec=0 (no drafter)$resKvTag" } else { " | Spec=16$resKvTag" }
 } elseif ($isMistral5) {
     $specStr = if ($effNoSpec) { " | Spec=0 (no MTP)" } else { " | Spec=4 (MTP)" }
     $budStr = if ($effResidentBudgetGiB -gt 0) { " | RamBudget=${effResidentBudgetGiB}GiB" } else { "" }

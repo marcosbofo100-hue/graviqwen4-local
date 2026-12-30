@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
+import ctypes
 import dataclasses
+import json
 import os
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import Response
 
 from ..config import load_llama_profile, load_ui_settings, save_ui_settings
@@ -24,12 +29,154 @@ from ..models import (
     ModelDeleteIn,
     ModelInspectIn,
     ModelInstallIn,
+    PickFolderIn,
     UiSettingsIn,
 )
 from ..basalt_updater import BasaltUpdater
 from ..telemetry import collect_telemetry
 from ..updates_radar import get_updates_radar
 from .deps import AppState
+
+_NATIVE_PICKER_SCRIPT = """
+import ctypes, json, os, sys
+if os.name == "nt":
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+import tkinter as tk
+from tkinter import filedialog
+
+initial = sys.argv[1] if len(sys.argv) > 1 else ""
+root = tk.Tk()
+root.withdraw()
+try:
+    root.attributes("-topmost", True)
+except Exception:
+    pass
+root.update_idletasks()
+try:
+    root.lift()
+    root.focus_force()
+except Exception:
+    pass
+opts = {"title": "Seleccionar carpeta de proyecto", "mustexist": True}
+if initial and os.path.isdir(initial):
+    opts["initialdir"] = initial
+selected = filedialog.askdirectory(parent=root, **opts)
+try:
+    root.destroy()
+except Exception:
+    pass
+sys.stdout.write(json.dumps({"path": selected or ""}, ensure_ascii=False))
+""".strip()
+
+_folder_picker_lock = asyncio.Lock()
+
+
+def _resolve_windows_known_folder(csidl: int, fallback: Path) -> Path:
+    """Resuelve carpetas conocidas de Windows (p. ej. Documentos redirigidos a otro disco)."""
+    if os.name == "nt":
+        try:
+            buf = ctypes.create_unicode_buffer(260)
+            hr = ctypes.windll.shell32.SHGetFolderPathW(None, csidl, None, 0, buf)
+            if hr == 0 and buf.value:
+                candidate = Path(buf.value)
+                if candidate.exists() and candidate.is_dir():
+                    return candidate.resolve()
+        except Exception:
+            pass
+    return fallback
+
+
+def _default_browse_dir() -> Path:
+    home_dir = Path.home()
+    docs = _resolve_windows_known_folder(5, home_dir / "Documents")
+    if docs.exists() and docs.is_dir():
+        return docs.resolve()
+    return home_dir.resolve()
+
+
+def _is_local_request(request: Request) -> bool:
+    host = (request.client.host if request.client else "") or ""
+    low = host.strip().lower()
+    if low not in ("127.0.0.1", "::1", "localhost", "testclient"):
+        return False
+    forwarded = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip().lower()
+    if forwarded and forwarded not in ("127.0.0.1", "::1", "localhost"):
+        return False
+    return True
+
+
+async def _run_native_folder_dialog(initial_dir: str | None = None) -> str | None:
+    """Abre el selector nativo de carpetas del SO en un subproceso aislado sin consola."""
+    resolved_initial = ""
+    if initial_dir and initial_dir.strip():
+        cand = Path(initial_dir.strip()).expanduser()
+        if cand.exists() and cand.is_file():
+            cand = cand.parent
+        if cand.exists() and cand.is_dir():
+            resolved_initial = str(cand.resolve())
+    if not resolved_initial:
+        resolved_initial = str(_default_browse_dir())
+
+    env = dict(os.environ)
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+
+    kwargs: dict[str, Any] = {
+        "stdout": asyncio.subprocess.PIPE,
+        "stderr": asyncio.subprocess.PIPE,
+        "env": env,
+    }
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        _NATIVE_PICKER_SCRIPT,
+        resolved_initial,
+        **kwargs,
+    )
+    try:
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=300.0)
+    except asyncio.TimeoutError as exc:
+        try:
+            proc.kill()
+            await proc.wait()
+        except Exception:
+            pass
+        raise RuntimeError("Se agotó el tiempo esperando el selector de carpetas del sistema.") from exc
+    except BaseException:
+        try:
+            proc.kill()
+            await proc.wait()
+        except Exception:
+            pass
+        raise
+
+    if proc.returncode != 0:
+        err_text = stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(err_text or f"El selector nativo falló (código {proc.returncode}).")
+
+    raw = stdout.decode("utf-8", errors="replace").strip()
+    if not raw:
+        return None
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError("Respuesta inesperada del selector de carpetas.") from exc
+    picked = str(payload.get("path") or "").strip() if isinstance(payload, dict) else ""
+    if not picked:
+        return None
+    picked_path = Path(picked)
+    if not picked_path.exists() or not picked_path.is_dir():
+        raise RuntimeError(f"La carpeta seleccionada no existe: {picked}")
+    return str(picked_path.resolve())
 
 
 def register(app: FastAPI, st: AppState) -> None:
@@ -263,29 +410,33 @@ def register(app: FastAPI, st: AppState) -> None:
                     continue
 
         home_dir = Path.home()
+        docs_dir = _resolve_windows_known_folder(5, home_dir / "Documents")
+        desktop_dir = _resolve_windows_known_folder(16, home_dir / "Desktop")
         quick_candidates = [
-            ("Documentos", home_dir / "Documents"),
-            ("Escritorio", home_dir / "Desktop"),
+            ("Documentos", docs_dir),
+            ("Escritorio", desktop_dir),
             ("Inicio", home_dir),
         ]
-        quick_paths = [
-            {"label": label, "path": str(p.resolve())}
-            for label, p in quick_candidates
-            if p.exists() and p.is_dir()
-        ]
+        seen_quick: set[str] = set()
+        quick_paths: list[dict[str, str]] = []
+        for label, p in quick_candidates:
+            if p.exists() and p.is_dir():
+                resolved_str = str(p.resolve())
+                key = resolved_str.lower()
+                if key not in seen_quick:
+                    seen_quick.add(key)
+                    quick_paths.append({"label": label, "path": resolved_str})
 
         if path and path.strip():
             candidate = Path(path.strip()).expanduser()
             if not candidate.exists() or not candidate.is_dir():
-                # Ruta inexistente: en vez de fallar, cae al home para que el
+                # Ruta inexistente: en vez de fallar, cae a Documentos/home para que el
                 # usuario siempre pueda seguir explorando el sistema.
-                docs = home_dir / "Documents"
-                target = (docs if docs.exists() and docs.is_dir() else home_dir).resolve()
+                target = _default_browse_dir()
             else:
                 target = candidate.resolve()
         else:
-            docs = home_dir / "Documents"
-            target = (docs if docs.exists() and docs.is_dir() else home_dir).resolve()
+            target = _default_browse_dir()
 
         skip_names = {"$recycle.bin", "system volume information", "recovery"}
         directories: list[dict[str, Any]] = []
@@ -322,6 +473,32 @@ def register(app: FastAPI, st: AppState) -> None:
             "directories": directories,
             "breadcrumbs": breadcrumbs,
         }
+
+    @app.post("/api/system/pick-folder")
+    async def pick_native_folder(
+        request: Request,
+        body: PickFolderIn | None = None,
+    ) -> dict[str, Any]:
+        """Abre el explorador nativo del sistema operativo para elegir una carpeta local."""
+        if not _is_local_request(request):
+            raise HTTPException(
+                status_code=400,
+                detail="El explorador nativo solo está disponible desde el equipo local; usa la navegación integrada.",
+            )
+        if _folder_picker_lock.locked():
+            raise HTTPException(
+                status_code=409,
+                detail="Ya hay una ventana del explorador de carpetas abierta. Revisa la barra de tareas.",
+            )
+        initial_dir = body.initial_dir if body else None
+        async with _folder_picker_lock:
+            try:
+                picked = await _run_native_folder_dialog(initial_dir)
+            except RuntimeError as exc:
+                raise HTTPException(status_code=500, detail=str(exc)) from exc
+        if not picked:
+            return {"cancelled": True, "path": None}
+        return {"cancelled": False, "path": picked}
 
     @app.get("/api/system/updates")
     async def system_updates(force: bool = False) -> dict[str, Any]:

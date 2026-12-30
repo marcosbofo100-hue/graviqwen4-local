@@ -199,6 +199,13 @@ export const api = {
     }>(`/api/system/browse${qs}`);
   },
 
+  pickNativeFolder: (initialDir?: string) =>
+    request<{ cancelled: boolean; path: string | null }>('/api/system/pick-folder', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ initial_dir: initialDir || null }),
+    }),
+
   listProjects: () => request<Project[]>('/api/projects'),
 
   deleteProject: (projectId: string) =>

@@ -3113,6 +3113,7 @@ export function App() {
           <OpenProjectModal
             open={projectModalOpen}
             projects={projects}
+            initialDir={activeProject && !activeProject.is_scratch ? activeProject.root_path : undefined}
             onClose={() => setProjectModalOpen(false)}
             onOpenPath={handleOpenPath}
           />

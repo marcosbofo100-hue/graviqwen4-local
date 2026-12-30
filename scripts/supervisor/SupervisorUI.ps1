@@ -204,7 +204,7 @@ function Get-LocalModelCatalog {
         Name      = "Muse Glimmer 1.5"
         Engine    = "Basalt"
         EngineTag = "[Basalt]"
-        Detail    = "Especialista en codigo | 100% en VRAM (128K, NVFP4)"
+        Detail    = "Especialista en codigo | 100% en VRAM (128K INT8 / 256K FP4)"
         SizeGiB   = if ($bMuse.PackFile) { [Math]::Round($bMuse.PackFile.Length / 1GB, 1) } else { 0.0 }
         Ready     = ($canBasalt -and $bMuse.Ready)
         Installed = $bMuse.HasPack
@@ -301,7 +301,7 @@ $script:customBasaltPath = ""
 $script:customBasaltLabel = ""
 # Perfil optimo independiente por modelo (al cambiar con E nunca se mezclan flags ni se pierden optimizaciones)
 $script:engineProfiles = @{
-    "basalt-muse"    = @{ Vision = (-not $NoVision.IsPresent); Spec = (-not $NoSpec.IsPresent); Kv = if ($KvFormat -in @("int8", "nvfp4")) { $KvFormat } else { "nvfp4" } }
+    "basalt-muse"    = @{ Vision = (-not $NoVision.IsPresent); Spec = (-not $NoSpec.IsPresent); Kv = if ($KvFormat -in @("int8", "nvfp4")) { $KvFormat } else { "int8" } }
     "basalt"         = @{ Vision = (-not $NoVision.IsPresent); Spec = (-not $NoSpec.IsPresent); Kv = if ($KvFormat -in @("int8", "nvfp4", "fp8")) { $KvFormat } else { "int8" } }
     "basalt-mistral" = @{ Vision = (-not $NoVision.IsPresent); Spec = (-not $NoSpec.IsPresent); Kv = if ($KvFormat -in @("fp8", "int8")) { $KvFormat } else { "fp8" } }
     "basalt-custom"  = @{ Vision = (-not $NoVision.IsPresent); Spec = (-not $NoSpec.IsPresent); Kv = if ($KvFormat -in @("int8", "nvfp4", "fp8")) { $KvFormat } else { "int8" } }
@@ -354,10 +354,10 @@ function Show-OptionsMenu {
         Write-Host "      Recomendado ON en todos los modelos." -ForegroundColor DarkGray
         Write-Host ""
 
-        $kvLabel = if ($script:kvFormat -eq "nvfp4") { "NVFP4 en Muse (128K + D:ON + V:ON) | INT8 Qwen | FP8 Mistral" } else { "AUTO optimo por modelo (Muse=NVFP4 128K | Qwen=INT8 | Mistral=FP8)" }
+        $kvLabel = if ($script:kvFormat -eq "nvfp4") { "NVFP4 en Muse (256K + D:ON + V:ON) | INT8 Qwen | FP8 Mistral" } else { "AUTO optimo por modelo (Muse=INT8 128K max fidelidad | Qwen=INT8 | Mistral=FP8)" }
         $kvColor = if ($script:kvFormat -eq "nvfp4") { "Cyan" } else { "Green" }
         Write-Host ("  [K] Memoria KV        : {0}" -f $kvLabel) -ForegroundColor $kvColor
-        Write-Host "      Alterna NVFP4 (128K) / INT8 (48K max fidelidad) para Muse." -ForegroundColor DarkGray
+        Write-Host "      Alterna INT8 (128K max fidelidad) / NVFP4 (256K contexto extra) en Muse." -ForegroundColor DarkGray
         Write-Host ""
 
         $netLabel = if ($script:lanEnabled) { "COMPARTIR EN RED (LAN 0.0.0.0:8080 + API Key)" } else { "Solo esta computadora (127.0.0.1, privado)" }

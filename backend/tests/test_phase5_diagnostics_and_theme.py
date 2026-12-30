@@ -101,3 +101,52 @@ def test_diagnostics_zip_endpoint_and_sanitized_logs(tmp_path: Path) -> None:
         with zipfile.ZipFile(io.BytesIO(resp.content), "r") as zf:
             assert "system_info.json" in zf.namelist()
             assert "gq4_TOPSECRETKEY999" not in zf.read("system_info.json").decode("utf-8")
+
+
+def test_pick_native_folder_endpoint_select_cancel_and_guards(tmp_path: Path, monkeypatch) -> None:
+    """POST /api/system/pick-folder selecciona, cancela y bloquea clientes remotos/duplicados."""
+    from app.routers import system as system_router
+
+    _ws, app = make_test_app(tmp_path, FakeLlamaClient([]))
+    chosen_dir = tmp_path / "Mi Proyecto con Acentó"
+    chosen_dir.mkdir()
+    captured_initial: list[str | None] = []
+
+    async def fake_picker(initial_dir: str | None = None) -> str | None:
+        captured_initial.append(initial_dir)
+        return str(chosen_dir.resolve())
+
+    monkeypatch.setattr(system_router, "_run_native_folder_dialog", fake_picker)
+
+    with TestClient(app) as client:
+        # 1. Seleccion exitosa
+        resp = client.post("/api/system/pick-folder", json={"initial_dir": str(tmp_path)})
+        assert resp.status_code == 200
+        assert resp.json() == {"cancelled": False, "path": str(chosen_dir.resolve())}
+        assert captured_initial == [str(tmp_path)]
+
+        # 2. Cancelacion del usuario
+        async def fake_cancel(initial_dir: str | None = None) -> str | None:
+            return None
+
+        monkeypatch.setattr(system_router, "_run_native_folder_dialog", fake_cancel)
+        resp_cancel = client.post("/api/system/pick-folder", json={})
+        assert resp_cancel.status_code == 200
+        assert resp_cancel.json() == {"cancelled": True, "path": None}
+
+        # 3. Rechazo si proviene de IP remota via X-Forwarded-For
+        resp_remote = client.post(
+            "/api/system/pick-folder",
+            json={},
+            headers={"X-Forwarded-For": "192.168.1.99"},
+        )
+        assert resp_remote.status_code == 400
+
+        # 4. Rechazo si ya hay un selector abierto (409)
+        class _LockedStub:
+            def locked(self) -> bool:
+                return True
+
+        monkeypatch.setattr(system_router, "_folder_picker_lock", _LockedStub())
+        resp_busy = client.post("/api/system/pick-folder", json={})
+        assert resp_busy.status_code == 409

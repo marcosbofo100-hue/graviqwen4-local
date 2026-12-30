@@ -28,6 +28,10 @@ class ProjectCreate(BaseModel):
     name: str | None = None
 
 
+class PickFolderIn(BaseModel):
+    initial_dir: str | None = None
+
+
 class ProjectOut(BaseModel):
     id: str
     name: str
