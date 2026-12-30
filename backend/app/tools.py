@@ -49,7 +49,7 @@ from .tools_prompts import assistant_message_asked_question, detect_consultative
 from .workspace import IGNORED_DIRS, WorkspaceSecurityError, resolve_safe_path
 
 
-MAX_READ_CHARS = 24_000
+MAX_READ_CHARS = 36_000
 
 
 TOOLS_SCHEMA: list[dict[str, Any]] = [
@@ -763,23 +763,31 @@ class ToolExecutor:
             }
         start_line = max(1, int(args.get("start_line") or 1))
         end_line = max(start_line, int(args.get("end_line") or (start_line + 199)))
-        if (end_line - start_line + 1) > 400:
-            end_line = start_line + 399
+        if (end_line - start_line + 1) > 800:
+            end_line = start_line + 799
 
         text = await asyncio.to_thread(_read_text_raw, target)
         raw_lines = text.splitlines()
         total_lines = len(raw_lines)
+        actual_end = min(end_line, total_lines)
         slice_lines = raw_lines[start_line - 1 : end_line]
         numbered = "\n".join(f"L{start_line + i}: {ln}" for i, ln in enumerate(slice_lines))
         rel = target.relative_to(self.project_root).as_posix()
-        return {
+        out: dict[str, Any] = {
             "ok": True,
             "path": rel,
             "total_lines": total_lines,
             "start_line": start_line,
-            "end_line": min(end_line, total_lines),
+            "end_line": actual_end,
+            "has_more": actual_end < total_lines,
             "content": _truncate(numbered, MAX_READ_CHARS),
         }
+        if total_lines > 1200 and actual_end < total_lines:
+            out["hint"] = (
+                f"Archivo grande ({total_lines} lineas): usa file_outline o grep_search para saltar "
+                "directo a la funcion/seccion que necesitas en vez de leerlo completo."
+            )
+        return out
 
     async def _inspect_image(self, args: dict[str, Any]) -> dict[str, Any]:
         attachment_id = str(args.get("attachment_id") or "").strip()

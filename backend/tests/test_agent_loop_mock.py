@@ -287,7 +287,7 @@ def test_browse_directory_endpoint(tmp_path: Path) -> None:
 def test_max_output_tokens_default_and_invalid_tool_json_recovery(tmp_path: Path) -> None:
     cfg = Settings.load()
     assert cfg.max_output_tokens == 16384
-    assert cfg.max_iterations == 90
+    assert cfg.max_iterations == 250
 
     fake = FakeLlamaClient(
         [

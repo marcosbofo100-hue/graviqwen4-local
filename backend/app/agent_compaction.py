@@ -658,11 +658,12 @@ class CompactionMixin:
             mode=mode,
             include_media=include_media,
         )
-        reason_desc = (
-            f"el limite de {iterations} iteraciones"
-            if reason == "max_iterations"
-            else "un bucle repetitivo de herramientas"
-        )
+        if reason == "max_iterations":
+            reason_desc = f"el limite de {iterations} iteraciones"
+        elif reason == "stall_detected":
+            reason_desc = "estancamiento prolongado sin avance verificable"
+        else:
+            reason_desc = "un bucle repetitivo de herramientas"
         llm_messages.append(
             {
                 "role": "user",

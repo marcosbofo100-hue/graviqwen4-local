@@ -1325,7 +1325,15 @@ export function App() {
                 sessionId: sid,
                 kind: 'error',
                 message:
-                  'Se detuvo automaticamente un bucle repetitivo de herramientas para evitar llamadas duplicadas.',
+                  'Se detuvo automaticamente un bucle repetitivo de herramientas o errores para evitar ciclos sin avance.',
+              });
+              if (soundEnabledRef.current) playErrorTone();
+            } else if (ev.reason === 'stall_detected') {
+              setSessionInterruptNote({
+                sessionId: sid,
+                kind: 'error',
+                message:
+                  'La tarea se detuvo por estancamiento (varios pasos seguidos sin progreso verificable). Revisa el diagnostico y decide si ajustar instrucciones.',
               });
               if (soundEnabledRef.current) playErrorTone();
             } else if (soundEnabledRef.current) {

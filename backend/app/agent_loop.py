@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import re
 import threading
@@ -696,6 +697,17 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
             last_tool_sig: tuple[str, str] | None = None
             recent_tool_counts: dict[tuple[str, str], int] = {}
             repeat_count = 0
+            repeated_error_counts: dict[tuple[str, str, str], int] = {}
+            file_hash_history: dict[str, list[str]] = {}
+            oscillation_count = 0
+            stall_iters = 0
+            seen_discovery_sigs: set[tuple[str, str]] = set()
+            prev_done_steps_count = sum(
+                1
+                for s in (session.get("steps") or [])
+                if isinstance(s, dict) and s.get("status") == "done"
+            )
+            pending_loop_warning: str | None = None
             steps_stale_iters = 0
             consecutive_read_iters = 0
             consecutive_read_calls = 0
@@ -722,11 +734,26 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                 if name == "read_file":
                     start = max(1, int(norm_args.get("start_line") or 1))
                     end = max(start, int(norm_args.get("end_line") or (start + 199)))
-                    if (end - start + 1) > 400:
-                        end = start + 399
+                    if (end - start + 1) > 800:
+                        end = start + 799
                     norm_args["start_line"] = start
                     norm_args["end_line"] = end
                 return (name, json.dumps(norm_args, sort_keys=True, ensure_ascii=False))
+
+            def _normalize_error_sig(fn_name: str, args_obj: dict[str, Any], out_obj: dict[str, Any]) -> tuple[str, str, str]:
+                if fn_name in ("edit_file", "write_file", "delete_file"):
+                    target_key = str(args_obj.get("path") or "").strip().replace("\\", "/").lower()
+                elif fn_name == "run_command":
+                    target_key = re.sub(r"\s+", " ", str(args_obj.get("command") or "").strip())[:120].lower()
+                else:
+                    target_key = ""
+                raw_err = str(
+                    out_obj.get("error") or out_obj.get("stderr") or out_obj.get("stdout") or ""
+                ).strip()
+                norm_err = re.sub(r"0x[0-9a-fA-F]+", "0xHEX", raw_err)
+                norm_err = re.sub(r"\b\d+\b", "N", norm_err)
+                norm_err = re.sub(r"\s+", " ", norm_err).strip().lower()[:160]
+                return (fn_name, target_key, norm_err)
             attachment_cache: dict[str, dict[str, Any] | None] = {}
             turn_base_effort: str | None = None
             escalated_turn_effort = False
@@ -1025,6 +1052,17 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                     extra_ephemeral_notes.append(
                         f"[CONTROL ANTI-DERIVA (PLAN): llevas {consecutive_read_iters} iteraciones leyendo. "
                         "Sintetiza ya el plan con `save_artifact`, pregunta con `ask_question` si falta definir algo, o entrega tu respuesta.]"
+                    )
+
+                if pending_loop_warning:
+                    extra_ephemeral_notes.append(pending_loop_warning)
+                    pending_loop_warning = None
+
+                if stall_iters >= 8:
+                    extra_ephemeral_notes.append(
+                        f"[ALERTA DE ESTANCAMIENTO: llevas {stall_iters} iteraciones consecutivas sin progreso "
+                        "verificable (sin ediciones validas nuevas, tests en verde ni avance de pasos). "
+                        "Reevalua la causa raiz con otro enfoque o explica al usuario exactamente que bloquea la tarea.]"
                     )
 
                 if consecutive_cmd_failures >= 3:
@@ -1534,30 +1572,77 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                 else:
                     steps_stale_iters += 1
 
-                # Contadores semanticos anti-deriva y ensayo-y-error para la siguiente iteracion
+                # Contadores semanticos anti-deriva, anti-bucles de error, oscilacion A->B->A y estancamiento
                 discovery_calls_now = 0
                 had_productive_action = False
+                made_net_progress = False
+                hard_loop_reason: str | None = None
                 for item in prepared_calls:
                     fn_name = item["name"]
+                    item_args = item.get("args") if isinstance(item.get("args"), dict) else {}
+                    try:
+                        parsed_out = json.loads(str(item.get("preset_output") or "{}"))
+                    except Exception:
+                        parsed_out = {}
+                    out_dict = parsed_out if isinstance(parsed_out, dict) else {}
+                    call_ok = out_dict.get("ok") is True
+
                     if fn_name in _DISCOVERY_TOOLS or item.get("redundant_shell_read"):
                         discovery_calls_now += 1
+                        if call_ok and not item.get("redundant_shell_read"):
+                            d_sig = _tool_signature(fn_name, item_args)
+                            if d_sig not in seen_discovery_sigs:
+                                seen_discovery_sigs.add(d_sig)
+                                if consecutive_read_iters < 14:
+                                    made_net_progress = True
+                    elif fn_name == "update_steps" and call_ok:
+                        cur_steps_now = (self.storage.get_session(session_id) or session).get("steps") or []
+                        done_now = sum(
+                            1 for s in cur_steps_now if isinstance(s, dict) and s.get("status") == "done"
+                        )
+                        if done_now > prev_done_steps_count:
+                            prev_done_steps_count = done_now
+                            made_net_progress = True
                     elif fn_name in _PRODUCTIVE_ACTION_TOOLS:
                         had_productive_action = True
                         if fn_name in ("write_file", "edit_file", "ask_question"):
                             consecutive_cmd_failures = 0
                         if fn_name in ("write_file", "edit_file", "delete_file"):
-                            try:
-                                file_out = json.loads(str(item.get("preset_output") or "{}"))
-                            except Exception:
-                                file_out = {}
-                            if isinstance(file_out, dict) and file_out.get("ok") and file_out.get("applied"):
-                                rp = str(file_out.get("rel_path") or item.get("args", {}).get("path") or "").strip()
+                            file_out = out_dict
+                            target_norm = str(item_args.get("path") or "").strip().replace("\\", "/").lower()
+                            if file_out.get("ok") and file_out.get("applied"):
+                                for ek in [k for k in repeated_error_counts if k[0] == fn_name and k[1] == target_norm]:
+                                    repeated_error_counts.pop(ek, None)
+                                rp = str(file_out.get("rel_path") or item_args.get("path") or "").strip()
+                                oscillated_now = False
                                 if rp:
                                     if fn_name == "delete_file":
                                         unresolved_syntax_warnings.pop(rp, None)
+                                        file_hash_history.pop(rp, None)
                                         if rp in edited_code_files_since_verify:
                                             edited_code_files_since_verify.remove(rp)
                                     else:
+                                        try:
+                                            f_bytes = (project_root / rp).read_bytes()
+                                            f_hash = hashlib.sha1(f_bytes).hexdigest()
+                                            hist = file_hash_history.setdefault(rp, [])
+                                            if f_hash in hist and hist[-1] != f_hash:
+                                                oscillated_now = True
+                                                oscillation_count += 1
+                                                if req.reasoning_effort == "auto":
+                                                    escalated_turn_effort = True
+                                                if oscillation_count == 1:
+                                                    pending_loop_warning = (
+                                                        f"[ALERTA PING-PONG: revertiste '{rp}' a un estado previo "
+                                                        "que ya habias abandonado (oscilacion A->B->A). "
+                                                        "Detente, analiza la causa raiz y cambia de solucion.]"
+                                                    )
+                                                else:
+                                                    hard_loop_reason = "loop_detected"
+                                            if not hist or hist[-1] != f_hash:
+                                                hist.append(f_hash)
+                                        except OSError:
+                                            pass
                                         if rp not in all_edited_files_in_turn:
                                             all_edited_files_in_turn.append(rp)
                                         if Path(rp).suffix.lower() in _VERIFIABLE_CODE_EXTENSIONS:
@@ -1568,12 +1653,25 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                                             unresolved_syntax_warnings[rp] = str(sw)
                                         else:
                                             unresolved_syntax_warnings.pop(rp, None)
+                                if not oscillated_now:
+                                    made_net_progress = True
+                            elif file_out.get("ok") is False:
+                                err_sig = _normalize_error_sig(fn_name, item_args, file_out)
+                                err_cnt = repeated_error_counts.get(err_sig, 0) + 1
+                                repeated_error_counts[err_sig] = err_cnt
+                                if err_cnt == 2:
+                                    if req.reasoning_effort == "auto":
+                                        escalated_turn_effort = True
+                                    pending_loop_warning = (
+                                        f"[BUCLE DE ERROR REPETIDO: '{fn_name}' sobre '{err_sig[1]}' fallo 2 veces "
+                                        "con el mismo error. Relee el fragmento exacto o cambia de estrategia en vez de repetirlo.]"
+                                    )
+                                elif err_cnt >= 3:
+                                    hard_loop_reason = "loop_detected"
                         elif fn_name == "run_subagent":
-                            try:
-                                sub_out = json.loads(str(item.get("preset_output") or "{}"))
-                            except Exception:
-                                sub_out = {}
-                            if isinstance(sub_out, dict) and sub_out.get("ok"):
+                            sub_out = out_dict
+                            if sub_out.get("ok"):
+                                made_net_progress = True
                                 if sub_out.get("mode") == "review":
                                     diff_reviewed_in_turn = True
                                 elif sub_out.get("mode") == "edit":
@@ -1586,12 +1684,13 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                                         if Path(rp).suffix.lower() in _VERIFIABLE_CODE_EXTENSIONS:
                                             if rp not in edited_code_files_since_verify:
                                                 edited_code_files_since_verify.append(rp)
+                        elif fn_name == "save_artifact" and call_ok:
+                            made_net_progress = True
                         if fn_name == "ask_question":
-                            try:
-                                ask_out = json.loads(str(item.get("preset_output") or "{}"))
-                            except Exception:
-                                ask_out = {}
-                            if isinstance(ask_out, dict) and ask_out.get("needs_clarification_reply"):
+                            ask_out = out_dict
+                            if ask_out.get("ok"):
+                                made_net_progress = True
+                            if ask_out.get("needs_clarification_reply"):
                                 consultative_pause_active = True
                                 q_direct = str(ask_out.get("clarification_question") or "").strip()
                                 if q_direct:
@@ -1604,18 +1703,38 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                                     escalated_turn_effort = True
                     elif fn_name == "run_command":
                         had_productive_action = True
-                        try:
-                            cmd_out = json.loads(str(item.get("preset_output") or "{}"))
-                        except Exception:
-                            cmd_out = {}
+                        cmd_out = out_dict
+                        cmd_str = str(item_args.get("command") or "")
+                        cmd_key = re.sub(r"\s+", " ", cmd_str.strip())[:120].lower()
                         if cmd_out.get("ok") is True:
                             consecutive_cmd_failures = 0
-                            cmd_str = str(item.get("args", {}).get("command") or "")
+                            made_net_progress = True
+                            for ek in [k for k in repeated_error_counts if k[0] == "run_command" and k[1] == cmd_key]:
+                                repeated_error_counts.pop(ek, None)
                             if _is_verification_command(cmd_str):
                                 edited_code_files_since_verify.clear()
                                 verification_commands_passed.append(cmd_str[:120])
-                        elif isinstance(cmd_out, dict) and "ok" in cmd_out:
+                        elif "ok" in cmd_out:
                             consecutive_cmd_failures += 1
+                            err_sig = _normalize_error_sig("run_command", item_args, cmd_out)
+                            err_cnt = repeated_error_counts.get(err_sig, 0) + 1
+                            repeated_error_counts[err_sig] = err_cnt
+                            if err_cnt == 2:
+                                if req.reasoning_effort == "auto":
+                                    escalated_turn_effort = True
+                                pending_loop_warning = (
+                                    f"[BUCLE DE ERROR REPETIDO: el comando '{cmd_key[:80]}' fallo 2 veces con el mismo error. "
+                                    "NO lo vuelvas a correr igual: corrige la causa raiz en el codigo o cambia de enfoque.]"
+                                )
+                            elif err_cnt >= 3:
+                                hard_loop_reason = "loop_detected"
+
+                if made_net_progress:
+                    stall_iters = 0
+                else:
+                    stall_iters += 1
+                    if stall_iters == 8 and req.reasoning_effort == "auto":
+                        escalated_turn_effort = True
 
                 if had_productive_action:
                     consecutive_read_iters = 0
@@ -1623,13 +1742,25 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                 elif discovery_calls_now > 0:
                     consecutive_read_iters += 1
                     consecutive_read_calls += discovery_calls_now
-                if repeat_count >= abort_threshold:
+
+                if repeat_count >= abort_threshold or hard_loop_reason == "loop_detected":
                     return await self._finalize_interrupted_turn(
                         session_id=session_id,
                         project_root=project_root,
                         session=session,
                         mode=req.mode,
                         reason="loop_detected",
+                        iterations=iteration,
+                        emit_event=emit_event,
+                        include_media=vision_supported,
+                    )
+                if stall_iters >= 12:
+                    return await self._finalize_interrupted_turn(
+                        session_id=session_id,
+                        project_root=project_root,
+                        session=session,
+                        mode=req.mode,
+                        reason="stall_detected",
                         iterations=iteration,
                         emit_event=emit_event,
                         include_media=vision_supported,

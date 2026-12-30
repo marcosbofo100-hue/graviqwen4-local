@@ -187,7 +187,7 @@ class Settings:
             uploads_dir=Path(uploads_env) if uploads_env else (REPO_ROOT / "data" / "uploads"),
             ctx_size=int(os.environ.get("QWEN4_CTX_SIZE", profile.get("ctx_size", 65536))),
             compaction_threshold=float(os.environ.get("QWEN4_COMPACTION_THRESHOLD", "0.75")),
-            max_iterations=int(os.environ.get("QWEN4_MAX_ITERATIONS", "90")),
+            max_iterations=int(os.environ.get("QWEN4_MAX_ITERATIONS", "250")),
             default_image_max_px=int(os.environ.get("QWEN4_IMAGE_MAX_PX", "1280")),
             default_video_max_frames=int(os.environ.get("QWEN4_VIDEO_MAX_FRAMES", "12")),
             command_timeout_s=int(os.environ.get("QWEN4_COMMAND_TIMEOUT_S", "60")),

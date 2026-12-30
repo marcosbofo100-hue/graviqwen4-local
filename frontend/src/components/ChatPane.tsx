@@ -1862,8 +1862,7 @@ export const ChatPane = memo(function ChatPane({
               const showInterruptCard =
                 errorMsgs.length > 0 ||
                 Boolean(liveInterruptForBlock) ||
-                isInterruptedBlock ||
-                (isLatestBlock && hasIncompleteChecklist);
+                isInterruptedBlock;
 
               if (isActiveBlock && streamContent.trim().length > 0) {
                 streamedBlockKeysRef.current.add(blk.key);

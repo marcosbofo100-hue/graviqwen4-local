@@ -418,3 +418,110 @@ def test_execute_powershell_command_timeout_kills_process_without_callbacks(tmp_
     assert rc == -1
     assert "timeout" in stderr.lower()
     assert elapsed < 5.0
+
+
+def test_anti_loop_repeated_edit_failure_warns_then_aborts(tmp_path: Path) -> None:
+    """3 fallos identicos de edit_file: advierte en el 2o y aborta limpiamente en el 3o."""
+    def tc(cid: str, name: str, args: dict) -> dict:
+        return {"id": cid, "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
+
+    bad_edit = {"path": "mod.py", "target": "NO_EXISTE_ESTO", "replacement": "X = 2"}
+    fake = FakeLlamaClient(
+        [
+            [{"type": "done", "result": StreamResult(tool_calls=[tc("e1", "edit_file", bad_edit)])}],
+            [{"type": "done", "result": StreamResult(tool_calls=[tc("e2", "edit_file", bad_edit)])}],
+            [{"type": "done", "result": StreamResult(tool_calls=[tc("e3", "edit_file", bad_edit)])}],
+            [{"type": "done", "result": StreamResult(content="Resumen tras detectar bucle de error.")}],
+        ]
+    )
+    ws, app = make_test_app(tmp_path, fake)
+    (ws / "mod.py").write_text("X = 1\n", encoding="utf-8")
+
+    with TestClient(app) as client:
+        pid = client.post("/api/projects", json={"root_path": str(ws)}).json()["id"]
+        sid = client.post(f"/api/projects/{pid}/sessions", json={"title": "LoopErr"}).json()["id"]
+        resp = client.post(
+            f"/api/sessions/{sid}/messages",
+            json={"content": "Edita mod.py", "mode": "execute", "diff_policy": "auto", "quality_profile": "standard"},
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["status"] == "loop_detected"
+        # En la 3a llamada (indice 2) debe haber inyectado la alerta de bucle de error repetido
+        assert any(
+            "[BUCLE DE ERROR REPETIDO:" in str(m.get("content") or "")
+            for m in fake.calls[2]["messages"]
+        )
+
+
+def test_anti_loop_file_oscillation_ping_pong_detects_and_aborts(tmp_path: Path) -> None:
+    """Oscilacion A->B->A->B->A en el mismo archivo: alerta en 1a reversion y aborta en la 2a."""
+    def tc(cid: str, name: str, args: dict) -> dict:
+        return {"id": cid, "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
+
+    fake = FakeLlamaClient(
+        [
+            [{"type": "done", "result": StreamResult(tool_calls=[tc("w1", "write_file", {"path": "ping.py", "content": "V = 'A'\n"})])}],
+            [{"type": "done", "result": StreamResult(tool_calls=[tc("w2", "write_file", {"path": "ping.py", "content": "V = 'B'\n"})])}],
+            [{"type": "done", "result": StreamResult(tool_calls=[tc("w3", "write_file", {"path": "ping.py", "content": "V = 'A'\n"})])}],
+            [{"type": "done", "result": StreamResult(tool_calls=[tc("w4", "write_file", {"path": "ping.py", "content": "V = 'B'\n"})])}],
+            [{"type": "done", "result": StreamResult(content="Resumen tras oscilacion ping-pong.")}],
+        ]
+    )
+    ws, app = make_test_app(tmp_path, fake)
+    (ws / "ping.py").write_text("V = 'INIT'\n", encoding="utf-8")
+
+    with TestClient(app) as client:
+        pid = client.post("/api/projects", json={"root_path": str(ws)}).json()["id"]
+        sid = client.post(f"/api/projects/{pid}/sessions", json={"title": "PingPong"}).json()["id"]
+        resp = client.post(
+            f"/api/sessions/{sid}/messages",
+            json={"content": "Ajusta ping.py", "mode": "execute", "diff_policy": "auto", "quality_profile": "standard"},
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["status"] == "loop_detected"
+        # Tras w3 (A->B->A) la llamada 4 (indice 3) debe llevar ALERTA PING-PONG
+        assert any(
+            "[ALERTA PING-PONG:" in str(m.get("content") or "")
+            for m in fake.calls[3]["messages"]
+        )
+
+
+def test_read_file_800_line_window_handles_4000_line_file(tmp_path: Path) -> None:
+    """Un archivo de 4000 lineas se lee en 5 bloques de 800 lineas con has_more y hint."""
+    from app.approvals import ApprovalManager
+    from app.storage import Storage
+    from app.tools import ToolExecutor
+
+    big = tmp_path / "huge_module.py"
+    big.write_text("\n".join(f"line_{i} = {i}" for i in range(1, 4001)) + "\n", encoding="utf-8")
+
+    storage = Storage(tmp_path / "t.sqlite")
+    proj = storage.create_or_get_project(str(tmp_path), "BigProj")
+    sess = storage.create_session(proj["id"], "S1", "execute", "high")
+
+    async def _emit(_ev: dict) -> None:
+        return None
+
+    executor = ToolExecutor(
+        project_id=proj["id"],
+        project_root=tmp_path,
+        session_id=sess["id"],
+        storage=storage,
+        approvals=ApprovalManager(),
+        emit_event=_emit,
+    )
+    res1 = json.loads(asyncio.run(executor.execute("read_file", {"path": "huge_module.py", "start_line": 1, "end_line": 1000})))
+    assert res1["ok"] is True
+    assert res1["total_lines"] == 4000
+    assert res1["start_line"] == 1
+    assert res1["end_line"] == 800
+    assert res1["has_more"] is True
+    assert "file_outline" in res1.get("hint", "")
+
+    res5 = json.loads(asyncio.run(executor.execute("read_file", {"path": "huge_module.py", "start_line": 3201, "end_line": 4000})))
+    assert res5["ok"] is True
+    assert res5["end_line"] == 4000
+    assert res5["has_more"] is False
+    storage.close()
