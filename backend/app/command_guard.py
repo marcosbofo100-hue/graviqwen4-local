@@ -911,15 +911,17 @@ def should_auto_approve(
     auto_approve_readonly_cmds: bool = True,
 ) -> bool:
     """Decide si el comando se ejecuta automaticamente segun la politica configurada."""
+    # Modo Turbo ("workspace_auto"): ejecuta todos los comandos sin pedir autorizacion
+    # (los procesos criticos del propio servidor/LLM siguen protegidos por check_protected_process_kill).
+    if command_policy == "workspace_auto":
+        return True
     if classification.risk_level in ("destructive", "outside_project"):
         return False
     if command_policy == "strict":
         if not auto_approve_readonly_cmds:
             return classification.risk_level == "allowlisted"
         return classification.risk_level in ("safe_readonly", "allowlisted")
-    if command_policy == "workspace_auto":
-        return True
-    # Politica por defecto: "smart" (regla del usuario: auto dentro del proyecto)
+    # Politica por defecto: "smart" (Auto: auto dentro del proyecto)
     # Solo se confirma: global del SO, destructivo, fuera del proyecto o allowlist-off.
     if classification.risk_level in ("system_global", "destructive", "outside_project"):
         return False

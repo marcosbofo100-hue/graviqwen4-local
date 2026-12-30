@@ -74,9 +74,15 @@ def create_app(
             ui_cfg = load_ui_settings(cfg.ui_settings_path)
             chosen_whisper = str(ui_cfg.get("whisper_model") or cfg.whisper_model)
             preload_task = asyncio.create_task(asyncio.to_thread(speech_transcriber.preload, chosen_whisper))
+        if not os.environ.get("PYTEST_CURRENT_TEST") and not cfg.is_remote_llm:
+            gpu_yield.start_comfyui_monitor(
+                is_enabled=lambda: bool(load_ui_settings(cfg.ui_settings_path).get("auto_yield_gpu", False)),
+                is_llm_busy=orchestrator.has_active_runs,
+            )
         try:
             yield
         finally:
+            await gpu_yield.stop_comfyui_monitor()
             if preload_task is not None and not preload_task.done():
                 preload_task.cancel()
             aclose = getattr(llama, "aclose", None)

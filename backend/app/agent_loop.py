@@ -85,6 +85,9 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
     def is_running(self, session_id: str) -> bool:
         return session_id in self._running_sessions
 
+    def has_active_runs(self) -> bool:
+        return bool(self._running_sessions)
+
     @property
     def is_inference_busy(self) -> bool:
         return self._inference_lock.locked()
@@ -212,6 +215,7 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
         auto_approve_readonly_cmds: bool,
         auto_yield_gpu: bool = False,
         command_policy: str,
+        command_policy_provider: Callable[[], str] | None = None,
         allowed_prefixes_provider: Callable[[], list[str]],
         reasoning_effort: str,
         allow_edit_subagent: bool = False,
@@ -270,6 +274,7 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
             diff_policy=diff_policy,
             auto_approve_readonly_cmds=auto_approve_readonly_cmds,
             command_policy=command_policy,
+            command_policy_provider=command_policy_provider,
             allowed_prefixes_provider=allowed_prefixes_provider,
             command_timeout_s=self.settings.command_timeout_s,
             subagent_runner=None,
@@ -603,6 +608,23 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
             effective_cmd_policy = req.command_policy or str(
                 ui_cfg_now.get("command_policy") or "smart"
             )
+            try:
+                _initial_ui_mtime_ns = self.settings.ui_settings_path.stat().st_mtime_ns
+            except OSError:
+                _initial_ui_mtime_ns = -1
+
+            def _command_policy_cb() -> str:
+                # Si el usuario cambia los permisos (ej. a Turbo) en la UI durante el turno,
+                # aplica de inmediato en el siguiente comando sin romper overrides explicitos.
+                try:
+                    cur_mtime_ns = self.settings.ui_settings_path.stat().st_mtime_ns
+                except OSError:
+                    return effective_cmd_policy
+                if cur_mtime_ns != _initial_ui_mtime_ns:
+                    live_val = str(load_ui_settings(self.settings.ui_settings_path).get("command_policy") or "").strip()
+                    if live_val in ("strict", "smart", "workspace_auto"):
+                        return live_val
+                return effective_cmd_policy
             effective_auto_yield_gpu = (
                 bool(req.auto_yield_gpu)
                 if req.auto_yield_gpu is not None
@@ -618,6 +640,7 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                     auto_approve_readonly_cmds=req.auto_approve_readonly_cmds,
                     auto_yield_gpu=effective_auto_yield_gpu,
                     command_policy=effective_cmd_policy,
+                    command_policy_provider=_command_policy_cb,
                     allowed_prefixes_provider=_allowed_prefixes_cb,
                     reasoning_effort=req.reasoning_effort,
                     allow_edit_subagent=(req.mode == "orchestrator"),
@@ -640,6 +663,7 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                 diff_policy=req.diff_policy,
                 auto_approve_readonly_cmds=req.auto_approve_readonly_cmds,
                 command_policy=effective_cmd_policy,
+                command_policy_provider=_command_policy_cb,
                 allowed_prefixes_provider=_allowed_prefixes_cb,
                 command_timeout_s=self.settings.command_timeout_s,
                 subagent_runner=_subagent_cb if effective_mode in ("execute", "orchestrator") else None,
@@ -1295,6 +1319,7 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                             diff_policy=req.diff_policy,
                             auto_approve_readonly_cmds=req.auto_approve_readonly_cmds,
                             command_policy=effective_cmd_policy,
+                            command_policy_provider=_command_policy_cb,
                             allowed_prefixes_provider=_allowed_prefixes_cb,
                             reasoning_effort="high",
                             allow_edit_subagent=False,

@@ -42,7 +42,7 @@ from .tools_diff import (
     extract_file_outline_sync,
     revert_diff_on_disk,
 )
-from .gpu_yield import GpuDetectionResult, GpuYieldManager, detect_command_needs_gpu, detect_cuda_oom_in_output
+from .gpu_yield import GpuYieldManager, detect_cuda_oom_in_output
 from .tools_exec import BACKEND_VENV_DIR, _clean_child_env, execute_powershell_command
 from .tools_preview import render_preview_sync
 from .tools_prompts import assistant_message_asked_question, detect_consultative_question
@@ -495,6 +495,7 @@ class ToolExecutor:
         diff_policy: str = "ask",
         auto_approve_readonly_cmds: bool = True,
         command_policy: str = "strict",
+        command_policy_provider: Callable[[], str] | None = None,
         allowed_prefixes_provider: Callable[[], list[str]] | None = None,
         command_timeout_s: int = 60,
         subagent_runner: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
@@ -513,6 +514,7 @@ class ToolExecutor:
         self.diff_policy = diff_policy
         self.auto_approve_readonly_cmds = auto_approve_readonly_cmds
         self.command_policy = command_policy
+        self.command_policy_provider = command_policy_provider
         self.allowed_prefixes_provider = allowed_prefixes_provider
         self.command_timeout_s = command_timeout_s
         self.subagent_runner = subagent_runner
@@ -1148,9 +1150,14 @@ class ToolExecutor:
         )
         if destructive_cls is not None:
             classification = destructive_cls
+        effective_policy = (
+            self.command_policy_provider()
+            if self.command_policy_provider is not None
+            else self.command_policy
+        )
         auto_approved = should_auto_approve(
             classification,
-            command_policy=self.command_policy,
+            command_policy=effective_policy,
             auto_approve_readonly_cmds=self.auto_approve_readonly_cmds,
         )
         summary = str(args.get("summary") or "").strip() or None
@@ -1216,17 +1223,6 @@ class ToolExecutor:
 
             loop.call_soon_threadsafe(_schedule)
 
-        raw_needs_gpu = args.get("needs_gpu")
-        explicit_needs_gpu = raw_needs_gpu if isinstance(raw_needs_gpu, bool) else None
-        if self.auto_yield_gpu:
-            gpu_detection = detect_command_needs_gpu(
-                command,
-                self.project_root,
-                cwd_rel,
-                explicit_needs_gpu=explicit_needs_gpu,
-            )
-        else:
-            gpu_detection = GpuDetectionResult(False, "auto_yield_disabled")
         raw_timeout = args.get("timeout_s")
         eff_timeout_s = self.command_timeout_s
         if raw_timeout is not None:
@@ -1234,59 +1230,70 @@ class ToolExecutor:
                 eff_timeout_s = max(10, min(3600, int(raw_timeout)))
             except (TypeError, ValueError):
                 eff_timeout_s = self.command_timeout_s
-        elif gpu_detection.needs_gpu:
-            eff_timeout_s = max(self.command_timeout_s, 1800)
 
+        async def _exec_once(timeout_limit: int) -> tuple[int, str, str]:
+            try:
+                if self.cancel_event is None:
+                    ec, out_s, err_s = await asyncio.to_thread(
+                        execute_powershell_command,
+                        self.project_root,
+                        cwd_rel,
+                        command,
+                        timeout_limit,
+                        _on_cmd_output,
+                    )
+                else:
+                    ec, out_s, err_s = await asyncio.to_thread(
+                        execute_powershell_command,
+                        self.project_root,
+                        cwd_rel,
+                        command,
+                        timeout_limit,
+                        _on_cmd_output,
+                        cancel_event=self.cancel_event,
+                    )
+                if pending_tasks:
+                    await asyncio.gather(*list(pending_tasks), return_exceptions=True)
+                return ec, out_s, err_s
+            except Exception as exc:
+                return -1, "", f"{type(exc).__name__}: {exc}"
+
+        # Ejecucion directa sin pre-descarga heuristica (0% falsos positivos, preserva KV cache).
+        was_already_yielded = bool(self.gpu_yield is not None and self.gpu_yield.state != "active")
+        exit_code, stdout, stderr = await _exec_once(eff_timeout_s)
+        cmd_cancelled = exit_code == -2 or bool(self.cancel_event and self.cancel_event.is_set())
+
+        # Reintento reactivo ante CUDA OOM real + Restauracion Perezosa (Lazy Restore):
+        # solo si el comando fallo por falta de VRAM mientras el LLM ocupaba la GPU,
+        # se descarga el LLM y se reintenta una vez. El LLM permanece cedido hasta que
+        # _inference_turn necesite inferencia (evita recargar entre multiples comandos seguidos).
         gpu_yielded = False
         gpu_yield_note: str | None = None
-        if gpu_detection.needs_gpu and self.gpu_yield is not None:
+        if (
+            self.auto_yield_gpu
+            and self.gpu_yield is not None
+            and not was_already_yielded
+            and not cmd_cancelled
+            and exit_code != 0
+            and detect_cuda_oom_in_output(stdout, stderr)
+        ):
             owner_label = summary or command[:60]
+            _on_cmd_output("stderr", "\n[Auto-Yield] CUDA OOM detectado: liberando GPU y reintentando comando...\n")
             yield_res = await self.gpu_yield.yield_gpu(
                 owner=owner_label,
-                reason=gpu_detection.reason,
+                reason="cuda_oom_retry",
                 manual=False,
                 emit_event=self.emit_event,
             )
             if yield_res.get("ok"):
                 gpu_yielded = True
-                gpu_yield_note = f"auto_yield ({gpu_detection.reason})"
+                retry_timeout_s = eff_timeout_s if raw_timeout is not None else max(eff_timeout_s, 1800)
+                exit_code, stdout, stderr = await _exec_once(retry_timeout_s)
+                cmd_cancelled = exit_code == -2 or bool(self.cancel_event and self.cancel_event.is_set())
+                gpu_yield_note = "auto_yield_oom_retry (cuda_oom_detected)"
             else:
                 gpu_yield_note = f"auto_yield_warning: {yield_res.get('error', 'no se pudo ceder GPU')}"
 
-        try:
-            if self.cancel_event is None:
-                exit_code, stdout, stderr = await asyncio.to_thread(
-                    execute_powershell_command,
-                    self.project_root,
-                    cwd_rel,
-                    command,
-                    eff_timeout_s,
-                    _on_cmd_output,
-                )
-            else:
-                exit_code, stdout, stderr = await asyncio.to_thread(
-                    execute_powershell_command,
-                    self.project_root,
-                    cwd_rel,
-                    command,
-                    eff_timeout_s,
-                    _on_cmd_output,
-                    cancel_event=self.cancel_event,
-                )
-            if pending_tasks:
-                await asyncio.gather(*list(pending_tasks), return_exceptions=True)
-        except Exception as exc:
-            exit_code, stdout, stderr = -1, "", f"{type(exc).__name__}: {exc}"
-        finally:
-            if gpu_yielded and self.gpu_yield is not None:
-                was_cancelled = bool(self.cancel_event and self.cancel_event.is_set())
-                await self.gpu_yield.restore_gpu(
-                    wait_for_external_gpu=not was_cancelled,
-                    max_wait_gpu_s=300.0,
-                    emit_event=self.emit_event,
-                )
-
-        cmd_cancelled = exit_code == -2
         updated = self.storage.update_command_approval(
             approval_row["id"],
             status="rejected" if cmd_cancelled else "executed",
@@ -1310,8 +1317,8 @@ class ToolExecutor:
         if not gpu_yielded and exit_code != 0 and detect_cuda_oom_in_output(stdout, stderr):
             if self.auto_yield_gpu:
                 result["gpu_oom_hint"] = (
-                    "Se detecto un error CUDA OOM / falta de VRAM mientras el LLM ocupaba la GPU. "
-                    "Reintenta este comando con needs_gpu=true para descargar el LLM automaticamente antes de ejecutarlo."
+                    "El comando fallo por CUDA OOM incluso con Auto-Yield reactivo disponible "
+                    "(o la GPU ya estaba liberada). Verifica que no haya otro proceso externo reteniendo VRAM."
                 )
             else:
                 result["gpu_oom_hint"] = (

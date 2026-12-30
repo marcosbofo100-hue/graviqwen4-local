@@ -84,13 +84,15 @@ _PY_LOCAL_IMPORT_RE = re.compile(
     re.MULTILINE,
 )
 
-# Patrones en stderr/stdout que delatan un CUDA OOM cuando no se cedio la GPU.
+# Patrones en stderr/stdout que delatan un CUDA OOM real por falta de VRAM.
 _CUDA_OOM_RE = re.compile(
     r"(?:"
     r"CUDA\s+out\s+of\s+memory|"
-    r"torch\.cuda\.OutOfMemoryError|"
-    r"OutOfMemoryError:\s*CUDA|"
+    r"HIP\s+out\s+of\s+memory|"
+    r"torch(?:\.cuda)?\.OutOfMemoryError|"
+    r"OutOfMemoryError:\s*(?:CUDA|HIP)|"
     r"CUBLAS_STATUS_ALLOC_FAILED|"
+    r"cudaErrorMemoryAllocation|"
     r"cuMemAlloc\s+failed|"
     r"CUDA\s+error:\s*out\s+of\s+memory|"
     r"Allocation\s+on\s+device\s+\d+\s+would\s+exceed\s+allowed\s+memory|"
@@ -256,55 +258,17 @@ def detect_command_needs_gpu(
     *,
     explicit_needs_gpu: bool | None = None,
 ) -> GpuDetectionResult:
-    """Determina si un comando requiere liberar la GPU antes de ejecutarse."""
-    if explicit_needs_gpu is True:
-        return GpuDetectionResult(True, "declared_by_agent")
+    """Politica 0% falsos positivos: nunca pre-descarga el LLM por heuristicas de texto o imports.
+
+    La cesion de GPU se dispara unicamente de forma determinista:
+    1) Reactiva en tools.py si un comando falla con CUDA OOM real (reintento automatico), o
+    2) Monitor de cola nativa de ComfyUI (GET /queue con trabajos activos), o
+    3) Manualmente por el usuario / Broker (POST /gpu/yield).
+    """
+    _ = (command, project_root, cwd_rel)
     if explicit_needs_gpu is False:
         return GpuDetectionResult(False, "explicitly_disabled")
-
-    cmd = (command or "").strip()
-    if not cmd:
-        return GpuDetectionResult(False, "empty")
-
-    if _NON_GPU_CMD_RE.search(cmd):
-        return GpuDetectionResult(False, "non_gpu_command")
-
-    if _GPU_CMD_PATTERNS.search(cmd):
-        return GpuDetectionResult(True, "command_keyword_match")
-
-    # Inspeccion estatica de scripts .py referenciados dentro del proyecto.
-    try:
-        base_dir = resolve_safe_path(project_root, cwd_rel)
-    except WorkspaceSecurityError:
-        base_dir = project_root
-
-    for raw_script in _extract_python_scripts(cmd):
-        norm = raw_script.replace("\\", "/")
-        candidate: Path | None = None
-        for rel_attempt in (norm, (base_dir / norm).as_posix() if not Path(norm).is_absolute() else norm):
-            try:
-                p = Path(rel_attempt)
-                if p.is_absolute():
-                    resolved = p.resolve()
-                    if resolved.is_relative_to(project_root.resolve()) and resolved.is_file():
-                        candidate = resolved
-                        break
-                else:
-                    resolved = resolve_safe_path(project_root, rel_attempt)
-                    if resolved.exists() and resolved.is_file():
-                        candidate = resolved
-                        break
-            except (WorkspaceSecurityError, OSError):
-                continue
-        if (
-            candidate is not None
-            and not _is_test_script_path(candidate)
-            and _inspect_python_script_for_gpu(candidate, project_root)
-        ):
-            rel_label = candidate.relative_to(project_root.resolve()).as_posix()
-            return GpuDetectionResult(True, f"python_script_gpu_import:{rel_label}", matched_script=rel_label)
-
-    return GpuDetectionResult(False, "no_gpu_signals")
+    return GpuDetectionResult(False, "reactive_oom_only")
 
 
 def query_gpu_vram_realtime() -> dict[str, Any]:
@@ -582,6 +546,8 @@ class GpuYieldManager:
         self.last_error: str | None = None
         self.external_apps: list[dict[str, Any]] = []
         self._active_leases: int = 0
+        self._comfy_monitor_task: asyncio.Task[Any] | None = None
+        self.comfy_url: str = os.environ.get("QWEN4_COMFYUI_URL", "http://127.0.0.1:8188").rstrip("/")
 
     @property
     def _llm_port(self) -> int:
@@ -796,10 +762,12 @@ class GpuYieldManager:
             vram_used = int(vram_snap.get("vram_used_mib") or 0)
             vram_high = bool(vram_snap.get("gpu_available")) and vram_used > self.vram_clear_max_used_mib
 
-            # Si ComfyUI Desktop sigue abierto en :8188, verificar su cola real y pedir /free si ya quedo ocioso.
+            # Si ComfyUI Desktop sigue abierto en :8188, verificar su cola real y pedir /free si ya quedo ocioso
+            # para que libere modelos cacheados y devuelva los ~15 GiB completos antes de recargar el LLM.
             comfy_info = await asyncio.to_thread(
                 _check_comfyui_queue_and_free,
-                free_if_idle=(vram_high and not comfy_free_attempted),
+                self.comfy_url,
+                free_if_idle=(not comfy_free_attempted),
             )
             if comfy_info.get("freed"):
                 comfy_free_attempted = True
@@ -989,3 +957,86 @@ class GpuYieldManager:
             force=True,
             emit_event=emit_event,
         )
+
+    async def poll_comfyui_once(
+        self,
+        *,
+        is_enabled: Callable[[], bool],
+        is_llm_busy: Callable[[], bool] | None = None,
+    ) -> dict[str, Any]:
+        """Consulta una vez GET /queue de ComfyUI y cede la GPU solo si hay cola activa y el LLM esta libre."""
+        if self.is_remote or not is_enabled():
+            return {"online": False, "yielded": False, "skipped": "disabled"}
+        if self.state != "active":
+            return {"online": True, "yielded": False, "skipped": f"state:{self.state}"}
+        try:
+            async with httpx.AsyncClient(timeout=0.8) as client:
+                r = await client.get(f"{self.comfy_url}/queue")
+                if r.status_code != 200:
+                    return {"online": False, "yielded": False}
+                data = r.json()
+        except (httpx.HTTPError, ValueError):
+            return {"online": False, "yielded": False}
+
+        running = data.get("queue_running") or []
+        pending = data.get("queue_pending") or []
+        if not running and not pending:
+            return {"online": True, "busy": False, "yielded": False}
+
+        # Nunca interrumpir una generacion activa del agente/LLM en mitad de un turno.
+        if is_llm_busy is not None and is_llm_busy():
+            return {"online": True, "busy": True, "yielded": False, "deferred": "llm_busy"}
+        try:
+            slots = await self.llama.slots_status()
+            if slots.get("is_processing"):
+                return {"online": True, "busy": True, "yielded": False, "deferred": "llm_slot_processing"}
+        except Exception:
+            pass
+
+        owner = f"ComfyUI ({len(running)} en curso, {len(pending)} en cola)"
+        res = await self.yield_gpu(
+            owner=owner,
+            reason="comfyui_queue_active",
+            manual=False,
+        )
+        return {"online": True, "busy": True, "yielded": bool(res.get("ok")), "result": res}
+
+    def start_comfyui_monitor(
+        self,
+        *,
+        is_enabled: Callable[[], bool],
+        is_llm_busy: Callable[[], bool] | None = None,
+        online_interval_s: float = 0.8,
+        idle_interval_s: float = 3.0,
+    ) -> asyncio.Task[Any] | None:
+        """Inicia monitor ligero en segundo plano sobre la cola real de ComfyUI (:8188/queue)."""
+        if self.is_remote:
+            return None
+        if self._comfy_monitor_task is not None and not self._comfy_monitor_task.done():
+            return self._comfy_monitor_task
+
+        async def _loop() -> None:
+            while True:
+                delay = idle_interval_s
+                try:
+                    info = await self.poll_comfyui_once(
+                        is_enabled=is_enabled,
+                        is_llm_busy=is_llm_busy,
+                    )
+                    if info.get("online") and not info.get("skipped"):
+                        delay = online_interval_s
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    delay = idle_interval_s
+                await asyncio.sleep(delay)
+
+        self._comfy_monitor_task = asyncio.create_task(_loop())
+        return self._comfy_monitor_task
+
+    async def stop_comfyui_monitor(self) -> None:
+        task = self._comfy_monitor_task
+        self._comfy_monitor_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)

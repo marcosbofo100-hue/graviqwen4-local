@@ -13,6 +13,7 @@ param(
     [string]$KvFormat = "int8",
     [string]$PleIo = "ram",
     [int]$ConversationCacheMiB = 2048,
+    [int]$ConversationCacheDiskMiB = 4096,
     [int]$VramReserveMiB = 0,
     [int]$PoolWorkers = 0,
     [int]$MaxRunning = 1,
@@ -446,9 +447,12 @@ if (-not $NoExpertProfileSave -and $isQwen4) {
     $argsList += @("--expert-profile-save", $profileFile, "--expert-profile-save-every", "5")
 }
 
-# Cache de conversaciones en RAM para conservar KV al cambiar de pestana o lanzar subagentes
+# Cache de conversaciones en RAM y disco SSD (conserva KV cache >= 8K tras /v1/unload + /v1/load o reinicio)
 if ($ConversationCacheMiB -gt 0) {
     $argsList += @("--conversation-cache-mib", "$ConversationCacheMiB")
+}
+if ($ConversationCacheDiskMiB -gt 0) {
+    $argsList += @("--conversation-cache-disk-mib", "$ConversationCacheDiskMiB")
 }
 
 if ($effVramReserve -gt 0) {
@@ -480,6 +484,7 @@ Write-Host "  Motor      : Basalt ($resolvedDir)"
 Write-Host "  Modelo     : $modelName"
 $idleTag = if ($effIdleUnload -gt 0) { " | IdleUnload=${effIdleUnload}s" } else { "" }
 $cacheTag = if ($ConversationCacheMiB -gt 0) { " | ConvCache=${ConversationCacheMiB}MiB" } else { "" }
+$diskCacheTag = if ($ConversationCacheDiskMiB -gt 0) { " | DiskKV=${ConversationCacheDiskMiB}MiB" } else { "" }
 $resTag = if ($effVramReserve -gt 0) { " | VramRes=${effVramReserve}MiB" } else { "" }
 $poolTag = if ($effPoolWorkers -gt 0) { " | Pool=$effPoolWorkers" } else { "" }
 $slotsTag = if ($effectiveMaxRunning -gt 1) { " | Slots=$effectiveMaxRunning" } else { "" }
@@ -496,7 +501,7 @@ $pleTag = if ($isDenseMuse) {
     if ($effNoSpec) { " | Spec=0" } else { "" }
 }
 $vramTag = if ($isDenseMuse -and $freeVramMiB -gt 0) { " | FreeVRAM=${freeVramMiB}MiB" } else { "" }
-Write-Host "  Contexto   : $effMaxContext (elastico) | KV=$effKvFormat$pleTag | Profile=$profileTag$cacheTag$resTag$poolTag$slotsTag$vramTag | Vision=$(if ($effNoVision) { 'off' } else { 'dynamic' })$idleTag"
+Write-Host "  Contexto   : $effMaxContext (elastico) | KV=$effKvFormat$pleTag | Profile=$profileTag$cacheTag$diskCacheTag$resTag$poolTag$slotsTag$vramTag | Vision=$(if ($effNoVision) { 'off' } else { 'dynamic' })$idleTag"
 if ($AllowLan) {
     $lanIps = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object {
         $_.IPAddress -notlike "127.*" -and $_.IPAddress -notlike "169.254.*" -and $_.PrefixOrigin -ne "WellKnown"

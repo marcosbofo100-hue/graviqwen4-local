@@ -799,8 +799,8 @@ export function SettingsModal({
                         <div className="settings-row-info">
                           <div className="settings-row-label">Política de aprobación de comandos</div>
                           <div className="settings-row-desc">
-                            Auto-ejecuta inspección y tests dentro del proyecto; pide confirmación
-                            en acciones destructivas, externas o cambios del sistema.
+                            Elige entre pedir revisión, decisión inteligente dentro del proyecto
+                            (Auto) o ejecutar todos los comandos sin pausas (Turbo).
                           </div>
                         </div>
                         <select
@@ -814,9 +814,9 @@ export function SettingsModal({
                             });
                           }}
                         >
-                          <option value="smart">Inteligente (Estilo Antigravity)</option>
-                          <option value="strict">Estricto (solo lectura básica)</option>
-                          <option value="workspace_auto">Auto en proyecto (solo destructivos/externos)</option>
+                          <option value="smart">Auto — Inteligente (estilo Antigravity)</option>
+                          <option value="strict">Pedir revisión — Estricto (solo lectura básica)</option>
+                          <option value="workspace_auto">Turbo — Ejecutar todos los comandos sin confirmación</option>
                         </select>
                       </div>
                     )}
@@ -824,17 +824,18 @@ export function SettingsModal({
                     {showAutoYield && (
                       <div className="settings-row">
                         <div className="settings-row-info">
-                          <div className="settings-row-label">Auto-Yield automático de GPU en comandos</div>
+                          <div className="settings-row-label">Auto-Yield automático de GPU (0% falsos positivos)</div>
                           <div className="settings-row-desc">
-                            Descarga y recarga el LLM automáticamente si un comando del agente usa IA
-                            local (ComfyUI, PyTorch, vídeo). Desactivado por defecto para evitar
-                            falsos positivos y conservar tu KV cache.
+                            Solo libera la GPU si un comando falla por falta real de VRAM (y lo
+                            reintenta automáticamente) o si ComfyUI tiene trabajos activos en cola.
+                            Usa restauración perezosa (recarga solo al volver a chatear) y conserva
+                            el KV cache en disco SSD.
                           </div>
                         </div>
                         <SettingSwitch
                           checked={Boolean(settings.auto_yield_gpu)}
                           onChange={(next) => void applyUpdate({ auto_yield_gpu: next })}
-                          label="Auto-Yield automático de GPU en comandos"
+                          label="Auto-Yield automático de GPU (0% falsos positivos)"
                         />
                       </div>
                     )}

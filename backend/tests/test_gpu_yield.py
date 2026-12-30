@@ -23,75 +23,28 @@ from app.tools import ToolExecutor
 # --- Detector automatico de cargas GPU/IA ---
 
 
-def test_detect_explicit_flags_and_non_gpu_commands(tmp_path: Path) -> None:
+def test_detect_zero_false_positives_reactive_policy(tmp_path: Path) -> None:
+    """Politica 0% falsos positivos: nunca pre-descarga el LLM por regex de texto, imports .py o needs_gpu."""
     assert detect_command_needs_gpu("git status", tmp_path).needs_gpu is False
     assert detect_command_needs_gpu("pytest -q", tmp_path).needs_gpu is False
-    assert detect_command_needs_gpu("python scripts/comfy_autopilot.py --help", tmp_path).needs_gpu is False
-    assert detect_command_needs_gpu("python -m py_compile scripts/comfy_autopilot.py", tmp_path).needs_gpu is False
+    assert detect_command_needs_gpu("Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'comfyui' }", tmp_path).needs_gpu is False
+    assert detect_command_needs_gpu("cd app; Select-String 'flux' config.py", tmp_path).needs_gpu is False
+    assert detect_command_needs_gpu("python scripts/generate_music.py --ep EP015", tmp_path).needs_gpu is False
+    assert detect_command_needs_gpu("echo hola", tmp_path, explicit_needs_gpu=True).needs_gpu is False
 
-    res_true = detect_command_needs_gpu("echo hola", tmp_path, explicit_needs_gpu=True)
-    assert res_true.needs_gpu is True
-    assert res_true.reason == "declared_by_agent"
-
-    res_false = detect_command_needs_gpu(
-        "python scripts/comfy_autopilot.py --ep EP015",
-        tmp_path,
-        explicit_needs_gpu=False,
-    )
-    assert res_false.needs_gpu is False
-    assert res_false.reason == "explicitly_disabled"
-
-
-def test_detect_command_keywords_and_static_python_imports(tmp_path: Path) -> None:
-    # Coincidencia directa por comando
-    res_kw = detect_command_needs_gpu("python scripts/generate_music.py --ep EP015", tmp_path)
-    assert res_kw.needs_gpu is True
-    assert res_kw.reason == "command_keyword_match"
-
-    res_ffmpeg = detect_command_needs_gpu("ffmpeg -hwaccel cuda -i a.mp4 -c:v h264_nvenc b.mp4", tmp_path)
-    assert res_ffmpeg.needs_gpu is True
-
-    # Script generico sin palabra clave en el nombre pero con import torch directo
+    # Incluso un script .py con import torch o :8188/ no dispara pre-yield (se maneja por OOM reactivo o monitor ComfyUI)
     s1 = tmp_path / "run_job.py"
-    s1.write_text("import torch\nprint(torch.cuda.is_available())\n", encoding="utf-8")
+    s1.write_text("import torch\nURL = 'http://127.0.0.1:8188/prompt'\n", encoding="utf-8")
     res_s1 = detect_command_needs_gpu("python run_job.py", tmp_path)
-    assert res_s1.needs_gpu is True
-    assert res_s1.matched_script == "run_job.py"
-
-    # Script wrapper ligero que importa modulo local con ComfyClient (1 salto)
-    (tmp_path / "src").mkdir()
-    (tmp_path / "src" / "__init__.py").write_text("", encoding="utf-8")
-    (tmp_path / "src" / "engine.py").write_text(
-        "class ComfyClient:\n    url = 'http://127.0.0.1:8188/prompt'\n",
-        encoding="utf-8",
-    )
-    (tmp_path / "launch.py").write_text("from src.engine import ComfyClient\nprint('ok')\n", encoding="utf-8")
-    res_hop = detect_command_needs_gpu("python launch.py --all", tmp_path)
-    assert res_hop.needs_gpu is True
-    assert res_hop.matched_script == "launch.py"
-
-    # Script normal sin GPU
-    (tmp_path / "plain.py").write_text("import json\nprint(json.dumps({'ok': True}))\n", encoding="utf-8")
-    assert detect_command_needs_gpu("python plain.py", tmp_path).needs_gpu is False
-
-    # Falsos positivos corregidos: uv run pytest, python -m pytest y scripts dentro de tests/
-    tests_dir = tmp_path / "tests"
-    tests_dir.mkdir()
-    (tests_dir / "test_mock_ai.py").write_text(
-        "import torch\nURL = 'http://127.0.0.1:8188/prompt'\n",
-        encoding="utf-8",
-    )
-    assert detect_command_needs_gpu("uv run pytest tests/test_mock_ai.py -q", tmp_path).needs_gpu is False
-    assert (
-        detect_command_needs_gpu(r".\.venv\Scripts\python.exe -m pytest tests/test_mock_ai.py -q", tmp_path).needs_gpu
-        is False
-    )
-    assert detect_command_needs_gpu("python tests/test_mock_ai.py", tmp_path).needs_gpu is False
+    assert res_s1.needs_gpu is False
+    assert res_s1.reason == "reactive_oom_only"
 
 
 def test_detect_cuda_oom_patterns() -> None:
     assert detect_cuda_oom_in_output("", "torch.cuda.OutOfMemoryError: CUDA out of memory") is True
+    assert detect_cuda_oom_in_output("", "torch.OutOfMemoryError: HIP out of memory") is True
     assert detect_cuda_oom_in_output("CUBLAS_STATUS_ALLOC_FAILED", "") is True
+    assert detect_cuda_oom_in_output("", "cudaErrorMemoryAllocation") is True
     assert detect_cuda_oom_in_output("", "ValueError: invalid literal") is False
 
 
@@ -238,7 +191,7 @@ async def test_gpu_yield_manual_pause_and_ensure_ready(
 
 
 @pytest.mark.asyncio
-async def test_tool_executor_auto_yield_and_oom_hint(
+async def test_tool_executor_reactive_oom_retry_and_lazy_restore(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -247,26 +200,34 @@ async def test_tool_executor_auto_yield_and_oom_hint(
     sess = storage.create_session(proj["id"], "S1", "execute", "high")
     approvals = ApprovalManager()
 
-    # Script que importa torch -> debe disparar Auto-Yield automaticamente
+    # Script que importa torch pero NO falla por VRAM -> 0% falsos positivos, NO debe ceder GPU
     gpu_script = tmp_path / "render_clip.py"
     gpu_script.write_text("import torch\nprint('rendered')\n", encoding="utf-8")
 
     yield_log: list[str] = []
 
     class _StubYieldMgr:
-        state = "active"
+        def __init__(self) -> None:
+            self.state = "active"
 
         async def yield_gpu(self, **kwargs: Any) -> dict[str, Any]:
+            self.state = "yielded"
             yield_log.append(f"yield:{kwargs.get('reason')}")
             return {"ok": True}
 
         async def restore_gpu(self, **kwargs: Any) -> dict[str, Any]:
+            self.state = "active"
             yield_log.append("restore")
             return {"ok": True}
 
+    oom_attempts = {"count": 0}
+
     def _fake_exec(project_root: Path, cwd_rel: str, command: str, timeout_s: int, on_output: Any) -> tuple[int, str, str]:
         if "oom_script" in command:
-            return 1, "", "RuntimeError: CUDA out of memory. Tried to allocate 2.00 GiB"
+            oom_attempts["count"] += 1
+            if oom_attempts["count"] == 1:
+                return 1, "", "RuntimeError: CUDA out of memory. Tried to allocate 2.00 GiB"
+            return 0, f"retry_ok:{timeout_s}", ""
         return 0, f"done:{timeout_s}", ""
 
     monkeypatch.setattr("app.tools.execute_powershell_command", _fake_exec)
@@ -276,7 +237,8 @@ async def test_tool_executor_auto_yield_and_oom_hint(
     async def _emit(ev: dict[str, Any]) -> None:
         events.append(ev)
 
-    # 1) Por defecto (auto_yield_gpu=False): NUNCA cede GPU automaticamente (ni por heuristica ni needs_gpu=True)
+    # 1) Con auto_yield_gpu=False: NUNCA cede GPU automaticamente
+    stub_off = _StubYieldMgr()
     executor_default = ToolExecutor(
         project_id=proj["id"],
         project_root=tmp_path,
@@ -285,7 +247,7 @@ async def test_tool_executor_auto_yield_and_oom_hint(
         approvals=approvals,
         emit_event=_emit,
         command_policy="workspace_auto",
-        gpu_yield=_StubYieldMgr(),  # type: ignore[arg-type]
+        gpu_yield=stub_off,  # type: ignore[arg-type]
     )
     raw_disabled = await executor_default.execute(
         "run_command",
@@ -302,8 +264,11 @@ async def test_tool_executor_auto_yield_and_oom_hint(
     parsed_oom_off = json.loads(raw_oom_off)
     assert parsed_oom_off["ok"] is False
     assert "Liberar GPU" in parsed_oom_off.get("gpu_oom_hint", "")
+    assert yield_log == []
 
-    # 2) Con auto_yield_gpu=True: dispara Auto-Yield y extiende timeout a >= 1800s
+    # 2) Con auto_yield_gpu=True:
+    #    - Script con import torch que corre bien -> NO descarga el LLM (0% falsos positivos)
+    stub_on = _StubYieldMgr()
     executor = ToolExecutor(
         project_id=proj["id"],
         project_root=tmp_path,
@@ -312,23 +277,104 @@ async def test_tool_executor_auto_yield_and_oom_hint(
         approvals=approvals,
         emit_event=_emit,
         command_policy="workspace_auto",
-        gpu_yield=_StubYieldMgr(),  # type: ignore[arg-type]
+        gpu_yield=stub_on,  # type: ignore[arg-type]
         auto_yield_gpu=True,
     )
 
     raw_ok = await executor.execute("run_command", {"command": "python render_clip.py", "summary": "Render clip"})
     parsed_ok = json.loads(raw_ok)
     assert parsed_ok["ok"] is True
-    assert parsed_ok["stdout"] == "done:1800"
-    assert "auto_yield" in parsed_ok.get("gpu_yield", "")
-    assert yield_log == ["yield:python_script_gpu_import:render_clip.py", "restore"]
+    assert "gpu_yield" not in parsed_ok
+    assert yield_log == []
 
-    # Comando sin senales GPU que devuelve CUDA OOM -> debe incluir gpu_oom_hint con needs_gpu=true
+    #    - Comando que SI falla con CUDA OOM -> cede GPU, reintenta 1 vez (timeout >= 1800) y deja en yielded (Lazy Restore)
+    oom_attempts["count"] = 0
     raw_oom = await executor.execute("run_command", {"command": "python oom_script.py", "summary": "Prueba OOM"})
     parsed_oom = json.loads(raw_oom)
-    assert parsed_oom["ok"] is False
-    assert "needs_gpu=true" in parsed_oom.get("gpu_oom_hint", "")
+    assert parsed_oom["ok"] is True
+    assert parsed_oom["stdout"] == "retry_ok:1800"
+    assert "auto_yield_oom_retry" in parsed_oom.get("gpu_yield", "")
+    assert yield_log == ["yield:cuda_oom_retry"]
+    # Lazy Restore: NO recargo inmediatamente; queda listo para mas comandos GPU sin thrashing
+    assert stub_on.state == "yielded"
+
+    #    - Un segundo comando seguido corre con la GPU ya libre sin descargar ni recargar de nuevo
+    raw_second = await executor.execute("run_command", {"command": "python render_clip.py", "summary": "Segundo clip"})
+    assert json.loads(raw_second)["ok"] is True
+    assert yield_log == ["yield:cuda_oom_retry"]
     storage.close()
+
+
+@pytest.mark.asyncio
+async def test_comfyui_queue_monitor_poll_yields_only_when_busy_and_llm_idle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_client = _FakeBasaltClient()
+    queue_payload: dict[str, Any] = {"queue_running": [], "queue_pending": []}
+    unloaded_calls: list[str] = []
+
+    class _MockAsyncClient:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> "_MockAsyncClient":
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            return None
+
+        async def get(self, url: str, **kwargs: Any) -> httpx.Response:
+            if url.endswith("/queue"):
+                return httpx.Response(200, json=queue_payload)
+            return httpx.Response(404)
+
+        async def post(self, url: str, **kwargs: Any) -> httpx.Response:
+            if url.endswith("/v1/unload"):
+                unloaded_calls.append(url)
+                fake_client.loaded = False
+                return httpx.Response(200, json={"status": "unloaded"})
+            return httpx.Response(404)
+
+    monkeypatch.setattr("app.gpu_yield.httpx.AsyncClient", _MockAsyncClient)
+    monkeypatch.setattr(
+        "app.gpu_yield.query_gpu_vram_realtime",
+        lambda: {"gpu_available": True, "vram_used_mib": 1000, "vram_free_mib": 15300, "vram_total_mib": 16303},
+    )
+
+    mgr = GpuYieldManager(
+        llama_client=fake_client,  # type: ignore[arg-type]
+        profile_path=tmp_path / "llama_profile.json",
+        repo_root=tmp_path,
+    )
+
+    # 1. Cola vacia -> NO descarga
+    r_idle = await mgr.poll_comfyui_once(is_enabled=lambda: True, is_llm_busy=lambda: False)
+    assert r_idle["online"] is True and r_idle["yielded"] is False
+    assert unloaded_calls == []
+
+    # 2. Cola activa pero LLM generando -> difiere (no interrumpe respuesta)
+    queue_payload["queue_running"] = [["job-1"]]
+    r_busy_llm = await mgr.poll_comfyui_once(is_enabled=lambda: True, is_llm_busy=lambda: True)
+    assert r_busy_llm["yielded"] is False and r_busy_llm["deferred"] == "llm_busy"
+    assert unloaded_calls == []
+
+    # 3. Cola activa y Auto-Yield desactivado -> NO descarga
+    r_off = await mgr.poll_comfyui_once(is_enabled=lambda: False, is_llm_busy=lambda: False)
+    assert r_off["yielded"] is False
+    assert unloaded_calls == []
+
+    # 4. Cola activa, Auto-Yield activado y LLM ocioso -> cede GPU automaticamente
+    r_yield = await mgr.poll_comfyui_once(is_enabled=lambda: True, is_llm_busy=lambda: False)
+    assert r_yield["yielded"] is True
+    assert mgr.state == "yielded"
+    assert mgr.reason == "comfyui_queue_active"
+    assert len(unloaded_calls) == 1
+
+    # 5. Siguiente poll ya cedido -> noop (Lazy Restore, no thrashing)
+    r_again = await mgr.poll_comfyui_once(is_enabled=lambda: True, is_llm_busy=lambda: False)
+    assert r_again["yielded"] is False
+    assert len(unloaded_calls) == 1
 
 
 @pytest.mark.asyncio

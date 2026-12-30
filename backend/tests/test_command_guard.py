@@ -207,7 +207,9 @@ def test_is_readonly_command_with_meta_is_false():
         ("system_global", "smart", False),
         ("workspace_check", "smart", True),
         ("sensitive", "smart", True),
-        ("destructive", "workspace_auto", False),
+        ("destructive", "workspace_auto", True),
+        ("outside_project", "workspace_auto", True),
+        ("system_global", "workspace_auto", True),
         ("sensitive", "workspace_auto", True),
     ],
 )
@@ -220,3 +222,5 @@ def test_should_auto_approve_readonly_disabled():
     cls = CommandClassification("safe_readonly", "test")
     assert should_auto_approve(cls, command_policy="strict", auto_approve_readonly_cmds=False) is False
     assert should_auto_approve(CommandClassification("allowlisted", "t"), command_policy="strict", auto_approve_readonly_cmds=False) is True
+    # En Turbo ("workspace_auto") siempre auto-aprueba incluso con auto_approve_readonly_cmds=False
+    assert should_auto_approve(CommandClassification("outside_project", "t"), command_policy="workspace_auto", auto_approve_readonly_cmds=False) is True

@@ -678,15 +678,16 @@ def test_smart_command_guard_and_policies(tmp_path: Path) -> None:
     assert c_ff.risk_level == "workspace_check"
     assert should_auto_approve(c_ff, command_policy="smart") is True
 
-    # 2. Destructivos: nunca auto-aprobados en ninguna politica
+    # 2. Destructivos: nunca auto-aprobados en strict/smart; en Turbo (workspace_auto) si corren sin pausa
     for bad_cmd in ("Remove-Item -Recurse src", "git reset --hard", "git push --force"):
         c_bad = classify_command(bad_cmd, ws, ws, allowed_prefixes=["Remove-Item", "git"])
         assert c_bad.risk_level == "destructive"
         assert c_bad.suggested_prefix is None
+        assert should_auto_approve(c_bad, command_policy="strict") is False
         assert should_auto_approve(c_bad, command_policy="smart") is False
-        assert should_auto_approve(c_bad, command_policy="workspace_auto") is False
+        assert should_auto_approve(c_bad, command_policy="workspace_auto") is True
 
-    # 3. Fuera del proyecto: nunca auto-aprobados
+    # 3. Fuera del proyecto: bloqueados en strict/smart; auto-aprobados en Turbo (workspace_auto)
     for ext_cmd in (
         r"Get-Content C:\Windows\win.ini",
         r'python -c "open(r\"C:\Windows\win.ini\").read()"',
@@ -694,8 +695,9 @@ def test_smart_command_guard_and_policies(tmp_path: Path) -> None:
         c_ext = classify_command(ext_cmd, ws, ws, allowed_prefixes=["Get-Content", "python"])
         assert c_ext.risk_level == "outside_project"
         assert c_ext.suggested_prefix is None
+        assert should_auto_approve(c_ext, command_policy="strict") is False
         assert should_auto_approve(c_ext, command_policy="smart") is False
-        assert should_auto_approve(c_ext, command_policy="workspace_auto") is False
+        assert should_auto_approve(c_ext, command_policy="workspace_auto") is True
 
     # 3b. La navegacion pura (cd / set-location / pushd) NO es outside_project:
     #     es un segmento seguro de solo-navegacion y se auto-aprueba en smart.

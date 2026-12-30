@@ -137,7 +137,7 @@ const PERMISSION_OPTIONS: {
     value: 'workspace_auto',
     label: 'Turbo',
     shortLabel: 'Turbo',
-    description: 'Ejecuta comandos dentro del proyecto sin pausas.',
+    description: 'Ejecuta todos los comandos automáticamente sin pedir autorización.',
   },
 ];
 
