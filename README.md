@@ -27,7 +27,9 @@ Entorno de desarrollo agéntico multimodal **100 % local y sin coste por token**
 ## Qué incluye este fork
 
 ### 1. Experiencia IDE y Chat estilo Antigravity / VS Code
-- **Compositor de chat rediseñado (`ChatComposer`):** barra compacta de una sola fila con 3 popovers limpios (**`+` Agregar contexto** habilitado dinámicamente solo cuando el motor activo reporta soporte real de visión, **Modelo y razonamiento** y **Permisos locales / Modo**).
+- **Compositor de chat rediseñado (`ChatComposer`):** barra compacta de una sola fila con 3 popovers limpios (**`+` Agregar contexto** habilitado dinámicamente solo cuando el motor activo reporta soporte real de visión, **Modelo y razonamiento** y **Permisos locales / Modo**), plus comandos rápidos (`/btw` pregunta al margen sin ensuciar el KV cache, `/context`, `/compact`, `/grill-me`, `/learn`), botón **Bifurcar** y cola de mensajes en vivo.
+- **Selector nativo de carpetas de Windows (`OpenProjectModal`):** botón *"Explorar en Windows…"* (diálogo nativo HiDPI del sistema operativo) y filtro rápido insensible a acentos sobre proyectos recientes.
+- **Gestor de Memoria y Skills + aviso con botón *Deshacer* (`MemoryManagerModal` + `AutoLearnToast`):** botón de cerebro en la barra superior para administrar el **Perfil global**, la **Memoria del proyecto** y la biblioteca de **Skills auto-evolutivos** (candado para fijar, curador de inactivos y restauración de archivados).
 - **Progreso limpio por hitos (`ChatPane`):** durante las tareas largas el agente reporta hitos breves en el checklist sin saturar el chat con bloques de texto intermedios antes de entregar el resultado final.
 - **Vista previa web interactiva HTML/CSS/JS (`HtmlPreviewFrame`):** al generar páginas o múltiples alternativas de diseño web, se abren como pestaña interactiva renderizada dentro del IDE cargando sus hojas de estilo y scripts locales reales.
 - **Editor central multi-pestaña (`EditorPane`):**
@@ -48,13 +50,20 @@ Entorno de desarrollo agéntico multimodal **100 % local y sin coste por token**
 - **Checkpoints y Rollback a cualquier mensaje (`checkpoints/restore`):**
   - Además de `Deshacer turno`, cualquier mensaje con cambios posteriores ofrece **`Checkpoint`** para revertir **`Solo archivos`** o **`Archivos + chat aquí`**.
 - **Política inteligente de comandos (`command_guard.py`):**
-  - Políticas `strict`, `smart` (*Estilo Antigravity*) y `workspace_auto`, prefijos permitidos persistentes y protección contra comandos que intentarían terminar los procesos del propio IDE.
-- **Recuperación robusta ante truncados y bucles (`agent_loop.py`):**
-  - Tope dinámico de `max_tokens` en contextos compactos (`<= 36K`), recuperación automática cuando un `write_file` se corta por `finish_reason == "length"` (pidiendo dividir archivos extensos y bajando esfuerzo temporalmente), freno anti-bucle de lecturas y reintentos ante `503`.
-- **Harness de Calidad, Verificación y Memoria Persistente:**
+  - Políticas `strict`, `smart` (*Estilo Antigravity*) y `workspace_auto` (**Turbo**, con cambio en vivo incluso a mitad de turno), prefijos permitidos persistentes y protección contra comandos que intentarían terminar los procesos del propio IDE.
+- **Motor Antibucles de 4 capas y ventanas amplias (`agent_loop.py` + `tools.py`):**
+  - Límite amplio de `max_iterations = 250`, lectura de archivos expandida a **`800` líneas** (`36,000` chars) por llamada, recuperación ante `finish_reason == "length"` y **4 capas antibucles** (duplicados de solo lectura, errores repetidos idénticos, oscilación `A→B→A` por SHA-1 y detector global de estancamiento `stall_detected`).
+- **Aprendizaje Automático estilo Hermes (Memoria Dual + Skills Auto-Evolutivos + FTS5):**
+  - **Memoria dual congelada (`memory_guard.py` + `storage.py`):** separa **Perfil global del usuario** (preferencias transversales que no sesgan lenguajes nuevos) de la **Memoria por proyecto**, con redacción automática de secretos/tokens y bloqueo de *prompt-injection*.
+  - **Revisión silenciosa en segundo plano (`background_review.py`):** reutiliza el mismo prefijo congelado y `tools[]` (**paridad de KV Cache en Basalt**), cancelación instantánea al escribir un nuevo turno, diferimiento automático cuando la GPU está cedida (Auto-Yield/ComfyUI) y notificación flotante con botón **Deshacer** reversible.
+  - **Skills auto-evolutivos y curador (`skill_manager.py`):** herramienta `skill_manage` (`list`/`view`/`create`/`patch`/`edit`) sobre `data/skills/` (globales) y `.agents/skills/` (proyecto) con *read-before-write* obligatorio, bloqueo por usuario (`locked`) y curador determinista (archiva inactivos `>= 30` días sin borrar).
+  - **Memoria episódica FTS5 (`search_sessions`):** búsqueda full-text instantánea (0 coste LLM, ranking BM25) sobre todo el historial SQLite entre proyectos, con lectura por ventanas acotadas.
+- **Harness de Calidad, Recetas de Verificación y Desborde de Logs:**
   - **Validación estática multi-lenguaje (`tools_diff.py`):** valida en `< 20 ms` sintaxis Python + `NameError` + imports relativos rotos, y delimitadores/bloques en **TS/JS/TSX/JSX, PowerShell (`.ps1`), CSS/SCSS, HTML y JSON**.
+  - **Recetas automáticas de proyecto y guardia de pipelines PS 5.1 (`project_recipes.py`):** detecta manifiestos reales (`Python/uv/pytest`, `TS/Node` con `pnpm`/`bun`/`yarn`/`npm`, `C#/.NET`, `PHP/Composer`, `Rust`, `Go`, `CMake`) y evita que pipelines en PowerShell 5.1 (`pytest | Select-Object`) oculten fallos de `exit_code`.
+  - **Desborde de logs largos (`.qwen4/tool_logs/`):** salidas extensas de `run_command` se guardan completas en disco (con poda automática) devolviendo inicio + fin + ruta exacta para inspección sin saturar el contexto.
   - **Compuerta de Auto-Verificación (*Verification Gate*) y Subagente Revisor Adversarial (`mode='review'`):** audita estrictamente los diffs del turno actual en contexto limpio cuando se activa **`Máx. calidad`**, mostrando la insignia de verificación al pie del turno.
-  - **`edit_file` tolerante a indentación**, firmas completas en `file_outline`, **Memoria Persistente por Proyecto** (`remember_fact` / `search_memory`), **Previsualización Visual Headless (`render_preview`)** y botón **`Sesión fresca`** (`/handoff`).
+  - **`edit_file` tolerante a indentación**, firmas completas en `file_outline`, **Previsualización Visual Headless (`render_preview`)**, detección dinámica de parámetros de sampling por modelo (`/props`) y botón **`Sesión fresca`** (`/handoff`).
 
 ### 3. Multimodalidad ampliada (PDFs, Capturas 4K, Video y Voz local)
 - **Visión sincronizada con el motor en vivo:** el backend y la UI consultan el estado real de visión (`/health` en Basalt y `/props` en `llama-server`). Si arrancas con visión apagada (`V:OFF`), el botón de adjuntos se deshabilita con aviso y se omite la hidratación de imágenes para evitar errores `400`.
@@ -65,32 +74,31 @@ Entorno de desarrollo agéntico multimodal **100 % local y sin coste por token**
 ### 4. Motores locales, rendimiento y optimizaciones de hardware
 El proyecto opera con **dos motores locales unificados** (**Basalt** como motor principal en RTX 50 / Blackwell y **`llama.cpp`** como respaldo compatible universal; se retiró el motor experimental ExLlamaV3/TabbyAPI tras consolidar el soporte nativo STQ en Basalt):
 
-- **Modelos destacados en Basalt (con perfiles independientes por modelo al alternar con `E`):**
-  1. **`Muse Glimmer 1.5 30B` (`STQ 3.00bpw-Attn3.50.basalt`, `13.86 GiB`) — Predeterminado recomendado:** 100 % residente en VRAM de 16 GB. Con el parche local de 1 línea en los anillos SWA (`F16 → I8` bajo `--kv nvfp4`, ver [docs/COMPILAR_BASALT_WINDOWS.md](docs/COMPILAR_BASALT_WINDOWS.md)), alcanza **`128K` de contexto con `DFlash 2` (`D:ON`) y `Visión` (`V:ON`) activos** (dejando `~1.08–1.39 GiB` libres), o hasta `256K–512K` con `D:OFF`.
+- **Modelos destacados en Basalt (unificados sobre `v0.12.0+` con perfiles independientes por modelo al alternar con `E`):**
+  1. **`Muse Glimmer 1.5 30B` (`STQ 3.00bpw-Attn3.50.basalt`, `13.86 GiB`) — Predeterminado recomendado:** 100 % residente en VRAM de 16 GB. Sobre **Basalt `v0.12.0+`** (`--kv-resident auto` + parche SWA `I8` en `kernels.hpp:58`, ver [docs/COMPILAR_BASALT_WINDOWS.md](docs/COMPILAR_BASALT_WINDOWS.md)), corre **`128K` en `INT8` (máxima fidelidad STQ)** por defecto o **`256K` en `NVFP4`** (tecla `K`), ambos 100 % en VRAM con `DFlash 2` (`D:ON`), `Visión` (`V:ON`) y `~1.4–1.5 GiB` libres. Soporta adaptadores LoRA `.gguf` opcionales (ej. `Muse-Glimmer-1.5-30B-Hermes-Agent-LoRA.gguf`, toggle con tecla **`F`**) sin penalización de velocidad ni VRAM.
   2. **`Qwen 4 35B-A3B` (`NVFP4.basalt`, `32.02 GiB`):** uso general ultra rápido (`131K` elástico, `INT8`, `--ple-io ram`, perfil de expertos persistente `--expert-profile-save` y `--pool-workers 10` en Ryzen 6C/12T).
   3. **`Mistral 5 Nano 95B-A7B` (`MXFP4.basalt`, `55.15 GiB`):** máxima inteligencia y razonamiento (`KLD 0.006`), con `--kv fp8`, MTP `--spec 4`, `--pool-workers 10` y cálculo automático de `--resident-budget-gib` según la RAM libre en Windows 11.
   4. **Autodetección de packs `.basalt` nuevos:** cualquier archivo `.basalt` adicional colocado en `C:\models\basalt\` aparece automáticamente en el submenú `[M] Más modelos y motores` y arranca sin flags exclusivos de `qwen4exp`.
-- **Enrutamiento inteligente de binario en [`scripts/start_basalt.ps1`](scripts/start_basalt.ps1):**
-  - Si coexisten en `C:\basalt\` el build parcheado `v0.10.1-dev-f4f4a07` y `v0.11.0`, `start_basalt.ps1` asigna automáticamente **`f4f4a07` a Muse** (para conservar `128K` con `D:ON + V:ON + K:FP4`) y **`v0.11.0` a Qwen 4 y Mistral 5** (con fallback automático al build más reciente si solo hay uno instalado).
+- **Caché KV persistente en SSD (`--conversation-cache-disk-mib 4096`) y Prefix Cache:**
+  - `start_basalt.ps1` habilita caché de conversaciones en RAM (`2048 MiB`) y en SSD (`4096 MiB`) para conservar sesiones largas tras `Liberar GPU` (`/v1/unload` + `/v1/load`) o reinicios, junto con `frozen_system_prefix` inmutable (~98–99 % acierto de caché) y compactación en 2 niveles.
 - **Offload reversible de apps de escritorio a la iGPU ([`scripts/set_igpu_apps.ps1`](scripts/set_igpu_apps.ps1)):**
   - Mueve navegador, WebView2, Teams, IDE y utilidades de escritorio a la GPU integrada (`GpuPreference=1;`) **sin tocar juegos ni el monitor principal en la RTX 5070 Ti** (`-DryRun` para inspeccionar, `-Revert` restaura desde `data/gpu_prefs_backup.json`). En pruebas reales recuperó **`+535 MiB` de VRAM libre** (`14,277 → 14,812 MiB`).
-- **Preservación de KV Prefix Cache y compactación en 2 niveles:**
-  - `context_note` inmutable en SQLite (~98–99 % acierto de caché), sincronización dinámica de `max_context`, poda ligera Nivel 1 (`> 2,200` chars) y resumen compacto de diffs grandes.
 
 #### Referencia real medida en `RTX 5070 Ti 16 GB + Ryzen 5 9600X (6C/12T) + 64 GB DDR5 + Windows 11` (`--seed 42`)
 
 | Motor / Modelo | Config óptima verificada | `pp16384` | `tg conv` | `tg struct` | `tg prose` | Contexto práctico |
 |---|---|---:|---:|---:|---:|---|
-| **Basalt `v0.11.0` · Qwen 4 35B-A3B** (`NVFP4`) | `INT8`, `spec=8` (default), `pool=10`, `ple-io=ram` | `18,048–19,102 tok/s` | `314–322 tok/s` | **`771 tok/s`** | **`288 tok/s`** | `131K` (`0 %` spill SSD) |
-| **Basalt `f4f4a07` · Muse Glimmer 1.5** (`STQ 3.00bpw`) | `NVFP4` (SWA `I8`), `spec=16`, `V:ON`, `res=64` | `2,583–2,620 tok/s` | `170–173 tok/s` | **`594–605 tok/s`** | `116–119 tok/s` | **`128K`** (`D:ON+V:ON`) · `512K` (`D:OFF`) |
-| **Basalt `f4f4a07`/`v0.11.0` · Mistral 5 Nano** (`MXFP4`) | `FP8`, `spec=4` (MTP), `pool=10`, `budget` auto | `2,706 tok/s` | `54 tok/s` | `164 tok/s` | `66 tok/s` | `64K` *(mejor con `V:OFF`, `−3.1 GiB` RAM)* |
+| **Basalt `v0.12.1-dev` · Muse Glimmer 1.5** (`STQ 3.00bpw`) | `INT8` (o `NVFP4` 256K), `spec=16`, `V:ON`, `--kv-resident auto` | **`3,375 tok/s`** | `178 tok/s` | **`771 tok/s`** | `120 tok/s` | **`128K` `INT8` / `256K` `NVFP4`** (100 % VRAM) |
+| **Basalt `v0.12.1-dev` · Muse 1.5 + `Hermes-Agent-LoRA`** | Mismo perfil + `--adapter ...LoRA.gguf` (tecla `F`) | **`3,666 tok/s`** | **`195 tok/s`** | **`851 tok/s`** | **`134 tok/s`** | **`128K` `INT8`** (`1,550 MiB` VRAM libres) |
+| **Basalt `v0.11+` · Qwen 4 35B-A3B** (`NVFP4`) | `INT8`, `spec=8` (default), `pool=10`, `ple-io=ram` | `18,048–19,102 tok/s` | `314–322 tok/s` | **`771 tok/s`** | **`288 tok/s`** | `131K` (`0 %` spill SSD) |
+| **Basalt `v0.11+` · Mistral 5 Nano** (`MXFP4`) | `FP8`, `spec=4` (MTP), `pool=10`, `budget` auto | `2,706 tok/s` | `54 tok/s` | `164 tok/s` | `66 tok/s` | `64K` *(mejor con `V:OFF`, `−3.1 GiB` RAM)* |
 | **`llama.cpp` · Qwen 4 35B-A3B** (`UD-Q6_K_XL`, respaldo) | `q8_0`, `t=6`, `ncmoe=27` (o `25` Solo Código) | `871–925 tok/s` | `45–50.7 tok/s` | — | — | `64K` (`100 %` exactitud `edit_file`) |
 
-> Detalle completo de todas las pruebas A/B (incluyendo por qué `--spec 32` en Qwen 4 no conviene en 16 GB y el límite de `pagefile.sys` en Windows con Mistral 5) en [benchmarks/BASALT_RESULTADOS.md](benchmarks/BASALT_RESULTADOS.md).
+> Detalle completo de todas las pruebas A/B (incluyendo `v0.12.0+` y `Hermes-Agent-LoRA`) en [benchmarks/BASALT_RESULTADOS.md](benchmarks/BASALT_RESULTADOS.md).
 
-### 5. Control de GPU, Broker local y Auto-Yield opcional (`gpu_yield.py` + `broker/`)
-- **Control manual en 1 clic (activo siempre):** botón **`Liberar GPU` / `Cargar LLM`** en la barra superior (`/api/gpu/yield/status|release|restore`) para ceder VRAM/RAM antes de correr ComfyUI, PyTorch, Diffusers o juegos, usando `POST /v1/unload` + `POST /v1/load` en Basalt o reinicio limpio en `llama-server`.
-- **Auto-Yield automático (desactivado por defecto):** `auto_yield_gpu: false` por defecto en `config.py` para evitar falsos positivos que detengan y recarguen el modelo en comandos normales. Si necesitas que el agente descargue el LLM automáticamente al ejecutar scripts GPU (`needs_gpu=true` o detección estática), puedes activarlo en **Configuración**.
+### 5. Control de GPU, Broker local y Auto-Yield (0 % falsos positivos) (`gpu_yield.py` + `broker/`)
+- **Control manual en 1 clic (activo siempre):** botón **`Liberar GPU` / `Cargar LLM`** en la barra superior (`/api/gpu/yield/status|release|restore`) para ceder VRAM/RAM antes de correr ComfyUI, PyTorch, Diffusers o juegos, usando `POST /v1/unload` + `POST /v1/load` en Basalt (conservando el KV Cache en SSD) o reinicio limpio en `llama-server`.
+- **Auto-Yield automático (0 % falsos positivos, opcional en Configuración):** rediseñado sin heurísticas por nombre de script — solo descarga la GPU ante un **error real de CUDA OOM** (reintentando el comando automáticamente) o cuando detecta **trabajos activos en la cola de ComfyUI** (`http://127.0.0.1:8188/queue`). Usa **Restauración Perezosa (*Lazy Restore*)** (solo recarga el LLM al volver a chatear, liberando primero ComfyUI con `POST /free`) para evitar ciclos innecesarios de carga/descarga.
 - **Broker local (`127.0.0.1:8095`):** microservicio atómico (`POST /gpu/yield` y `POST /gpu/restore`) para coordinar la GPU con proyectos externos (ver [broker/README.md](broker/README.md)).
 
 ### 6. Radar automático de actualizaciones y nuevos modelos (`updates_radar.py`)
@@ -140,19 +148,20 @@ Instala `ripgrep`, `llama.cpp` CUDA en `C:\tools\llama.cpp` y descarga el modelo
 Haz doble clic en [Lanzar_Qwen4_Local.bat](Lanzar_Qwen4_Local.bat) para abrir el **Panel de Supervisión** unificado (`LLM`, `Backend`, `Frontend` y `Broker` en una sola ventana con pestañas `1/2/3/4`):
 
 - **Portada limpia con badges de motor (`[Basalt]` / `[llama.cpp]`):**
-  - **`[1] Muse Glimmer 1.5 [Basalt]`** *(Recomendado · `Enter` en RTX 50)* — Código, 100 % en VRAM (`128K, NVFP4`).
+  - **`[1] Muse Glimmer 1.5 [Basalt]`** *(Recomendado · `Enter` en RTX 50)* — Código, 100 % en VRAM (`128K INT8` / `256K NVFP4`).
   - **`[2] Qwen 4 (35B-A3B) [Basalt]`** — Uso general ultra rápido (`131K, INT8`).
   - **`[3] Mistral 5 Nano (95B) [Basalt]`** — Razonamiento profundo (`64K, FP8`).
   - **`[M] Más modelos y motores`:** muestra `Qwen 4 (GGUF) [llama.cpp]` y **detecta automáticamente cualquier `.basalt` nuevo** en `C:\models\basalt\`, con navegación por flechas `↑/↓`, paginado `PgUp/PgDn` y filtro de motor con `Tab`.
-  - **`[C] Conectar a otra PC`** *(Cliente remoto)* y **`[O] Opciones avanzadas`** (ayuda interactiva de `V`, `D`, `K`, `L`, que también funcionan como atajos directos en portada).
+  - **`[C] Conectar a otra PC`** *(Cliente remoto)* y **`[O] Opciones avanzadas`** (ayuda interactiva de `V`, `D`, `K`, `F`, `L`, que también funcionan como atajos directos en portada).
 - **Arranque directo por argumento:**
   - `Lanzar_Qwen4_Local.bat Muse [LAN]` · `Qwen4 [LAN]` *(o `Basalt`)* · `Mistral [LAN]` · `Llama [LAN]` · `Remoto [-Reconfigure]` · `Legacy`.
   - Para laptops sin GPU sigue disponible [Lanzar_Cliente_Remoto.bat](Lanzar_Cliente_Remoto.bat).
 - **Teclas en vivo dentro del Panel:**
   - **`E`**: alterna entre los motores/modelos locales instalados conservando el perfil óptimo de cada uno.
   - **`V`**: alterna visión ON/OFF al vuelo (muestra estado real de `/health` y aviso `auto-OFF` si hubo recorte por VRAM).
-  - **`D`**: alterna el drafter especulativo (`DFlash 2` / `MTP`, `--spec 0` libera `1.74 GiB` en Muse para llegar a `256K–512K`).
-  - **`K`**: alterna formato de caché KV (`NVFP4 ↔ INT8` en Muse/Qwen; `FP8 ↔ INT8` en Mistral 5).
+  - **`D`**: alterna el drafter especulativo (`DFlash 2` / `MTP`, `--spec 0` libera `1.74 GiB` en Muse para llegar a `256K–393K`).
+  - **`K`**: alterna formato de caché KV (`INT8 128K ↔ NVFP4 256K` en Muse/Qwen; `FP8 ↔ INT8` en Mistral 5).
+  - **`F`**: activa/desactiva adaptador LoRA `.gguf` detectado en `C:\models\basalt\adapters\` (ej. `Hermes-Agent-LoRA` en Muse, apagado por defecto).
   - **`L`**: activa/desactiva el modo Servidor LAN (`0.0.0.0:8080` + API Key).
 - El navegador se abre automáticamente en **`http://127.0.0.1:5173`** en cuanto el frontend está listo.
 
