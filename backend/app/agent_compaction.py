@@ -258,6 +258,7 @@ class CompactionMixin:
         emit_event: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
     ) -> dict[str, Any]:
         """Ejecuta compactacion manual dirigida (/compact [foco]) y refresca el frozen_system_prefix."""
+        await self.cancel_background_reviews(mark_owed=True)
         session = self.storage.get_session(session_id)
         if not session:
             raise KeyError(f"Sesion no encontrada: {session_id}")
@@ -302,7 +303,10 @@ class CompactionMixin:
             and updated.get("compacted_summary") != session.get("compacted_summary")
         )
         if compacted:
-            fresh_prefix = build_system_prefix(project_root)
+            fresh_prefix = build_system_prefix(
+                project_root,
+                global_skills_dir=self.settings.db_path.parent / "skills",
+            )
             self.storage.update_session_settings(session_id, frozen_system_prefix=fresh_prefix)
             updated = self.storage.get_session(session_id) or updated
 
@@ -482,6 +486,7 @@ class CompactionMixin:
         clean_q = (question or "").strip()
         if not clean_q:
             raise ValueError("La pregunta no puede estar vacia.")
+        await self.cancel_background_reviews(mark_owed=True)
         session = self.storage.get_session(session_id)
         if not session:
             raise KeyError(f"Sesion no encontrada: {session_id}")

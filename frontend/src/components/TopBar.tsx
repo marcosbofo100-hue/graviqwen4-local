@@ -1,5 +1,5 @@
 import { memo } from 'react';
-import { Cpu, FolderOpen, GitBranch, Power, Settings, Sparkles } from 'lucide-react';
+import { Brain, Cpu, FolderOpen, GitBranch, Power, Settings, Sparkles } from 'lucide-react';
 import type { Project, Telemetry } from '../types';
 
 interface TopBarProps {
@@ -15,6 +15,7 @@ interface TopBarProps {
   onToggleChat: () => void;
   pendingCount: number;
   onOpenApprovals: () => void;
+  onOpenMemory?: () => void;
   onOpenSettings: () => void;
   telemetry: Telemetry | null;
   gpuYieldBusy?: boolean;
@@ -76,6 +77,7 @@ export const TopBar = memo(function TopBar({
   onToggleChat,
   pendingCount,
   onOpenApprovals,
+  onOpenMemory,
   onOpenSettings,
   telemetry,
   gpuYieldBusy = false,
@@ -303,6 +305,18 @@ export const TopBar = memo(function TopBar({
           </button>
 
           <span className="top-divider" aria-hidden="true" />
+
+          {onOpenMemory && (
+            <button
+              type="button"
+              className="top-icon-btn"
+              onClick={onOpenMemory}
+              title="Memoria persistente (Perfil global y del proyecto)"
+              aria-label="Abrir memoria persistente"
+            >
+              <Brain size={15} />
+            </button>
+          )}
 
           <button
             type="button"

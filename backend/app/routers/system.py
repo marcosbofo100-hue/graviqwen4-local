@@ -17,6 +17,7 @@ from fastapi.responses import Response
 
 from ..config import load_llama_profile, load_ui_settings, save_ui_settings
 from ..diagnostics import build_diagnostics_zip_bytes
+from ..memory_guard import detect_memory_threat, normalize_memory_category, sanitize_memory_text
 from ..model_manager import (
     CURATED_HF_CATALOG,
     discover_basalt_packs,
@@ -25,12 +26,25 @@ from ..model_manager import (
     search_hf_models,
 )
 from ..models import (
+    MemoryUndoIn,
+    MemoryUpsertIn,
     ModelActivateIn,
     ModelDeleteIn,
     ModelInspectIn,
     ModelInstallIn,
     PickFolderIn,
+    SkillLockIn,
+    SkillUpsertIn,
     UiSettingsIn,
+)
+from ..skill_manager import (
+    delete_skill,
+    list_skills,
+    restore_archived_skill,
+    run_skill_curator,
+    set_skill_lock,
+    undo_skill_change,
+    upsert_skill,
 )
 from ..basalt_updater import BasaltUpdater
 from ..telemetry import collect_telemetry
@@ -550,3 +564,226 @@ def register(app: FastAPI, st: AppState) -> None:
         pruned = storage.prune_orphan_attachments(cfg.uploads_dir, min_age_seconds=600)
         storage.maintain(run_vacuum=vacuum)
         return {"ok": True, **pruned, "vacuumed": vacuum}
+
+    # --- Memoria persistente dual (Global de Usuario + Proyecto) y Deshacer ---
+    @app.get("/api/memories/user")
+    def list_user_memories_api(q: str | None = None, limit: int = 40) -> dict[str, Any]:
+        items = storage.list_user_memories(query=q, limit=limit)
+        return {"memories": items}
+
+    @app.post("/api/memories/user")
+    def upsert_user_memory_api(body: MemoryUpsertIn) -> dict[str, Any]:
+        threat = detect_memory_threat(body.title) or detect_memory_threat(body.content)
+        if threat:
+            raise HTTPException(status_code=400, detail=f"Memoria rechazada por seguridad: {threat}")
+        title, _ = sanitize_memory_text(body.title)
+        content, _ = sanitize_memory_text(body.content)
+        if not title or not content:
+            raise HTTPException(status_code=400, detail="Titulo y contenido son obligatorios")
+        cat = normalize_memory_category(body.category, scope="user")
+        saved = storage.upsert_user_memory(title=title, content=content, category=cat, auto_learned=False)
+        return {"ok": True, "memory": saved}
+
+    @app.delete("/api/memories/user/{memory_id}")
+    def delete_user_memory_api(memory_id: str) -> dict[str, Any]:
+        deleted = storage.delete_user_memory(memory_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Memoria de usuario no encontrada")
+        return {"ok": True, "deleted": True, "id": memory_id}
+
+    @app.get("/api/projects/{project_id}/memories")
+    def list_project_memories_api(project_id: str, q: str | None = None, limit: int = 50) -> dict[str, Any]:
+        if not storage.get_project(project_id):
+            raise HTTPException(status_code=404, detail="Proyecto no encontrado")
+        items = storage.list_project_memories(project_id, query=q, limit=limit)
+        return {"memories": items}
+
+    @app.post("/api/projects/{project_id}/memories")
+    def upsert_project_memory_api(project_id: str, body: MemoryUpsertIn) -> dict[str, Any]:
+        if not storage.get_project(project_id):
+            raise HTTPException(status_code=404, detail="Proyecto no encontrado")
+        threat = detect_memory_threat(body.title) or detect_memory_threat(body.content)
+        if threat:
+            raise HTTPException(status_code=400, detail=f"Memoria rechazada por seguridad: {threat}")
+        title, _ = sanitize_memory_text(body.title)
+        content, _ = sanitize_memory_text(body.content)
+        if not title or not content:
+            raise HTTPException(status_code=400, detail="Titulo y contenido son obligatorios")
+        cat = normalize_memory_category(body.category, scope="project")
+        saved = storage.upsert_project_memory(
+            project_id,
+            title=title,
+            content=content,
+            category=cat,
+            verified=True,
+            auto_learned=False,
+        )
+        return {"ok": True, "memory": saved}
+
+    @app.delete("/api/projects/{project_id}/memories/{memory_id}")
+    def delete_project_memory_api(project_id: str, memory_id: str) -> dict[str, Any]:
+        if not storage.get_project(project_id):
+            raise HTTPException(status_code=404, detail="Proyecto no encontrado")
+        deleted = storage.delete_project_memory(project_id, memory_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Memoria del proyecto no encontrada")
+        return {"ok": True, "deleted": True, "id": memory_id}
+
+    @app.post("/api/memories/undo")
+    def undo_memory_change_api(body: MemoryUndoIn) -> dict[str, Any]:
+        """Revierte un guardado automatico (memoria o skill): borra si fue creado o restaura el valor previo."""
+        if body.kind == "skill":
+            global_skills_dir = cfg.db_path.parent / "skills"
+            proj_root: Path | None = None
+            if body.scope == "project":
+                if not body.project_id:
+                    raise HTTPException(status_code=400, detail="project_id es obligatorio para revertir skill de proyecto")
+                proj = storage.get_project(body.project_id)
+                if not proj:
+                    raise HTTPException(status_code=404, detail="Proyecto no encontrado")
+                proj_root = Path(proj["root_path"]).resolve()
+            skill_name = (body.name or body.id.split(":", 1)[-1]).strip()
+            try:
+                return undo_skill_change(
+                    scope="project" if body.scope == "project" else "global",
+                    name=skill_name,
+                    action=body.action,
+                    previous_content=body.previous_content,
+                    global_skills_dir=global_skills_dir,
+                    project_root=proj_root,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        if body.scope == "user":
+            if body.action == "updated" and isinstance(body.previous, dict):
+                prev_title = str(body.previous.get("title") or "").strip()
+                prev_content = str(body.previous.get("content") or "").strip()
+                prev_cat = normalize_memory_category(body.previous.get("category"), scope="user")
+                if prev_title and prev_content:
+                    restored = storage.upsert_user_memory(
+                        title=prev_title,
+                        content=prev_content,
+                        category=prev_cat,
+                        auto_learned=bool(body.previous.get("auto_learned", False)),
+                    )
+                    return {"ok": True, "reverted": "restored", "memory": restored}
+            deleted = storage.delete_user_memory(body.id)
+            return {"ok": True, "reverted": "deleted" if deleted else "already_absent", "id": body.id}
+
+        if not body.project_id:
+            raise HTTPException(status_code=400, detail="project_id es obligatorio para revertir memoria de proyecto")
+        if body.action == "updated" and isinstance(body.previous, dict):
+            prev_title = str(body.previous.get("title") or "").strip()
+            prev_content = str(body.previous.get("content") or "").strip()
+            prev_cat = normalize_memory_category(body.previous.get("category"), scope="project")
+            if prev_title and prev_content:
+                restored = storage.upsert_project_memory(
+                    body.project_id,
+                    title=prev_title,
+                    content=prev_content,
+                    category=prev_cat,
+                    verified=True,
+                    auto_learned=bool(body.previous.get("auto_learned", False)),
+                )
+                return {"ok": True, "reverted": "restored", "memory": restored}
+        deleted = storage.delete_project_memory(body.project_id, body.id)
+        return {"ok": True, "reverted": "deleted" if deleted else "already_absent", "id": body.id}
+
+    # --- Skills auto-evolutivos (Global + Proyecto) y Curador ---
+    def _resolve_optional_project_root(project_id: str | None) -> Path | None:
+        if not project_id:
+            return None
+        proj = storage.get_project(project_id)
+        if not proj:
+            raise HTTPException(status_code=404, detail="Proyecto no encontrado")
+        if proj.get("is_scratch"):
+            return None
+        return Path(proj["root_path"]).resolve()
+
+    @app.get("/api/skills")
+    def list_skills_api(project_id: str | None = None, include_archived: bool = True) -> dict[str, Any]:
+        proj_root = _resolve_optional_project_root(project_id)
+        items = list_skills(
+            global_skills_dir=cfg.db_path.parent / "skills",
+            project_root=proj_root,
+            scope="all",
+            include_archived=include_archived,
+            include_body=True,
+        )
+        return {"skills": items}
+
+    @app.post("/api/skills")
+    def upsert_skill_api(body: SkillUpsertIn) -> dict[str, Any]:
+        proj_root = _resolve_optional_project_root(body.project_id) if body.scope == "project" else None
+        if body.scope == "project" and proj_root is None:
+            raise HTTPException(status_code=400, detail="project_id valido es obligatorio para skills de proyecto")
+        res, _undo = upsert_skill(
+            scope=body.scope,
+            name=body.name,
+            description=body.description,
+            body=body.body,
+            global_skills_dir=cfg.db_path.parent / "skills",
+            project_root=proj_root,
+            project_id=body.project_id,
+            auto_learned=False,
+            respect_lock=False,
+        )
+        if not res.get("ok"):
+            raise HTTPException(status_code=400, detail=str(res.get("error") or "No se pudo guardar el skill"))
+        return res
+
+    @app.post("/api/skills/{scope}/{name}/lock")
+    def lock_skill_api(scope: str, name: str, body: SkillLockIn) -> dict[str, Any]:
+        proj_root = _resolve_optional_project_root(body.project_id) if scope == "project" else None
+        try:
+            return set_skill_lock(
+                scope=scope,
+                name=name,
+                locked=body.locked,
+                global_skills_dir=cfg.db_path.parent / "skills",
+                project_root=proj_root,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/skills/{scope}/{name}/restore")
+    def restore_skill_api(scope: str, name: str, project_id: str | None = None) -> dict[str, Any]:
+        proj_root = _resolve_optional_project_root(project_id) if scope == "project" else None
+        try:
+            return restore_archived_skill(
+                scope=scope,
+                name=name,
+                global_skills_dir=cfg.db_path.parent / "skills",
+                project_root=proj_root,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/skills/{scope}/{name}")
+    def delete_skill_api(scope: str, name: str, project_id: str | None = None) -> dict[str, Any]:
+        proj_root = _resolve_optional_project_root(project_id) if scope == "project" else None
+        try:
+            removed = delete_skill(
+                scope=scope,
+                name=name,
+                global_skills_dir=cfg.db_path.parent / "skills",
+                project_root=proj_root,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not removed:
+            raise HTTPException(status_code=404, detail="Skill no encontrado")
+        return {"ok": True, "deleted": True, "scope": scope, "name": name}
+
+    @app.post("/api/skills/curate")
+    def curate_skills_api(project_id: str | None = None) -> dict[str, Any]:
+        proj_root = _resolve_optional_project_root(project_id)
+        return run_skill_curator(
+            global_skills_dir=cfg.db_path.parent / "skills",
+            project_root=proj_root,
+        )

@@ -279,11 +279,13 @@ export function SettingsModal({
     matchesQuery('comandos', 'seguridad', 'terminal', 'powershell', 'aprobacion', 'estricto', 'inteligente', 'turbo');
   const showAutoYield = (isSearching || activeTab === 'agent') &&
     matchesQuery('gpu', 'yield', 'descargar', 'vram', 'comfyui', 'pytorch', 'auto-yield');
+  const showAutoLearn = (isSearching || activeTab === 'agent') &&
+    matchesQuery('memoria', 'skills', 'habilidades', 'aprender', 'aprendizaje', 'automatico', 'hermes', 'perfil', 'global', 'recuerdos');
   const showPrefixes = (isSearching || activeTab === 'agent') &&
     matchesQuery('prefijos', 'permitidos', 'comandos', 'permanente', 'seguridad', 'lista');
   const showAgentSection =
     showQuality || showMode || showEffort || showDiffPolicy ||
-    showCommandPolicy || showAutoYield || showPrefixes;
+    showCommandPolicy || showAutoYield || showAutoLearn || showPrefixes;
 
   const showDiagnostics = (isSearching || activeTab === 'system') &&
     matchesQuery('diagnostico', 'zip', 'exportar', 'logs', 'soporte', 'telemetria', 'sanitizado');
@@ -724,7 +726,7 @@ export function SettingsModal({
                   </div>
                 )}
 
-                {(showMode || showEffort || showDiffPolicy || showCommandPolicy || showAutoYield || showPrefixes) && (
+                {(showMode || showEffort || showDiffPolicy || showCommandPolicy || showAutoYield || showAutoLearn || showPrefixes) && (
                   <div className="settings-rows">
                     {showMode && (
                       <div className="settings-row">
@@ -836,6 +838,24 @@ export function SettingsModal({
                           checked={Boolean(settings.auto_yield_gpu)}
                           onChange={(next) => void applyUpdate({ auto_yield_gpu: next })}
                           label="Auto-Yield automático de GPU (0% falsos positivos)"
+                        />
+                      </div>
+                    )}
+
+                    {showAutoLearn && (
+                      <div className="settings-row">
+                        <div className="settings-row-info">
+                          <div className="settings-row-label">Aprendizaje automático (Memoria y Skills)</div>
+                          <div className="settings-row-desc">
+                            Al terminar turnos relevantes o cuando expresas una preferencia, guarda
+                            recuerdos verificados (perfil global o del proyecto) y mejora skills
+                            reutilizables en segundo plano sin romper el KV cache, con aviso + botón Deshacer.
+                          </div>
+                        </div>
+                        <SettingSwitch
+                          checked={settings.auto_learn_memory !== false}
+                          onChange={(next) => void applyUpdate({ auto_learn_memory: next })}
+                          label="Aprendizaje automático de memoria"
                         />
                       </div>
                     )}

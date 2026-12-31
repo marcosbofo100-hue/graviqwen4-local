@@ -23,6 +23,7 @@ from .config import PROFILE_PATH, Settings, load_ui_settings
 from .gpu_yield import GpuYieldManager
 from .llm_client import LlamaClient
 from .model_manager import ModelManager
+from .skill_manager import run_skill_curator
 from .speech import SpeechTranscriber
 from .storage import Storage
 from .ws_hub import WebSocketHub
@@ -79,9 +80,17 @@ def create_app(
                 is_enabled=lambda: bool(load_ui_settings(cfg.ui_settings_path).get("auto_yield_gpu", False)),
                 is_llm_busy=orchestrator.has_active_runs,
             )
+        if not os.environ.get("PYTEST_CURRENT_TEST"):
+            asyncio.create_task(
+                asyncio.to_thread(
+                    run_skill_curator,
+                    global_skills_dir=cfg.db_path.parent / "skills",
+                )
+            )
         try:
             yield
         finally:
+            await orchestrator.cancel_background_reviews(mark_owed=False)
             await gpu_yield.stop_comfyui_monitor()
             if preload_task is not None and not preload_task.done():
                 preload_task.cancel()

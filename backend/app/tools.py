@@ -22,7 +22,20 @@ from .command_guard import (
     should_auto_approve,
 )
 from .config import resolve_rg_binary
+from .memory_guard import (
+    detect_memory_threat,
+    normalize_memory_category,
+    normalize_memory_scope,
+    sanitize_memory_text,
+)
 from .multimodal import process_image_frames
+from .skill_manager import (
+    list_skills,
+    normalize_skill_scope,
+    patch_skill,
+    upsert_skill,
+    view_skill,
+)
 from .storage import Storage
 from .tools_diff import (
     MAX_TOOL_OUTPUT_CHARS,
@@ -43,7 +56,7 @@ from .tools_diff import (
     revert_diff_on_disk,
 )
 from .gpu_yield import GpuYieldManager, detect_cuda_oom_in_output
-from .tools_exec import BACKEND_VENV_DIR, _clean_child_env, execute_powershell_command
+from .tools_exec import BACKEND_VENV_DIR, _clean_child_env, execute_powershell_command, spill_large_output
 from .tools_preview import render_preview_sync
 from .tools_prompts import assistant_message_asked_question, detect_consultative_question
 from .workspace import IGNORED_DIRS, WorkspaceSecurityError, resolve_safe_path
@@ -340,13 +353,14 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "remember_fact",
-            "description": "Guarda un hecho verificado en la memoria persistente del proyecto (comandos, convenciones, causas raiz o preferencias).",
+            "description": "Guarda hecho verificado en memoria persistente (scope='project' o 'user' global).",
             "parameters": {
                 "type": "object",
                 "properties": {
+                    "scope": {"type": "string", "enum": ["project", "user"]},
                     "category": {"type": "string", "enum": ["command", "convention", "pitfall", "architecture", "preference"]},
-                    "title": {"type": "string", "description": "Titulo corto unico."},
-                    "content": {"type": "string", "description": "Detalle tecnico exacto y verificado."},
+                    "title": {"type": "string"},
+                    "content": {"type": "string"},
                 },
                 "required": ["title", "content"],
             },
@@ -356,13 +370,53 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "search_memory",
-            "description": "Busca hechos verificados guardados en la memoria persistente del proyecto.",
+            "description": "Busca hechos verificados en memoria persistente (proyecto y perfil global).",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "description": "Palabras clave opcionales."},
+                    "scope": {"type": "string", "enum": ["all", "project", "user"]},
+                    "query": {"type": "string"},
                     "category": {"type": "string", "enum": ["command", "convention", "pitfall", "architecture", "preference"]},
-                    "limit": {"type": "integer", "description": "Maximo de resultados (1-25, defecto 10)."},
+                    "limit": {"type": "integer"},
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "skill_manage",
+            "description": "Lista, lee, crea o parchea skills SKILL.md (scope='global'|'project').",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["list", "view", "create", "patch", "edit"]},
+                    "scope": {"type": "string", "enum": ["global", "project"]},
+                    "name": {"type": "string"},
+                    "description": {"type": "string"},
+                    "body": {"type": "string"},
+                    "old_string": {"type": "string"},
+                    "new_string": {"type": "string"},
+                },
+                "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_sessions",
+            "description": "Busca chats pasados por FTS5 (query) o lee ventana alrededor de un mensaje (session_id).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "scope": {"type": "string", "enum": ["project", "all"]},
+                    "session_id": {"type": "string"},
+                    "around_message_id": {"type": "string"},
+                    "window": {"type": "integer"},
+                    "limit": {"type": "integer"},
                 },
                 "required": [],
             },
@@ -426,7 +480,7 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
     },
 ]
 
-READONLY_TOOL_NAMES = {"list_dir", "find_files", "grep_search", "read_file", "file_outline", "inspect_image", "render_preview", "present_preview", "save_artifact", "update_steps", "ask_question", "search_memory", "remember_fact"}
+READONLY_TOOL_NAMES = {"list_dir", "find_files", "grep_search", "read_file", "file_outline", "inspect_image", "render_preview", "present_preview", "save_artifact", "update_steps", "ask_question", "search_memory", "remember_fact", "skill_manage", "search_sessions"}
 PLAN_TOOLS_SCHEMA = [t for t in TOOLS_SCHEMA if t["function"]["name"] in READONLY_TOOL_NAMES]
 SUBAGENT_REVIEW_TOOLS_SCHEMA = [
     t
@@ -503,6 +557,8 @@ class ToolExecutor:
         gpu_yield: GpuYieldManager | None = None,
         auto_yield_gpu: bool = False,
         cancel_event: threading.Event | None = None,
+        global_skills_dir: Path | None = None,
+        is_scratch: bool = False,
     ) -> None:
         self.project_id = project_id
         self.project_root = project_root.resolve()
@@ -521,6 +577,8 @@ class ToolExecutor:
         self.gpu_yield = gpu_yield
         self.auto_yield_gpu = bool(auto_yield_gpu)
         self.cancel_event = cancel_event
+        self.global_skills_dir = global_skills_dir or (storage.db_path.parent / "skills")
+        self.is_scratch = bool(is_scratch)
         self._prior_done_step_titles = {
             str(t).strip().lower() for t in (prior_done_step_titles or set()) if str(t).strip()
         }
@@ -553,6 +611,8 @@ class ToolExecutor:
             "run_subagent": self._run_subagent,
             "remember_fact": self._remember_fact,
             "search_memory": self._search_memory,
+            "search_sessions": self._search_sessions,
+            "skill_manage": self._skill_manage,
             "render_preview": self._render_preview,
             "present_preview": self._present_preview,
         }
@@ -1311,15 +1371,33 @@ class ToolExecutor:
         )
         await self.emit_event({"type": "command_finished", "approval": updated})
         summary = str(args.get("summary") or "").strip()
+        stdout_text, stdout_log = await asyncio.to_thread(
+            spill_large_output,
+            self.project_root,
+            stdout,
+            stream="stdout",
+            max_inline_chars=8000,
+        )
+        stderr_text, stderr_log = await asyncio.to_thread(
+            spill_large_output,
+            self.project_root,
+            stderr,
+            stream="stderr",
+            max_inline_chars=4000,
+        )
         result: dict[str, Any] = {
             "ok": exit_code == 0,
             "exit_code": exit_code,
             "command": command,
             **({"cancelled": True} if cmd_cancelled else {}),
             **({"summary": summary} if summary else {}),
-            "stdout": _truncate(stdout),
-            "stderr": _truncate(stderr, 4000),
+            "stdout": stdout_text,
+            "stderr": stderr_text,
         }
+        if stdout_log:
+            result["stdout_log_file"] = stdout_log
+        if stderr_log:
+            result["stderr_log_file"] = stderr_log
         if gpu_yield_note:
             result["gpu_yield"] = gpu_yield_note
         if not gpu_yielded and exit_code != 0 and detect_cuda_oom_in_output(stdout, stderr):
@@ -1537,52 +1615,217 @@ class ToolExecutor:
         }
 
     async def _remember_fact(self, args: dict[str, Any]) -> dict[str, Any]:
-        title = str(args.get("title") or "").strip()
-        content = str(args.get("content") or "").strip()
-        category = str(args.get("category") or "convention").strip().lower()
-        if not title or not content:
+        scope = normalize_memory_scope(args.get("scope"), default="project")
+        raw_title = str(args.get("title") or "").strip()
+        raw_content = str(args.get("content") or "").strip()
+        category = normalize_memory_category(args.get("category"), scope=scope)
+        if not raw_title or not raw_content:
             return {"ok": False, "error": "'title' y 'content' son obligatorios para guardar un hecho verificado."}
-        saved = self.storage.upsert_project_memory(
-            self.project_id,
-            title=title,
-            content=content,
-            category=category,
-            source_session_id=self.session_id,
-            verified=True,
-        )
-        return {
+
+        threat = detect_memory_threat(raw_title) or detect_memory_threat(raw_content)
+        if threat:
+            return {"ok": False, "error": f"Memoria rechazada por seguridad: {threat}."}
+
+        title, title_redacted = sanitize_memory_text(raw_title)
+        content, content_redacted = sanitize_memory_text(raw_content)
+        if not title or not content:
+            return {"ok": False, "error": "El contenido quedo vacio tras sanitizar."}
+
+        if scope == "user":
+            saved = self.storage.upsert_user_memory(
+                title=title,
+                content=content,
+                category=category,
+                source_session_id=self.session_id,
+                auto_learned=False,
+            )
+        else:
+            saved = self.storage.upsert_project_memory(
+                self.project_id,
+                title=title,
+                content=content,
+                category=category,
+                source_session_id=self.session_id,
+                verified=True,
+                auto_learned=False,
+            )
+        res: dict[str, Any] = {
             "ok": True,
+            "scope": scope,
             "memory_id": saved["id"],
             "category": saved["category"],
             "title": saved["title"],
         }
+        redacted = sorted(set(title_redacted + content_redacted))
+        if redacted:
+            res["secrets_redacted"] = redacted
+        return res
 
     async def _search_memory(self, args: dict[str, Any]) -> dict[str, Any]:
+        raw_scope = str(args.get("scope") or "all").strip().lower()
+        scope = raw_scope if raw_scope in ("all", "project", "user") else "all"
         query = str(args.get("query") or "").strip() or None
         category = str(args.get("category") or "").strip() or None
         try:
             limit = max(1, min(25, int(args.get("limit") or 10)))
         except (TypeError, ValueError):
             limit = 10
-        items = self.storage.list_project_memories(
-            self.project_id,
-            query=query,
-            category=category,
+
+        combined: list[dict[str, Any]] = []
+        if scope in ("all", "user"):
+            for m in self.storage.list_user_memories(query=query, category=category, limit=limit):
+                combined.append(
+                    {
+                        "id": m["id"],
+                        "scope": "user",
+                        "category": m["category"],
+                        "title": m["title"],
+                        "content": m["content"],
+                        "updated_at": m["updated_at"],
+                    }
+                )
+        if scope in ("all", "project"):
+            for m in self.storage.list_project_memories(
+                self.project_id,
+                query=query,
+                category=category,
+                limit=limit,
+            ):
+                combined.append(
+                    {
+                        "id": m["id"],
+                        "scope": "project",
+                        "category": m["category"],
+                        "title": m["title"],
+                        "content": m["content"],
+                        "updated_at": m["updated_at"],
+                    }
+                )
+        combined.sort(key=lambda item: str(item.get("updated_at") or ""), reverse=True)
+        combined = combined[:limit]
+        return {
+            "ok": True,
+            "scope": scope,
+            "count": len(combined),
+            "memories": combined,
+        }
+
+    async def _skill_manage(self, args: dict[str, Any]) -> dict[str, Any]:
+        action = str(args.get("action") or "").strip().lower()
+        proj_root = None if self.is_scratch else self.project_root
+        if action == "list":
+            raw_scope = str(args.get("scope") or "all").strip().lower()
+            sc = raw_scope if raw_scope in ("all", "global", "project") else "all"
+            items = list_skills(
+                global_skills_dir=self.global_skills_dir,
+                project_root=proj_root,
+                scope=sc,
+                include_archived=False,
+                include_body=False,
+            )
+            return {
+                "ok": True,
+                "count": len(items),
+                "skills": [
+                    {
+                        "name": it["slug"],
+                        "scope": it["scope"],
+                        "description": it["description"],
+                        "uses": it["uses"],
+                        "locked": it["locked"],
+                        "state": it["state"],
+                    }
+                    for it in items
+                ],
+            }
+
+        if action == "view":
+            name = str(args.get("name") or "").strip()
+            raw_scope = str(args.get("scope") or "").strip() or None
+            return view_skill(
+                name=name,
+                global_skills_dir=self.global_skills_dir,
+                project_root=proj_root,
+                scope=raw_scope,
+                record_use=True,
+            )
+
+        if self.mode == "plan":
+            return {"ok": False, "error": "En modo Plan solo se permite skill_manage con action='list' o 'view'."}
+
+        scope = normalize_skill_scope(args.get("scope"), default="global" if self.is_scratch else "project")
+        if scope == "project" and self.is_scratch:
+            scope = "global"
+
+        if action in ("create", "edit"):
+            res, _undo = upsert_skill(
+                scope=scope,
+                name=str(args.get("name") or ""),
+                description=str(args.get("description") or ""),
+                body=str(args.get("body") or ""),
+                global_skills_dir=self.global_skills_dir,
+                project_root=proj_root,
+                project_id=self.project_id,
+                auto_learned=False,
+                respect_lock=True,
+            )
+            return res
+
+        if action == "patch":
+            res, _undo = patch_skill(
+                scope=scope,
+                name=str(args.get("name") or ""),
+                old_string=str(args.get("old_string") or ""),
+                new_string=str(args.get("new_string") or ""),
+                global_skills_dir=self.global_skills_dir,
+                project_root=proj_root,
+                project_id=self.project_id,
+                auto_learned=False,
+                respect_lock=True,
+            )
+            return res
+
+        return {"ok": False, "error": f"Accion de skill_manage no soportada: '{action}'."}
+
+    async def _search_sessions(self, args: dict[str, Any]) -> dict[str, Any]:
+        target_sid = str(args.get("session_id") or "").strip()
+        query = str(args.get("query") or "").strip()
+        if target_sid:
+            around_mid = str(args.get("around_message_id") or "").strip() or None
+            try:
+                window = max(1, min(10, int(args.get("window") or 4)))
+            except (TypeError, ValueError):
+                window = 4
+            data = self.storage.read_session_window(
+                target_sid,
+                around_message_id=around_mid,
+                window=window,
+            )
+            if data is None:
+                return {"ok": False, "error": f"Sesion no encontrada: {target_sid}"}
+            return {"ok": True, "mode": "read_window", **data}
+
+        if not query:
+            return {"ok": False, "error": "Indica 'query' para buscar conversaciones pasadas o 'session_id' para leer una ventana."}
+
+        raw_scope = str(args.get("scope") or "project").strip().lower()
+        scope = "all" if raw_scope == "all" or self.is_scratch else "project"
+        try:
+            limit = max(1, min(20, int(args.get("limit") or 8)))
+        except (TypeError, ValueError):
+            limit = 8
+        hits = self.storage.search_sessions_fts(
+            query,
+            project_id=None if scope == "all" else self.project_id,
+            exclude_session_id=self.session_id,
             limit=limit,
         )
         return {
             "ok": True,
-            "count": len(items),
-            "memories": [
-                {
-                    "id": m["id"],
-                    "category": m["category"],
-                    "title": m["title"],
-                    "content": m["content"],
-                    "updated_at": m["updated_at"],
-                }
-                for m in items
-            ],
+            "mode": "search",
+            "scope": scope,
+            "count": len(hits),
+            "results": hits,
         }
 
     async def _render_preview(self, args: dict[str, Any]) -> dict[str, Any]:

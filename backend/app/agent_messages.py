@@ -15,6 +15,7 @@ from .agent_context import (
     _extract_slash_directive,
     _format_editor_context_note,
     _format_project_memory_note,
+    _format_user_memory_note,
     _prune_tool_output_content,
     _stub_obsolete_tool_output,
     build_system_prefix,
@@ -158,6 +159,7 @@ class MessageBuildingMixin:
         is_initial_turn: bool = False,
         prior_outlined_paths: set[str] | None = None,
         project_memories: list[dict[str, Any]] | None = None,
+        user_memories: list[dict[str, Any]] | None = None,
     ) -> str:
         """Construye la nota contextual determinista asociada a un turno de usuario."""
         mode_note = ""
@@ -198,8 +200,9 @@ class MessageBuildingMixin:
                 editor_context=editor_context,
                 prior_outlined_paths=prior_outlined_paths,
             )
+        user_memory_note = _format_user_memory_note(user_memories) if is_initial_turn else ""
         memory_note = _format_project_memory_note(project_memories) if (is_initial_turn and not is_scratch) else ""
-        return mode_note + _format_editor_context_note(editor_context) + memory_note + pack_note
+        return mode_note + _format_editor_context_note(editor_context) + user_memory_note + memory_note + pack_note
 
     def _build_llm_messages(
         self,
@@ -215,10 +218,16 @@ class MessageBuildingMixin:
         include_media: bool = True,
         frozen_system_prefix: str | None = None,
     ) -> list[dict[str, Any]]:
+        settings_obj = getattr(self, "settings", None)
+        db_path = getattr(settings_obj, "db_path", None)
+        global_skills_dir = (db_path.parent / "skills") if db_path is not None else None
         sys_prefix = (
             frozen_system_prefix
             or session.get("frozen_system_prefix")
-            or build_system_prefix(project_root)
+            or build_system_prefix(
+                project_root,
+                global_skills_dir=global_skills_dir,
+            )
         )
         messages: list[dict[str, Any]] = [{"role": "system", "content": sys_prefix}]
         obsolete_tool_reasons = (

@@ -1,6 +1,7 @@
 import type {
   AgentMode,
   Attachment,
+  AutoLearnedMemoryItem,
   BasaltPackInfo,
   BasaltUpdateJob,
   CommandApproval,
@@ -13,6 +14,7 @@ import type {
   HfInspectResult,
   HfSearchResult,
   LocalModelInfo,
+  MemoryItem,
   ModelInstallJob,
   Project,
   QuestionSubmitPayload,
@@ -27,6 +29,8 @@ import type {
   SessionDetail,
   SessionForkResponse,
   SessionSearchResult,
+  SkillItem,
+  SkillScope,
   MessagesPage,
   Telemetry,
   UiSettings,
@@ -500,6 +504,120 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ question }),
     }),
+
+  listUserMemories: (query?: string) => {
+    const params = new URLSearchParams();
+    if (query && query.trim()) params.set('q', query.trim());
+    const qs = params.toString();
+    return request<{ memories: MemoryItem[] }>(`/api/memories/user${qs ? `?${qs}` : ''}`);
+  },
+
+  upsertUserMemory: (payload: { title: string; content: string; category?: string }) =>
+    request<{ ok: boolean; memory: MemoryItem }>('/api/memories/user', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  deleteUserMemory: (memoryId: string) =>
+    request<{ ok: boolean; deleted: boolean; id: string }>(`/api/memories/user/${memoryId}`, {
+      method: 'DELETE',
+    }),
+
+  listProjectMemories: (projectId: string, query?: string) => {
+    const params = new URLSearchParams();
+    if (query && query.trim()) params.set('q', query.trim());
+    const qs = params.toString();
+    return request<{ memories: MemoryItem[] }>(
+      `/api/projects/${projectId}/memories${qs ? `?${qs}` : ''}`,
+    );
+  },
+
+  upsertProjectMemory: (
+    projectId: string,
+    payload: { title: string; content: string; category?: string },
+  ) =>
+    request<{ ok: boolean; memory: MemoryItem }>(`/api/projects/${projectId}/memories`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  deleteProjectMemory: (projectId: string, memoryId: string) =>
+    request<{ ok: boolean; deleted: boolean; id: string }>(
+      `/api/projects/${projectId}/memories/${memoryId}`,
+      { method: 'DELETE' },
+    ),
+
+  undoMemoryChange: (item: AutoLearnedMemoryItem) =>
+    request<{ ok: boolean; reverted: string; id?: string; memory?: MemoryItem }>(
+      '/api/memories/undo',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          kind: item.kind ?? 'memory',
+          scope: item.scope,
+          id: item.id,
+          project_id: item.project_id ?? null,
+          name: item.name ?? null,
+          action: item.action,
+          previous: item.previous ?? null,
+          previous_content: item.previous_content ?? null,
+        }),
+      },
+    ),
+
+  listSkills: (projectId?: string | null, includeArchived = true) => {
+    const params = new URLSearchParams();
+    if (projectId) params.set('project_id', projectId);
+    params.set('include_archived', includeArchived ? 'true' : 'false');
+    return request<{ skills: SkillItem[] }>(`/api/skills?${params.toString()}`);
+  },
+
+  upsertSkill: (payload: {
+    scope: SkillScope;
+    project_id?: string | null;
+    name: string;
+    description: string;
+    body: string;
+  }) =>
+    request<{ ok: boolean; scope: SkillScope; name: string; action: string }>('/api/skills', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  lockSkill: (scope: SkillScope, name: string, locked: boolean, projectId?: string | null) =>
+    request<{ ok: boolean; locked: boolean }>(`/api/skills/${scope}/${encodeURIComponent(name)}/lock`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ locked, project_id: projectId ?? null }),
+    }),
+
+  restoreSkill: (scope: SkillScope, name: string, projectId?: string | null) => {
+    const qs = projectId ? `?project_id=${encodeURIComponent(projectId)}` : '';
+    return request<{ ok: boolean; state: string }>(
+      `/api/skills/${scope}/${encodeURIComponent(name)}/restore${qs}`,
+      { method: 'POST' },
+    );
+  },
+
+  deleteSkill: (scope: SkillScope, name: string, projectId?: string | null) => {
+    const qs = projectId ? `?project_id=${encodeURIComponent(projectId)}` : '';
+    return request<{ ok: boolean; deleted: boolean }>(
+      `/api/skills/${scope}/${encodeURIComponent(name)}${qs}`,
+      { method: 'DELETE' },
+    );
+  },
+
+  curateSkills: (projectId?: string | null) => {
+    const qs = projectId ? `?project_id=${encodeURIComponent(projectId)}` : '';
+    return request<{ ok: boolean; marked_stale: string[]; archived: string[] }>(
+      `/api/skills/curate${qs}`,
+      { method: 'POST' },
+    );
+  },
 
   decideDiff: (diffId: string, decision: DecisionType) =>
     request<{ ok: boolean; resolved_live: boolean; decision?: DecisionType; diff?: DiffProposal }>(

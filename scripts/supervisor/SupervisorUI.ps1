@@ -8,6 +8,7 @@
 #   V      -> activar/desactivar imagenes (vision) al vuelo en ~5s
 #   D      -> activar/desactivar drafter (DFlash 2 / MTP) al vuelo
 #   K      -> alternar cache KV en Basalt (int8<->nvfp4 en Qwen/Muse; fp8<->int8 en Mistral 5)
+#   F      -> activar/desactivar adaptador LoRA en Basalt (ej. Hermes-Agent-LoRA en Muse)
 #   L      -> alternar modo red: Solo esta PC <-> Compartir en red local (LAN)
 #   R      -> reiniciar el servicio de la pestana activa
 #   S      -> parar el servicio de la pestana activa
@@ -16,7 +17,7 @@
 #   H      -> abrir la URL del frontend en el navegador
 #   Q      -> salir (para todos los servicios y cierra)
 #
-# Uso:  powershell -ExecutionPolicy Bypass -File scripts\supervisor\SupervisorUI.ps1 [-Engine basalt|basalt-muse|basalt-mistral|llama|remote] [-AllowLan] [-NoVision] [-NoSpec] [-KvFormat int8|nvfp4|fp8] [-Reconfigure]
+# Uso:  powershell -ExecutionPolicy Bypass -File scripts\supervisor\SupervisorUI.ps1 [-Engine basalt|basalt-muse|basalt-mistral|llama|remote] [-AllowLan] [-NoVision] [-NoSpec] [-KvFormat int8|nvfp4|fp8] [-UseLora] [-Reconfigure]
 #       (o directamente desde Lanzar_Qwen4_Local.bat)
 
 param(
@@ -28,6 +29,7 @@ param(
     [switch]$NoSpec,        # Arrancar Basalt sin drafter (--spec 0: libera 1.74 GiB en Muse)
     [ValidateSet("", "int8", "nvfp4", "fp8")]
     [string]$KvFormat = "", # Formato de KV cache explicito (vacio = optimo por modelo)
+    [switch]$UseLora,       # Activar adaptador LoRA compatible (ej. Hermes-Agent-LoRA en Muse)
     [switch]$Reconfigure    # Reconfigurar URL/API Key cuando se elige modo cliente remoto
 )
 
@@ -109,6 +111,35 @@ function Get-BasaltPackFile([string]$Pattern) {
                 Select-Object -First 1
             if ($pack) { return $pack }
         }
+    }
+    return $null
+}
+
+function Get-BasaltAdapterFile([string]$Eng) {
+    $modelsRoot = if ($env:QWEN4_MODELS_DIR) { $env:QWEN4_MODELS_DIR } else { "C:\models" }
+    $adaptersDir = Join-Path $modelsRoot "basalt\adapters"
+    if (-not (Test-Path $adaptersDir)) {
+        return $null
+    }
+    $patterns = @()
+    if ($Eng -eq "basalt-muse") {
+        $patterns = @("*Muse*Hermes*LoRA*.gguf", "*Muse*LoRA*.gguf", "*Muse*.gguf")
+    } elseif ($Eng -eq "basalt") {
+        $patterns = @("*Qwen4*LoRA*.gguf", "*Qwen4*.gguf")
+    } elseif ($Eng -eq "basalt-mistral") {
+        $patterns = @("*Mistral*5*LoRA*.gguf", "*Mistral*5*.gguf")
+    } elseif ($Eng -eq "basalt-custom" -and $script:customBasaltPath) {
+        $cName = [System.IO.Path]::GetFileName($script:customBasaltPath)
+        if ($cName -match "muse[-_]?glimmer") {
+            $patterns = @("*Muse*Hermes*LoRA*.gguf", "*Muse*LoRA*.gguf", "*Muse*.gguf")
+        }
+    }
+    foreach ($pat in $patterns) {
+        $found = Get-ChildItem $adaptersDir -Filter $pat -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.Length -gt 0 } |
+            Sort-Object LastWriteTime -Descending |
+            Select-Object -First 1
+        if ($found) { return $found }
     }
     return $null
 }
@@ -297,15 +328,16 @@ $basaltMistralStatus = Test-BasaltMistralReady
 $script:lanEnabled = [bool]$AllowLan
 $script:visionEnabled = (-not $NoVision.IsPresent)
 $script:specEnabled = (-not $NoSpec.IsPresent)
+$script:loraEnabled = [bool]$UseLora
 $script:customBasaltPath = ""
 $script:customBasaltLabel = ""
 # Perfil optimo independiente por modelo (al cambiar con E nunca se mezclan flags ni se pierden optimizaciones)
 $script:engineProfiles = @{
-    "basalt-muse"    = @{ Vision = (-not $NoVision.IsPresent); Spec = (-not $NoSpec.IsPresent); Kv = if ($KvFormat -in @("int8", "nvfp4")) { $KvFormat } else { "int8" } }
-    "basalt"         = @{ Vision = (-not $NoVision.IsPresent); Spec = (-not $NoSpec.IsPresent); Kv = if ($KvFormat -in @("int8", "nvfp4", "fp8")) { $KvFormat } else { "int8" } }
-    "basalt-mistral" = @{ Vision = (-not $NoVision.IsPresent); Spec = (-not $NoSpec.IsPresent); Kv = if ($KvFormat -in @("fp8", "int8")) { $KvFormat } else { "fp8" } }
-    "basalt-custom"  = @{ Vision = (-not $NoVision.IsPresent); Spec = (-not $NoSpec.IsPresent); Kv = if ($KvFormat -in @("int8", "nvfp4", "fp8")) { $KvFormat } else { "int8" } }
-    "llama"          = @{ Vision = (-not $NoVision.IsPresent); Spec = $false; Kv = "int8" }
+    "basalt-muse"    = @{ Vision = (-not $NoVision.IsPresent); Spec = (-not $NoSpec.IsPresent); Kv = if ($KvFormat -in @("int8", "nvfp4")) { $KvFormat } else { "int8" }; Lora = [bool]$UseLora }
+    "basalt"         = @{ Vision = (-not $NoVision.IsPresent); Spec = (-not $NoSpec.IsPresent); Kv = if ($KvFormat -in @("int8", "nvfp4", "fp8")) { $KvFormat } else { "int8" }; Lora = $false }
+    "basalt-mistral" = @{ Vision = (-not $NoVision.IsPresent); Spec = (-not $NoSpec.IsPresent); Kv = if ($KvFormat -in @("fp8", "int8")) { $KvFormat } else { "fp8" }; Lora = $false }
+    "basalt-custom"  = @{ Vision = (-not $NoVision.IsPresent); Spec = (-not $NoSpec.IsPresent); Kv = if ($KvFormat -in @("int8", "nvfp4", "fp8")) { $KvFormat } else { "int8" }; Lora = $false }
+    "llama"          = @{ Vision = (-not $NoVision.IsPresent); Spec = $false; Kv = "int8"; Lora = $false }
 }
 $script:kvFormat = if ($KvFormat -eq "nvfp4") { "nvfp4" } elseif ($KvFormat -eq "fp8") { "fp8" } else { "int8" }
 
@@ -315,6 +347,7 @@ function Apply-EngineProfile([string]$Eng) {
         $script:visionEnabled = [bool]$p.Vision
         $script:specEnabled = [bool]$p.Spec
         $script:kvFormat = [string]$p.Kv
+        $script:loraEnabled = [bool]$p.Lora
     }
 }
 
@@ -323,6 +356,7 @@ function Save-EngineProfile([string]$Eng) {
         $script:engineProfiles[$Eng].Vision = [bool]$script:visionEnabled
         $script:engineProfiles[$Eng].Spec = [bool]$script:specEnabled
         $script:engineProfiles[$Eng].Kv = [string]$script:kvFormat
+        $script:engineProfiles[$Eng].Lora = [bool]$script:loraEnabled
     }
 }
 
@@ -331,7 +365,12 @@ function Get-CompactSettingsLine {
     $dStr = if ($script:specEnabled) { "ON" } else { "OFF" }
     $kStr = if ($script:kvFormat -eq "nvfp4") { "NVFP4" } elseif ($script:kvFormat -eq "fp8") { "FP8" } else { "Auto" }
     $lStr = if ($script:lanEnabled) { "LAN" } else { "Local" }
-    return ("  Ajustes: [V] Imagenes:{0}  [D] Drafter:{1}  [K] KV:{2}  [L] Red:{3}" -f $vStr, $dStr, $kStr, $lStr)
+    $museLora = Get-BasaltAdapterFile "basalt-muse"
+    $fPart = if ($null -ne $museLora) {
+        $fStr = if ($script:engineProfiles["basalt-muse"].Lora) { "ON" } else { "OFF" }
+        "  [F] LoRA:$fStr"
+    } else { "" }
+    return ("  Ajustes: [V] Imagenes:{0}  [D] Drafter:{1}  [K] KV:{2}{3}  [L] Red:{4}" -f $vStr, $dStr, $kStr, $fPart, $lStr)
 }
 
 function Show-OptionsMenu {
@@ -360,12 +399,30 @@ function Show-OptionsMenu {
         Write-Host "      Alterna INT8 (128K max fidelidad) / NVFP4 (256K contexto extra) en Muse." -ForegroundColor DarkGray
         Write-Host ""
 
+        $museLoraFile = Get-BasaltAdapterFile "basalt-muse"
+        $museLoraOn = [bool]$script:engineProfiles["basalt-muse"].Lora
+        if ($null -ne $museLoraFile) {
+            $loraSizeMiB = [Math]::Round($museLoraFile.Length / 1MB, 1)
+            $loraLabel = if ($museLoraOn) {
+                "ACTIVADO ($($museLoraFile.Name), $loraSizeMiB MiB)"
+            } else {
+                "DESACTIVADO (disponible: $($museLoraFile.Name), $loraSizeMiB MiB)"
+            }
+            $loraColor = if ($museLoraOn) { "Magenta" } else { "DarkGray" }
+        } else {
+            $loraLabel = "NO INSTALADO (coloca archivos .gguf en C:\models\basalt\adapters)"
+            $loraColor = "DarkGray"
+        }
+        Write-Host ("  [F] LoRA (Muse 1.5)   : {0}" -f $loraLabel) -ForegroundColor $loraColor
+        Write-Host "      Sin penalizacion de velocidad/VRAM; conmutable al vuelo con tecla F." -ForegroundColor DarkGray
+        Write-Host ""
+
         $netLabel = if ($script:lanEnabled) { "COMPARTIR EN RED (LAN 0.0.0.0:8080 + API Key)" } else { "Solo esta computadora (127.0.0.1, privado)" }
         $netColor = if ($script:lanEnabled) { "Yellow" } else { "DarkCyan" }
         Write-Host ("  [L] Red local (LAN)   : {0}" -f $netLabel) -ForegroundColor $netColor
         Write-Host ""
         Write-Host "-------------------------------------------------------------------------------" -ForegroundColor DarkGray
-        Write-Host "  Pulsa [V/D/K/L] para cambiar o [Enter / Esc] para volver al menu principal: " -ForegroundColor Cyan -NoNewline
+        Write-Host "  Pulsa [V/D/K/F/L] para cambiar o [Enter / Esc] para volver al menu principal: " -ForegroundColor Cyan -NoNewline
 
         $k = [Console]::ReadKey($true)
         if ($k.Key -eq [ConsoleKey]::Enter -or $k.Key -eq [ConsoleKey]::Escape -or $k.KeyChar -eq 'b' -or $k.KeyChar -eq 'B') {
@@ -380,6 +437,11 @@ function Show-OptionsMenu {
         } elseif ($k.KeyChar -eq 'k' -or $k.KeyChar -eq 'K') {
             $script:kvFormat = if ($script:kvFormat -eq "int8") { "nvfp4" } else { "int8" }
             $script:engineProfiles["basalt-muse"].Kv = $script:kvFormat
+        } elseif ($k.KeyChar -eq 'f' -or $k.KeyChar -eq 'F') {
+            if ($null -ne (Get-BasaltAdapterFile "basalt-muse")) {
+                $script:engineProfiles["basalt-muse"].Lora = -not [bool]$script:engineProfiles["basalt-muse"].Lora
+                $script:loraEnabled = [bool]$script:engineProfiles["basalt-muse"].Lora
+            }
         } elseif ($k.KeyChar -eq 'l' -or $k.KeyChar -eq 'L') {
             $script:lanEnabled = -not $script:lanEnabled
         }
@@ -555,7 +617,7 @@ function Select-InitialEngine {
         Write-Host "  -----------------------------------------------------------------------------" -ForegroundColor DarkGray
         Write-Host ("  [M] Mas modelos y motores ({0} extra: llama.cpp y packs .basalt)" -f $extraCount) -ForegroundColor Gray
         Write-Host "  [C] Conectar a otra PC (Cliente remoto)" -ForegroundColor Magenta
-        Write-Host "  [O] Opciones avanzadas (V Imagenes | D Drafter | K KV | L Red LAN)" -ForegroundColor DarkGray
+        Write-Host "  [O] Opciones avanzadas (V Imagenes | D Drafter | K KV | F LoRA | L Red LAN)" -ForegroundColor DarkGray
         Write-Host "===============================================================================" -ForegroundColor DarkGray
         Write-Host ("  Elige [1-3 / M / C / O] o Enter para {0}: " -f $defaultHint) -ForegroundColor Cyan -NoNewline
 
@@ -602,6 +664,13 @@ function Select-InitialEngine {
         if ($k.KeyChar -eq 'k' -or $k.KeyChar -eq 'K') {
             $script:kvFormat = if ($script:kvFormat -eq "int8") { "nvfp4" } else { "int8" }
             $script:engineProfiles["basalt-muse"].Kv = $script:kvFormat
+            continue
+        }
+        if ($k.KeyChar -eq 'f' -or $k.KeyChar -eq 'F') {
+            if ($null -ne (Get-BasaltAdapterFile "basalt-muse")) {
+                $script:engineProfiles["basalt-muse"].Lora = -not [bool]$script:engineProfiles["basalt-muse"].Lora
+                $script:loraEnabled = [bool]$script:engineProfiles["basalt-muse"].Lora
+            }
             continue
         }
         if ($k.KeyChar -ge '1' -and $k.KeyChar -le '3') {
@@ -700,32 +769,38 @@ function Get-LlmServiceSpec([string]$Eng) {
     $visTag = if ($script:visionEnabled) { "V:ON" } else { "V:OFF" }
     $specTag = if ($script:specEnabled) { " D:ON" } else { " D:OFF" }
     $kvTag = if ($script:kvFormat -eq "nvfp4") { " K:FP4" } elseif ($script:kvFormat -eq "fp8") { " K:FP8" } else { "" }
+    $adapterFile = if ($script:loraEnabled) { Get-BasaltAdapterFile $Eng } else { $null }
+    $adapterFlag = if ($null -ne $adapterFile) {
+        $escAdapterPath = $adapterFile.FullName -replace "'", "''"
+        " -Adapter '$escAdapterPath'"
+    } else { "" }
+    $loraTag = if ($null -ne $adapterFile) { " LoRA" } else { "" }
     if ($Eng -eq "basalt") {
         return @{
-            Description = "Basalt (Qwen 4) [$visTag$specTag$kvTag$lanTag]"
-            Block       = [scriptblock]::Create("& '$basaltScript' -Pack qwen4 -Port 8080 -KvFormat $($script:kvFormat)$noVisBasalt$noSpecBasalt$lanFlag")
+            Description = "Basalt (Qwen 4) [$visTag$specTag$kvTag$loraTag$lanTag]"
+            Block       = [scriptblock]::Create("& '$basaltScript' -Pack qwen4 -Port 8080 -KvFormat $($script:kvFormat)$noVisBasalt$noSpecBasalt$adapterFlag$lanFlag")
         }
     }
     if ($Eng -eq "basalt-muse") {
         return @{
-            Description = "Basalt (Muse 1.5) [$visTag$specTag$kvTag$lanTag]"
-            Block       = [scriptblock]::Create("& '$basaltScript' -Pack muse -Port 8080 -KvFormat $($script:kvFormat)$noVisBasalt$noSpecBasalt$lanFlag")
+            Description = "Basalt (Muse 1.5) [$visTag$specTag$kvTag$loraTag$lanTag]"
+            Block       = [scriptblock]::Create("& '$basaltScript' -Pack muse -Port 8080 -KvFormat $($script:kvFormat)$noVisBasalt$noSpecBasalt$adapterFlag$lanFlag")
         }
     }
     if ($Eng -eq "basalt-mistral") {
         $mKv = if ($script:kvFormat -in @("fp8", "int8")) { $script:kvFormat } else { "fp8" }
         $mKvTag = if ($mKv -eq "fp8") { " K:FP8" } else { " K:I8" }
         return @{
-            Description = "Basalt (Mistral 5) [$visTag$specTag$mKvTag$lanTag]"
-            Block       = [scriptblock]::Create("& '$basaltScript' -Pack mistral -Port 8080 -KvFormat $mKv$noVisBasalt$noSpecBasalt$lanFlag")
+            Description = "Basalt (Mistral 5) [$visTag$specTag$mKvTag$loraTag$lanTag]"
+            Block       = [scriptblock]::Create("& '$basaltScript' -Pack mistral -Port 8080 -KvFormat $mKv$noVisBasalt$noSpecBasalt$adapterFlag$lanFlag")
         }
     }
     if ($Eng -eq "basalt-custom" -and $script:customBasaltPath) {
         $escModelPath = $script:customBasaltPath -replace "'", "''"
         $lbl = if ($script:customBasaltLabel) { $script:customBasaltLabel } else { "Custom" }
         return @{
-            Description = "Basalt ($lbl) [$visTag$specTag$kvTag$lanTag]"
-            Block       = [scriptblock]::Create("& '$basaltScript' -ModelPath '$escModelPath' -Port 8080 -KvFormat $($script:kvFormat)$noVisBasalt$noSpecBasalt$lanFlag")
+            Description = "Basalt ($lbl) [$visTag$specTag$kvTag$loraTag$lanTag]"
+            Block       = [scriptblock]::Create("& '$basaltScript' -ModelPath '$escModelPath' -Port 8080 -KvFormat $($script:kvFormat)$noVisBasalt$noSpecBasalt$adapterFlag$lanFlag")
         }
     }
     return @{
@@ -735,6 +810,15 @@ function Get-LlmServiceSpec([string]$Eng) {
 }
 
 $script:llmMetaCache = @{ CheckedAt = [datetime]::MinValue; HasData = $false; Images = $false; MaxCtx = 0 }
+$script:adapterCache = @{ Engine = ""; Checked = $false; File = $null }
+
+function Get-CachedActiveAdapter([string]$Eng) {
+    if ($script:isRemoteMode -or $Eng -eq "llama") { return $null }
+    if (-not $script:adapterCache.Checked -or $script:adapterCache.Engine -ne $Eng) {
+        $script:adapterCache = @{ Engine = $Eng; Checked = $true; File = (Get-BasaltAdapterFile $Eng) }
+    }
+    return $script:adapterCache.File
+}
 
 function Get-LiveLlmMeta([bool]$Force = $false) {
     if ($script:isRemoteMode) { return $script:llmMetaCache }
@@ -858,8 +942,15 @@ function Show-Header {
     } elseif ($script:visionEnabled) { "ON" } else { "OFF" }
     $specKeyState = if ($script:specEnabled) { "ON" } else { "OFF" }
     $kvKeyState = if ($script:kvFormat -eq "nvfp4") { "FP4" } elseif ($script:kvFormat -eq "fp8") { "FP8" } else { "I8" }
+    $activeAdapter = Get-CachedActiveAdapter $script:activeEngine
+    $loraHelpPart = if ($null -ne $activeAdapter) {
+        $lState = if ($script:loraEnabled) { "ON" } else { "OFF" }
+        " | F:LoRA-$lState"
+    } else { "" }
     $helpBar = if ($isRemoteMode) {
         "  1/2 tab | R reinic | S parar | I inic | A todos | H web | Q salir"
+    } elseif ($loraHelpPart) {
+        "  1-4 | E | V:$visKeyState | D:$specKeyState | K:$kvKeyState$loraHelpPart | L | R | S/I | A | H | Q"
     } else {
         "  1-4 | E | V:$visKeyState | D:$specKeyState | K:$kvKeyState | L red | R reinic | S/I | A | H | Q"
     }
@@ -1015,6 +1106,39 @@ function Toggle-KvMode {
     }
 }
 
+function Toggle-LoraMode {
+    if ($script:isRemoteMode -or $script:activeEngine -eq "llama") {
+        return
+    }
+    $adapterFile = Get-BasaltAdapterFile $script:activeEngine
+    $script:adapterCache = @{ Engine = $script:activeEngine; Checked = $true; File = $adapterFile }
+    if ($null -eq $adapterFile -and -not $script:loraEnabled) {
+        Write-Host "No hay adaptador LoRA compatible en C:\models\basalt\adapters para este modelo." -ForegroundColor Yellow
+        Start-Sleep -Milliseconds 1200
+        return
+    }
+    $script:loraEnabled = -not $script:loraEnabled
+    Save-EngineProfile $script:activeEngine
+    $fLabel = if ($script:loraEnabled) { "ACTIVADO ($($adapterFile.Name))" } else { "DESACTIVADO (modelo base)" }
+    Write-Host ("Cambiando adaptador LoRA -> {0}..." -f $fLabel) -ForegroundColor Magenta
+
+    $llmSvc = $services[0]
+    $wasRunning = $llmSvc.IsRunning()
+    $llmSvc.Stop()
+    Start-Sleep -Milliseconds 1200
+
+    $script:llmMetaCache = @{ CheckedAt = [datetime]::MinValue; HasData = $false; Images = $false; MaxCtx = 0 }
+    $newSpec = Get-LlmServiceSpec $script:activeEngine
+    $llmSvc.Description = $newSpec.Description
+    $llmSvc.StartBlock = $newSpec.Block
+    $llmSvc.Buffer = [System.Collections.Concurrent.ConcurrentQueue[string]]::new()
+    $script:selected = 0
+    $script:lastSelected = -1
+    if ($wasRunning -or (-not $NoAutoStart)) {
+        $llmSvc.Start()
+    }
+}
+
 function Toggle-LanMode {
     if ($script:isRemoteMode) {
         return
@@ -1133,6 +1257,8 @@ try {
                 "D" { Toggle-SpecMode }
                 "k" { Toggle-KvMode }
                 "K" { Toggle-KvMode }
+                "f" { Toggle-LoraMode }
+                "F" { Toggle-LoraMode }
                 "l" { Toggle-LanMode }
                 "L" { Toggle-LanMode }
                 "r" { Invoke-ServiceAction "restart" }

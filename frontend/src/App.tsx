@@ -10,6 +10,7 @@ import {
   writeTabSession,
 } from './utils/tabSessionState';
 import { ChatPane } from './components/ChatPane';
+import { AutoLearnToast, type AutoLearnNotification } from './components/AutoLearnToast';
 import { EditorPane } from './components/EditorPane';
 import { isWebPreviewablePath } from './components/HtmlPreviewFrame';
 import { ResizeHandle } from './components/ResizeHandle';
@@ -30,6 +31,9 @@ const QuickOpenModal = lazy(() =>
 const ContextInspectorModal = lazy(() =>
   import('./components/ContextInspectorModal').then((m) => ({ default: m.ContextInspectorModal })),
 );
+const MemoryManagerModal = lazy(() =>
+  import('./components/MemoryManagerModal').then((m) => ({ default: m.MemoryManagerModal })),
+);
 const SettingsModal = lazy(() =>
   import('./components/SettingsModal').then((m) => ({ default: m.SettingsModal })),
 );
@@ -45,6 +49,7 @@ import type {
   AgentMode,
   Artifact,
   Attachment,
+  AutoLearnedMemoryItem,
   BasaltPackInfo,
   BtwItem,
   CommandApproval,
@@ -59,6 +64,7 @@ import type {
   HfCatalogItem,
   LiveToolEvent,
   LocalModelInfo,
+  MemoryModalTab,
   Message,
   PendingUserQuestion,
   Project,
@@ -88,6 +94,7 @@ const DEFAULT_UI_SETTINGS: UiSettings = {
   diff_policy: 'auto',
   auto_approve_readonly_cmds: true,
   auto_yield_gpu: false,
+  auto_learn_memory: true,
   command_policy: 'smart',
   allowed_command_prefixes: [],
   keep_original_image: false,
@@ -109,6 +116,9 @@ export function App() {
   const [uiSettings, setUiSettings] = useState<UiSettings>(DEFAULT_UI_SETTINGS);
   const [settingsPath, setSettingsPath] = useState<string>('config/ui_settings.json');
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
+  const [memoryModalOpen, setMemoryModalOpen] = useState(false);
+  const [memoryModalTab, setMemoryModalTab] = useState<MemoryModalTab>('user');
+  const [autoLearnNotice, setAutoLearnNotice] = useState<AutoLearnNotification | null>(null);
   const [quickOpenVisible, setQuickOpenVisible] = useState(false);
 
   const [projects, setProjects] = useState<Project[]>([]);
@@ -1381,6 +1391,19 @@ export function App() {
             void refreshTelemetry();
             break;
           }
+          case 'memory_auto_learned': {
+            const learned = Array.isArray(ev.items) ? ev.items : [];
+            if (learned.length > 0) {
+              setAutoLearnNotice({
+                id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+                items: learned,
+              });
+              appendOutput(
+                `[Memoria] Aprendido automáticamente: ${learned.map((it) => `${it.scope}:${it.title}`).join(', ')}`,
+              );
+            }
+            break;
+          }
           case 'run_cancelled':
             lostConnectionDuringRun = false;
             setPendingQuestion(null);
@@ -2624,6 +2647,10 @@ export function App() {
     setBottomTab('approvals');
   }, []);
   const stableOpenSettings = useCallback(() => setSettingsModalOpen(true), []);
+  const stableOpenMemory = useEventCallback(() => {
+    setMemoryModalTab(activeProject && !activeProject.is_scratch ? 'project' : 'user');
+    setMemoryModalOpen(true);
+  });
 
   const stableSelectFile = useEventCallback((path: string, line?: number) => {
     void handleSelectFile(path, line);
@@ -2851,6 +2878,7 @@ export function App() {
         onToggleChat={stableToggleChat}
         pendingCount={pendingCount}
         onOpenApprovals={stableOpenApprovals}
+        onOpenMemory={stableOpenMemory}
         onOpenSettings={stableOpenSettings}
         gpuYieldBusy={gpuYieldBusy}
         onToggleGpuYield={handleToggleGpuYield}
@@ -3116,7 +3144,34 @@ export function App() {
         editorCursor={editorCursor}
       />
 
+      <AutoLearnToast
+        notification={autoLearnNotice}
+        onUndoItem={async (item: AutoLearnedMemoryItem) => {
+          try {
+            await api.undoMemoryChange(item);
+            appendOutput(`[Memoria] Deshecho: ${item.title}`);
+          } catch (err) {
+            setErrorMsg(err instanceof Error ? err.message : 'No se pudo deshacer la memoria.');
+          }
+        }}
+        onOpenMemory={(tab) => {
+          setMemoryModalTab(tab);
+          setMemoryModalOpen(true);
+        }}
+        onDismiss={() => setAutoLearnNotice(null)}
+      />
+
       <Suspense fallback={null}>
+        {memoryModalOpen && (
+          <MemoryManagerModal
+            open={memoryModalOpen}
+            projectId={activeProject && !activeProject.is_scratch ? activeProject.id : null}
+            projectName={activeProject && !activeProject.is_scratch ? activeProject.name : null}
+            initialTab={memoryModalTab}
+            onClose={() => setMemoryModalOpen(false)}
+          />
+        )}
+
         {projectModalOpen && (
           <OpenProjectModal
             open={projectModalOpen}

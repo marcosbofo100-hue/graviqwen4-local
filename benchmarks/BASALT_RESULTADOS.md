@@ -157,3 +157,22 @@ Compilado desde `jesdga95/basalt` `main` (`71258ef30`, post-`v0.12.0`, `707/707`
 - **Unificación total de binarios:** `scripts/start_basalt.ps1` elimina el anclaje al build viejo `f4f4a07`; **Muse, Qwen 4 y Mistral 5** corren todos sobre **`basalt-v0.12.1-dev-71258ef30-windows-x64`**.
 - **Muse 1.5 STQ da un salto de generación en 16 GB VRAM:** gracias a `−232 MiB` en buffers de prompt STQ (`#5204`) + `--kv-resident auto` (`#4414`/`#5449`), **`--kv int8` a `128K` (máxima fidelidad STQ)** y **`--kv nvfp4` a `256K`** caben ambos **100 % en VRAM** (`all 13 global layers in VRAM`) con DFlash 2 ON, Visión ON y **`~1,415 MiB` libres reales** tras cargar.
 - **Nuevo perfil predeterminado de Muse en `SupervisorUI.ps1`:** `INT8` (`128K`, máxima fidelidad STQ) por defecto, alternando con tecla **`K`** a `NVFP4` (`256K`, contexto extra largo).
+
+---
+
+## 8. Benchmark A/B Adaptador LoRA en Muse 1.5 (`Hermes-Agent-LoRA`, `2026-12-30`)
+
+Adaptador evaluado: **`AtomicChat/Muse-Glimmer-1.5-30B-Hermes-Agent-LoRA`** (`C:\models\basalt\adapters\Muse-Glimmer-1.5-30B-Hermes-Agent-LoRA.gguf`, `56.07 MiB`, licencia Apache-2.0) sobre **`Muse-Glimmer-1.5-30B-STQ-3.00bpw-Attn3.50.basalt`** en **`basalt-v0.12.1-dev-71258ef30-windows-x64`** (`--kv int8`, `--spec 16`, `--vram-reserve-mib 400`, `--seed 42`, `15,199 MiB` VRAM libres).
+
+| Prueba | Muse Base (sin LoRA) | **Muse + `Hermes-Agent-LoRA`** | Diferencia |
+| :--- | ---: | ---: | :---: |
+| **`pp16384`** | `3,375 tok/s` | **`3,666 tok/s`** | **`+8.6 %`** |
+| **`tg conv`** | `177.7 tok/s` (`21.8 %` acc) | **`195.4 tok/s`** (`23.1 %` acc, `dl=14.90`) | **`+10.0 %`** |
+| **`tg struct`** | `770.5 tok/s` (`95.9 %` acc) | **`851.4 tok/s`** (`96.9 %` acc, `dl=24.79`) | **`+10.5 %`** |
+| **`tg prose`** | `120.4 tok/s` (`12.7 %` acc) | **`134.3 tok/s`** (`13.6 %` acc, `dl=14.96`) | **`+11.5 %`** |
+| **Tiempo de carga** | `3 s` | **`4 s`** | `+1 s` |
+
+### Verificación en vivo (`basalt serve`)
+- **Configuración completa:** `128K INT8` + `--kv-resident auto` + `D:ON (spec=16)` + `V:ON (dynamic)` + `--conversation-cache-disk-mib 4096` + `--adapter ...\Muse-Glimmer-1.5-30B-Hermes-Agent-LoRA.gguf`.
+- **Resultado:** `READY` sin errores; **`1,550 MiB` VRAM libres** reportados por Basalt (`11.50 GiB` pesos + `1.10 GiB` KV pool `INT8` de `131,072` posiciones en GPU; `token_embd` `0.70 GiB` en RAM fijada; caché KV en SSD `4096 MiB` indexada en `5 ms`).
+- **Integración:** parámetro `-Adapter` en `scripts/start_basalt.ps1` y toggle opcional con tecla **`F`** (apagado por defecto para evaluación A/B en español y `<atem:function_calls>`) en `scripts/supervisor/SupervisorUI.ps1`.

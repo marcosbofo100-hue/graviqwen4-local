@@ -32,6 +32,36 @@ class PickFolderIn(BaseModel):
     initial_dir: str | None = None
 
 
+class MemoryUpsertIn(BaseModel):
+    title: str = Field(min_length=1, max_length=120)
+    content: str = Field(min_length=1, max_length=1200)
+    category: str = "convention"
+
+
+class MemoryUndoIn(BaseModel):
+    kind: Literal["memory", "skill"] = "memory"
+    scope: Literal["user", "project", "global"]
+    id: str = Field(min_length=1)
+    project_id: str | None = None
+    name: str | None = None
+    action: Literal["created", "updated"] = "created"
+    previous: dict[str, Any] | None = None
+    previous_content: str | None = None
+
+
+class SkillUpsertIn(BaseModel):
+    scope: Literal["global", "project"] = "global"
+    project_id: str | None = None
+    name: str = Field(min_length=2, max_length=64)
+    description: str = Field(min_length=1, max_length=240)
+    body: str = Field(min_length=1, max_length=32000)
+
+
+class SkillLockIn(BaseModel):
+    locked: bool
+    project_id: str | None = None
+
+
 class ProjectOut(BaseModel):
     id: str
     name: str
@@ -252,6 +282,7 @@ class UiSettingsIn(BaseModel):
     diff_policy: DiffPolicy | None = None
     auto_approve_readonly_cmds: bool | None = None
     auto_yield_gpu: bool | None = None
+    auto_learn_memory: bool | None = None
     command_policy: CommandPolicy | None = None
     allowed_command_prefixes: list[str] | None = None
     keep_original_image: bool | None = None

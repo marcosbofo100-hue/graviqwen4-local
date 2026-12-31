@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 import re
 import threading
 import time
@@ -13,6 +14,11 @@ from pathlib import Path
 from typing import Any, AsyncIterator, Awaitable, Callable
 
 from .agent_compaction import CompactionMixin
+from .background_review import (
+    evaluate_memory_review_trigger,
+    evaluate_skill_review_trigger,
+    run_background_memory_review,
+)
 from .agent_context import (
     _AUTO_SIMPLE_CONTINUATIONS,
     _BROAD_DISCOVERY_TOOLS,
@@ -37,6 +43,7 @@ from .config import Settings, load_ui_settings
 from .gpu_yield import GpuYieldManager
 from .llm_client import ContextSizeExceededError, LlamaClient, StreamResult, repair_json_args
 from .models import ChatTurnRequest
+from .project_recipes import detect_unattributed_verification_pipeline
 from .storage import Storage
 from .tools import (
     EXECUTE_TOOLS_SCHEMA,
@@ -72,6 +79,10 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
         self._cancel_events: dict[str, asyncio.Event] = {}
         self._thread_cancel_events: dict[str, threading.Event] = {}
         self._running_sessions: set[str] = set()
+        self._bg_review_tasks: dict[str, asyncio.Task[Any]] = {}
+        self._bg_review_cancels: dict[str, asyncio.Event] = {}
+        self._bg_review_scopes: dict[str, tuple[bool, bool]] = {}
+        self._enable_bg_review_in_tests: bool = False
 
     async def _resolve_vision_supported(self) -> bool:
         """Capacidad real de vision del servidor activo (fallback True si desconocida)."""
@@ -103,9 +114,197 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
         if t_ev is not None:
             t_ev.set()
             hit = True
+        bg_ev = self._bg_review_cancels.get(session_id)
+        bg_task = self._bg_review_tasks.get(session_id)
+        if bg_ev is not None:
+            bg_ev.set()
+        if bg_task is not None and not bg_task.done():
+            bg_task.cancel()
         if hit:
             self.approvals.cancel_session(session_id)
         return hit
+
+    async def cancel_background_reviews(
+        self,
+        *,
+        session_id: str | None = None,
+        mark_owed: bool = True,
+        timeout_s: float = 1.5,
+    ) -> None:
+        """Cancela revisiones de memoria en segundo plano para priorizar turnos del usuario."""
+        target_ids = (
+            [session_id]
+            if session_id is not None
+            else list(self._bg_review_tasks.keys())
+        )
+        pending_tasks: list[asyncio.Task[Any]] = []
+        for sid in target_ids:
+            ev = self._bg_review_cancels.get(sid)
+            if ev is not None:
+                ev.set()
+            task = self._bg_review_tasks.get(sid)
+            if task is not None and not task.done():
+                if mark_owed:
+                    mem_scope, skill_scope = self._bg_review_scopes.get(sid, (True, False))
+                    try:
+                        self.storage.update_session_memory_review_state(
+                            sid,
+                            owed=True if mem_scope else None,
+                            skill_owed=True if skill_scope else None,
+                        )
+                    except Exception:
+                        pass
+                task.cancel()
+                pending_tasks.append(task)
+        if pending_tasks:
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*pending_tasks, return_exceptions=True),
+                    timeout=timeout_s,
+                )
+            except asyncio.TimeoutError:
+                pass
+
+    def _schedule_background_memory_review(
+        self,
+        *,
+        session_id: str,
+        project_id: str,
+        project_root: Path,
+        session: dict[str, Any],
+        is_scratch: bool,
+        mode: str,
+        user_text: str,
+        iterations: int,
+        had_edited_files: bool,
+        had_verified_commands: bool,
+        tools_schema: list[dict[str, Any]] | None,
+        resolved_effort: str,
+        prune_tools_before_rowid: int,
+        include_media: bool,
+        emit_event: Callable[[dict[str, Any]], Awaitable[None]],
+    ) -> asyncio.Task[Any] | None:
+        """Evalua si corresponde revision automatica de memoria y lanza el fork KV-safe."""
+        if os.environ.get("PYTEST_CURRENT_TEST") and not self._enable_bg_review_in_tests:
+            return None
+        ui_cfg = load_ui_settings(self.settings.ui_settings_path)
+        if not bool(ui_cfg.get("auto_learn_memory", True)):
+            return None
+
+        prev_turns = int(session.get("turns_since_memory_review") or 0)
+        owed = bool(session.get("memory_review_owed") or 0)
+        next_turns = prev_turns + 1
+        prev_skill_iters = int(session.get("iters_since_skill_review") or 0)
+        skill_owed = bool(session.get("skill_review_owed") or 0)
+        tool_iters_this_turn = max(0, int(iterations) - 1)
+        next_skill_iters = prev_skill_iters + tool_iters_this_turn
+
+        should_mem, mem_reason = evaluate_memory_review_trigger(
+            turns_since=next_turns,
+            owed=owed,
+            user_text=user_text,
+            iterations=iterations,
+            had_edited_files=had_edited_files,
+            had_verified_commands=had_verified_commands,
+        )
+        should_skill, skill_reason = evaluate_skill_review_trigger(
+            iters_since_skill=next_skill_iters,
+            skill_owed=skill_owed,
+            user_text=user_text,
+            iterations=iterations,
+            had_edited_files=had_edited_files,
+            had_verified_commands=had_verified_commands,
+        )
+        if not should_mem and not should_skill:
+            try:
+                self.storage.update_session_memory_review_state(
+                    session_id,
+                    turns_since=next_turns,
+                    iters_since_skill=next_skill_iters,
+                )
+            except Exception:
+                pass
+            return None
+
+        # Si la GPU esta cedida (Auto-Yield / ComfyUI activo), NO recargar Basalt solo para revisar
+        # memoria/skills: diferir la revision marcando deuda para el proximo turno activo del usuario.
+        if self.gpu_yield is not None and self.gpu_yield.state != "active":
+            try:
+                self.storage.update_session_memory_review_state(
+                    session_id,
+                    turns_since=next_turns if not should_mem else None,
+                    owed=True if should_mem else None,
+                    iters_since_skill=next_skill_iters if not should_skill else None,
+                    skill_owed=True if should_skill else None,
+                )
+            except Exception:
+                pass
+            return None
+
+        # Preservar el contador del ambito que NO se dispara en esta pasada para evitar perdida de cadencia.
+        if not should_mem or not should_skill:
+            try:
+                self.storage.update_session_memory_review_state(
+                    session_id,
+                    turns_since=next_turns if not should_mem else None,
+                    iters_since_skill=next_skill_iters if not should_skill else None,
+                )
+            except Exception:
+                pass
+        reason = "+".join(r for r in (mem_reason, skill_reason) if r) or "auto"
+
+        existing_task = self._bg_review_tasks.get(session_id)
+        if existing_task is not None and not existing_task.done():
+            return existing_task
+
+        latest_session = self.storage.get_session(session_id) or session
+        history = self.storage.list_recent_llm_messages(
+            session_id,
+            int(latest_session.get("compacted_before_rowid") or 0),
+        )
+        base_messages = self._build_llm_messages(
+            project_root=project_root,
+            session=latest_session,
+            history=history,
+            mode=mode,
+            is_scratch=is_scratch,
+            prune_tools_before_rowid=prune_tools_before_rowid,
+            include_media=include_media,
+        )
+        bg_cancel = asyncio.Event()
+        self._bg_review_cancels[session_id] = bg_cancel
+        self._bg_review_scopes[session_id] = (should_mem, should_skill)
+        global_skills_dir = self.settings.db_path.parent / "skills"
+
+        task = asyncio.create_task(
+            run_background_memory_review(
+                orchestrator=self,
+                session_id=session_id,
+                project_id=project_id,
+                is_scratch=is_scratch,
+                base_messages=base_messages,
+                tools_schema=tools_schema,
+                resolved_effort=resolved_effort,
+                trigger_reason=reason,
+                cancel_ev=bg_cancel,
+                emit_event=emit_event,
+                review_memory=should_mem,
+                review_skills=should_skill,
+                global_skills_dir=global_skills_dir,
+                project_root=project_root,
+            )
+        )
+        self._bg_review_tasks[session_id] = task
+
+        def _cleanup(done_task: asyncio.Task[Any]) -> None:
+            if self._bg_review_tasks.get(session_id) is done_task:
+                self._bg_review_tasks.pop(session_id, None)
+            if self._bg_review_cancels.get(session_id) is bg_cancel:
+                self._bg_review_cancels.pop(session_id, None)
+                self._bg_review_scopes.pop(session_id, None)
+
+        task.add_done_callback(_cleanup)
+        return task
 
     @asynccontextmanager
     async def _inference_turn(
@@ -481,6 +680,9 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
         if session_id in self._running_sessions:
             raise RuntimeError("Ya hay una ejecucion activa en esta sesion.")
 
+        # Prioridad absoluta al primer plano: cancelar cualquier revision silenciosa antes de tomar el GPU/lock.
+        await self.cancel_background_reviews(mark_owed=True)
+
         session = self.storage.get_session(session_id)
         if not session:
             raise KeyError(f"Sesion no encontrada: {session_id}")
@@ -505,7 +707,10 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                 reasoning_effort=req.reasoning_effort,
             )
             if not session.get("frozen_system_prefix"):
-                fresh_prefix = build_system_prefix(project_root)
+                fresh_prefix = build_system_prefix(
+                    project_root,
+                    global_skills_dir=self.settings.db_path.parent / "skills",
+                )
                 self.storage.update_session_settings(
                     session_id,
                     frozen_system_prefix=fresh_prefix,
@@ -568,6 +773,11 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                     self.storage.update_session_settings(session_id, compacted_summary=cleaned_sum)
                     session = {**session, "compacted_summary": cleaned_sum}
 
+            initial_user_memories = (
+                self.storage.list_user_memories(limit=12)
+                if (is_initial_turn and self.settings.ctx_size >= 4096)
+                else []
+            )
             initial_project_memories = (
                 self.storage.list_project_memories(project["id"], limit=12)
                 if (is_initial_turn and not project.get("is_scratch") and self.settings.ctx_size >= 4096)
@@ -583,6 +793,7 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                 is_initial_turn=is_initial_turn,
                 prior_outlined_paths=prior_outlined_paths,
                 project_memories=initial_project_memories,
+                user_memories=initial_user_memories,
             )
             user_msg = self.storage.add_message(
                 session_id,
@@ -672,6 +883,8 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                 gpu_yield=self.gpu_yield,
                 auto_yield_gpu=effective_auto_yield_gpu,
                 cancel_event=thread_cancel_ev,
+                global_skills_dir=self.settings.db_path.parent / "skills",
+                is_scratch=bool(project.get("is_scratch")),
             )
             if effective_mode == "plan":
                 active_tools = PLAN_TOOLS_SCHEMA
@@ -721,7 +934,7 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
             verification_gate_count = 0
             max_quality_review_count = 0
             pending_verification_note: str | None = None
-            pure_readonly_tools = {"list_dir", "find_files", "grep_search", "read_file", "file_outline", "inspect_image", "render_preview", "update_steps", "search_memory"}
+            pure_readonly_tools = {"list_dir", "find_files", "grep_search", "read_file", "file_outline", "inspect_image", "render_preview", "update_steps", "search_memory", "search_sessions"}
 
             def _tool_signature(name: str, args: dict[str, Any]) -> tuple[str, str]:
                 """Firma estable de una llamada de herramienta.
@@ -780,7 +993,10 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                     )
                     if int(session.get("compacted_before_rowid") or 0) != prev_rowid:
                         if not session.get("frozen_system_prefix"):
-                            refreshed_prefix = build_system_prefix(project_root)
+                            refreshed_prefix = build_system_prefix(
+                                project_root,
+                                global_skills_dir=self.settings.db_path.parent / "skills",
+                            )
                             self.storage.update_session_settings(
                                 session_id,
                                 frozen_system_prefix=refreshed_prefix,
@@ -866,7 +1082,10 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                         )
                         if int(session.get("compacted_before_rowid") or 0) != prev_rowid:
                             if not session.get("frozen_system_prefix"):
-                                refreshed_prefix = build_system_prefix(project_root)
+                                refreshed_prefix = build_system_prefix(
+                                    project_root,
+                                    global_skills_dir=self.settings.db_path.parent / "skills",
+                                )
                                 self.storage.update_session_settings(
                                     session_id,
                                     frozen_system_prefix=refreshed_prefix,
@@ -1233,7 +1452,10 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                         )
                         if int(session.get("compacted_before_rowid") or 0) != prev_rowid:
                             if not session.get("frozen_system_prefix"):
-                                refreshed_prefix = build_system_prefix(project_root)
+                                refreshed_prefix = build_system_prefix(
+                                    project_root,
+                                    global_skills_dir=self.settings.db_path.parent / "skills",
+                                )
                                 self.storage.update_session_settings(
                                     session_id,
                                     frozen_system_prefix=refreshed_prefix,
@@ -1414,6 +1636,24 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                             "verification": verification_summary,
                         }
                     )
+                    if slash_directive != "learn" and not consultative_pause_active and not cancel_ev.is_set():
+                        self._schedule_background_memory_review(
+                            session_id=session_id,
+                            project_id=project["id"],
+                            project_root=project_root,
+                            session=session,
+                            is_scratch=bool(project.get("is_scratch")),
+                            mode=req.mode,
+                            user_text=req.content,
+                            iterations=iteration,
+                            had_edited_files=bool(all_edited_files_in_turn),
+                            had_verified_commands=bool(verification_commands_passed),
+                            tools_schema=iter_tools,
+                            resolved_effort=iter_reasoning_effort,
+                            prune_tools_before_rowid=prune_tools_before_rowid,
+                            include_media=vision_supported,
+                            emit_event=emit_event,
+                        )
                     return {
                         "status": "completed",
                         "message": final_assistant,
@@ -1712,8 +1952,12 @@ class AgentOrchestrator(MessageBuildingMixin, CompactionMixin):
                             for ek in [k for k in repeated_error_counts if k[0] == "run_command" and k[1] == cmd_key]:
                                 repeated_error_counts.pop(ek, None)
                             if _is_verification_command(cmd_str):
-                                edited_code_files_since_verify.clear()
-                                verification_commands_passed.append(cmd_str[:120])
+                                pipe_warn = detect_unattributed_verification_pipeline(cmd_str)
+                                if pipe_warn:
+                                    pending_verification_note = f"[VERIFICACION NO ATRIBUIBLE: {pipe_warn}]"
+                                else:
+                                    edited_code_files_since_verify.clear()
+                                    verification_commands_passed.append(cmd_str[:120])
                         elif "ok" in cmd_out:
                             consecutive_cmd_failures += 1
                             err_sig = _normalize_error_sig("run_command", item_args, cmd_out)

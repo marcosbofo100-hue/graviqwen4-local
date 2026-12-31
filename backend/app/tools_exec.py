@@ -187,3 +187,54 @@ def execute_powershell_command(
         return -1, stdout, combined_err
 
     return int(proc.returncode or 0), stdout, stderr
+
+
+def spill_large_output(
+    project_root: Path,
+    text: str,
+    *,
+    stream: str = "stdout",
+    max_inline_chars: int = 8000,
+    max_kept_logs: int = 25,
+) -> tuple[str, str | None]:
+    """Si una salida supera `max_inline_chars`, guarda el texto completo en `.qwen4/tool_logs/`
+    y devuelve inicio + fin + ruta relativa para inspeccion con `grep_search`/`read_file`."""
+    if not text or len(text) <= max_inline_chars:
+        return text, None
+
+    log_rel: str | None = None
+    try:
+        logs_dir = (project_root / ".qwen4" / "tool_logs").resolve()
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y%m%d_%H%M%S")
+        nonce = f"{time.time_ns() % 1_000_000:06d}"
+        safe_stream = "stderr" if stream == "stderr" else "stdout"
+        fname = f"{stamp}_{nonce}_{safe_stream}.log"
+        log_path = logs_dir / fname
+        log_path.write_text(text, encoding="utf-8", errors="replace")
+        log_rel = f".qwen4/tool_logs/{fname}"
+
+        # Podar logs antiguos para no acumular basura en disco.
+        existing = sorted(
+            (p for p in logs_dir.glob("*.log") if p.is_file()),
+            key=lambda p: p.stat().st_mtime_ns,
+            reverse=True,
+        )
+        for old_p in existing[max_kept_logs:]:
+            try:
+                old_p.unlink()
+            except OSError:
+                pass
+    except OSError:
+        log_rel = None
+
+    head_len = int(max_inline_chars * 0.45)
+    tail_len = max_inline_chars - head_len
+    omitted = len(text) - head_len - tail_len
+    note = (
+        f"\n...[{omitted} caracteres omitidos; salida completa guardada en `{log_rel}` "
+        f"(usa `grep_search` o `read_file` si necesitas ver el detalle)]...\n"
+        if log_rel
+        else f"\n...[{omitted} caracteres omitidos]...\n"
+    )
+    return text[:head_len] + note + text[-tail_len:], log_rel

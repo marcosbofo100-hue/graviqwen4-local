@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import threading
 import time
@@ -214,6 +215,22 @@ class Storage:
                 conn.execute(
                     "ALTER TABLE sessions ADD COLUMN forked_from_message_id TEXT"
                 )
+            if "turns_since_memory_review" not in cols:
+                conn.execute(
+                    "ALTER TABLE sessions ADD COLUMN turns_since_memory_review INTEGER NOT NULL DEFAULT 0"
+                )
+            if "memory_review_owed" not in cols:
+                conn.execute(
+                    "ALTER TABLE sessions ADD COLUMN memory_review_owed INTEGER NOT NULL DEFAULT 0"
+                )
+            if "iters_since_skill_review" not in cols:
+                conn.execute(
+                    "ALTER TABLE sessions ADD COLUMN iters_since_skill_review INTEGER NOT NULL DEFAULT 0"
+                )
+            if "skill_review_owed" not in cols:
+                conn.execute(
+                    "ALTER TABLE sessions ADD COLUMN skill_review_owed INTEGER NOT NULL DEFAULT 0"
+                )
             diff_cols = {r["name"] for r in conn.execute("PRAGMA table_info(diffs)").fetchall()}
             if "review_status" not in diff_cols:
                 conn.execute(
@@ -242,13 +259,61 @@ class Storage:
                     content TEXT NOT NULL,
                     source_session_id TEXT,
                     verified INTEGER NOT NULL DEFAULT 1,
+                    auto_learned INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_project_memories_project
                     ON project_memories (project_id, updated_at DESC);
+                CREATE TABLE IF NOT EXISTS user_memories (
+                    id TEXT PRIMARY KEY,
+                    category TEXT NOT NULL DEFAULT 'preference',
+                    title TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    source_session_id TEXT,
+                    auto_learned INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_user_memories_updated
+                    ON user_memories (updated_at DESC);
                 """
             )
+            pm_cols = {r["name"] for r in conn.execute("PRAGMA table_info(project_memories)").fetchall()}
+            if "auto_learned" not in pm_cols:
+                conn.execute(
+                    "ALTER TABLE project_memories ADD COLUMN auto_learned INTEGER NOT NULL DEFAULT 0"
+                )
+
+            # Indice FTS5 episodico sobre mensajes (busqueda instantanea entre sesiones sin coste LLM).
+            try:
+                conn.executescript(
+                    """
+                    CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+                        content,
+                        content='messages',
+                        content_rowid='rowid',
+                        tokenize='unicode61 remove_diacritics 2'
+                    );
+                    CREATE TRIGGER IF NOT EXISTS messages_fts_ai AFTER INSERT ON messages BEGIN
+                        INSERT INTO messages_fts(rowid, content) VALUES (new.rowid, coalesce(new.content, ''));
+                    END;
+                    CREATE TRIGGER IF NOT EXISTS messages_fts_ad AFTER DELETE ON messages BEGIN
+                        INSERT INTO messages_fts(messages_fts, rowid, content) VALUES('delete', old.rowid, coalesce(old.content, ''));
+                    END;
+                    CREATE TRIGGER IF NOT EXISTS messages_fts_au AFTER UPDATE OF content ON messages BEGIN
+                        INSERT INTO messages_fts(messages_fts, rowid, content) VALUES('delete', old.rowid, coalesce(old.content, ''));
+                        INSERT INTO messages_fts(rowid, content) VALUES (new.rowid, coalesce(new.content, ''));
+                    END;
+                    """
+                )
+                msg_count = int(conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0])
+                fts_count = int(conn.execute("SELECT COUNT(*) FROM messages_fts").fetchone()[0])
+                if msg_count > 0 and fts_count == 0:
+                    conn.execute("INSERT INTO messages_fts(messages_fts) VALUES('rebuild')")
+                self._fts5_enabled = True
+            except sqlite3.OperationalError:
+                self._fts5_enabled = False
 
     # --- Projects ---
     @staticmethod
@@ -540,6 +605,199 @@ class Storage:
 
             created_row = conn.execute("SELECT * FROM sessions WHERE id = ?", (new_sid,)).fetchone()
             return self._decode_session(created_row), len(selected_rows)
+
+    @staticmethod
+    def _build_fts5_match_expr(query: str, *, mode: str = "and") -> str:
+        """Convierte texto libre en una consulta FTS5 segura (sin errores con simbolos C#, --flag, etc.)."""
+        tokens = [t for t in re.findall(r"[^\s\"'()*:^]+", (query or "").strip()) if len(t) >= 2][:8]
+        if not tokens:
+            return ""
+        escaped = ['"' + t.replace('"', '""') + '"' for t in tokens]
+        joiner = " AND " if (mode == "and" and len(escaped) <= 3) else " OR "
+        return joiner.join(escaped)
+
+    def search_sessions_fts(
+        self,
+        query: str,
+        *,
+        project_id: str | None = None,
+        exclude_session_id: str | None = None,
+        limit: int = 8,
+    ) -> list[dict[str, Any]]:
+        """Busqueda episodica FTS5 entre sesiones pasadas (deduplicada por sesion, 0 coste LLM)."""
+        clean_q = (query or "").strip()
+        if not clean_q:
+            return []
+        safe_limit = max(1, min(int(limit or 8), 25))
+        scan_limit = max(safe_limit * 6, 40)
+
+        rows: list[sqlite3.Row] = []
+        with self._connect() as conn:
+            if getattr(self, "_fts5_enabled", False):
+                for match_mode in ("and", "or"):
+                    fts_expr = self._build_fts5_match_expr(clean_q, mode=match_mode)
+                    if not fts_expr:
+                        continue
+                    clauses = ["messages_fts MATCH ?", "m.role IN ('user', 'assistant')"]
+                    params: list[Any] = [fts_expr]
+                    if project_id:
+                        clauses.append("s.project_id = ?")
+                        params.append(project_id)
+                    if exclude_session_id:
+                        clauses.append("m.session_id != ?")
+                        params.append(exclude_session_id)
+                    params.append(scan_limit)
+                    try:
+                        rows = conn.execute(
+                            f"""
+                            SELECT m.id AS message_id, m.session_id, s.title AS session_title,
+                                   s.project_id, p.name AS project_name,
+                                   m.role, m.content, m.created_at,
+                                   bm25(messages_fts) AS rank_score
+                            FROM messages_fts
+                            JOIN messages m ON m.rowid = messages_fts.rowid
+                            JOIN sessions s ON s.id = m.session_id
+                            JOIN projects p ON p.id = s.project_id
+                            WHERE {' AND '.join(clauses)}
+                            ORDER BY rank_score ASC, m.created_at DESC
+                            LIMIT ?
+                            """,
+                            tuple(params),
+                        ).fetchall()
+                    except sqlite3.OperationalError:
+                        rows = []
+                    if rows:
+                        break
+
+            if not rows:
+                # Fallback LIKE (tambien cubre simbolos cortos o queries exactas con puntuacion)
+                terms = [t for t in clean_q.lower().split() if len(t) >= 2][:4] or [clean_q.lower()]
+                clauses = ["m.role IN ('user', 'assistant')"]
+                params = []
+                if project_id:
+                    clauses.append("s.project_id = ?")
+                    params.append(project_id)
+                if exclude_session_id:
+                    clauses.append("m.session_id != ?")
+                    params.append(exclude_session_id)
+                like_clauses = []
+                for t in terms:
+                    like_clauses.append("lower(coalesce(m.content, '')) LIKE ?")
+                    params.append(f"%{t}%")
+                clauses.append("(" + " OR ".join(like_clauses) + ")")
+                params.append(scan_limit)
+                rows = conn.execute(
+                    f"""
+                    SELECT m.id AS message_id, m.session_id, s.title AS session_title,
+                           s.project_id, p.name AS project_name,
+                           m.role, m.content, m.created_at
+                    FROM messages m
+                    JOIN sessions s ON s.id = m.session_id
+                    JOIN projects p ON p.id = s.project_id
+                    WHERE {' AND '.join(clauses)}
+                    ORDER BY m.created_at DESC
+                    LIMIT ?
+                    """,
+                    tuple(params),
+                ).fetchall()
+
+        seen_sessions: set[str] = set()
+        results: list[dict[str, Any]] = []
+        q_terms = [t.lower() for t in re.findall(r"[^\s]+", clean_q) if len(t) >= 2] or [clean_q.lower()]
+        for r in rows:
+            sid = str(r["session_id"])
+            if sid in seen_sessions:
+                continue
+            seen_sessions.add(sid)
+            text = str(r["content"] or "")
+            low = text.lower()
+            pos = -1
+            for qt in q_terms:
+                pos = low.find(qt)
+                if pos >= 0:
+                    break
+            if pos >= 0:
+                start = max(0, pos - 90)
+                end = min(len(text), pos + 180)
+                snippet = ("..." if start > 0 else "") + text[start:end].strip() + ("..." if end < len(text) else "")
+            else:
+                snippet = text[:240].strip() + ("..." if len(text) > 240 else "")
+            results.append(
+                {
+                    "session_id": sid,
+                    "session_title": r["session_title"],
+                    "project_id": r["project_id"],
+                    "project_name": r["project_name"],
+                    "message_id": r["message_id"],
+                    "role": r["role"],
+                    "created_at": r["created_at"],
+                    "snippet": snippet,
+                }
+            )
+            if len(results) >= safe_limit:
+                break
+        return results
+
+    def read_session_window(
+        self,
+        session_id: str,
+        *,
+        around_message_id: str | None = None,
+        window: int = 4,
+        max_chars_per_msg: int = 1200,
+    ) -> dict[str, Any] | None:
+        """Lee una ventana acotada (+/- window) de mensajes user/assistant de una sesion pasada."""
+        sess = self.get_session(session_id)
+        if not sess:
+            return None
+        eff_window = max(1, min(int(window or 4), 10))
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT rowid AS _rowid, id, role, content, created_at
+                FROM messages
+                WHERE session_id = ? AND role IN ('user', 'assistant')
+                ORDER BY created_at ASC, rowid ASC
+                """,
+                (session_id,),
+            ).fetchall()
+        total = len(rows)
+        if total == 0:
+            return {
+                "session_id": session_id,
+                "session_title": sess["title"],
+                "total_messages": 0,
+                "messages": [],
+            }
+        if around_message_id:
+            anchor_idx = next((i for i, r in enumerate(rows) if str(r["id"]) == around_message_id), total - 1)
+            start = max(0, anchor_idx - eff_window)
+            end = min(total, anchor_idx + eff_window + 1)
+        else:
+            start = max(0, total - (eff_window * 2))
+            end = total
+        sliced = rows[start:end]
+        out_msgs: list[dict[str, Any]] = []
+        for r in sliced:
+            txt = str(r["content"] or "").strip()
+            if len(txt) > max_chars_per_msg:
+                half = max_chars_per_msg // 2
+                txt = txt[:half] + "\n...[truncado]...\n" + txt[-half:]
+            out_msgs.append(
+                {
+                    "message_id": r["id"],
+                    "role": r["role"],
+                    "created_at": r["created_at"],
+                    "content": txt,
+                }
+            )
+        return {
+            "session_id": session_id,
+            "session_title": sess["title"],
+            "total_messages": total,
+            "range": [start + 1, end],
+            "messages": out_msgs,
+        }
 
     def search_project_messages(
         self,
@@ -1196,6 +1454,40 @@ class Storage:
         return {"removed_rows": removed_rows, "removed_files": removed_files}
 
     # --- Project Memories (persistent verified knowledge per project) ---
+    @staticmethod
+    def _decode_project_memory(row: sqlite3.Row) -> dict[str, Any]:
+        item = dict(row)
+        item["scope"] = "project"
+        item["verified"] = bool(item.get("verified", 1))
+        item["auto_learned"] = bool(item.get("auto_learned", 0))
+        return item
+
+    @staticmethod
+    def _decode_user_memory(row: sqlite3.Row) -> dict[str, Any]:
+        item = dict(row)
+        item["scope"] = "user"
+        item["auto_learned"] = bool(item.get("auto_learned", 0))
+        return item
+
+    def get_project_memory_by_title(self, project_id: str, title: str) -> dict[str, Any] | None:
+        clean_title = " ".join(str(title or "").split()).strip()[:120]
+        if not clean_title:
+            return None
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM project_memories WHERE project_id = ? AND lower(trim(title)) = lower(trim(?)) LIMIT 1",
+                (project_id, clean_title),
+            ).fetchone()
+        return self._decode_project_memory(row) if row is not None else None
+
+    def get_project_memory(self, project_id: str, memory_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM project_memories WHERE project_id = ? AND id = ? LIMIT 1",
+                (project_id, memory_id),
+            ).fetchone()
+        return self._decode_project_memory(row) if row is not None else None
+
     def upsert_project_memory(
         self,
         project_id: str,
@@ -1205,6 +1497,7 @@ class Storage:
         category: str = "fact",
         source_session_id: str | None = None,
         verified: bool = True,
+        auto_learned: bool = False,
         max_per_project: int = 50,
     ) -> dict[str, Any]:
         """Guarda o actualiza un hecho verificado persistente asociado al proyecto."""
@@ -1224,20 +1517,20 @@ class Storage:
                 conn.execute(
                     """
                     UPDATE project_memories
-                    SET category = ?, title = ?, content = ?, source_session_id = ?, verified = ?, updated_at = ?
+                    SET category = ?, title = ?, content = ?, source_session_id = ?, verified = ?, auto_learned = ?, updated_at = ?
                     WHERE id = ?
                     """,
-                    (clean_cat, clean_title, clean_content, source_session_id, 1 if verified else 0, now, mem_id),
+                    (clean_cat, clean_title, clean_content, source_session_id, 1 if verified else 0, 1 if auto_learned else 0, now, mem_id),
                 )
             else:
                 mem_id = new_id()
                 conn.execute(
                     """
                     INSERT INTO project_memories (
-                        id, project_id, category, title, content, source_session_id, verified, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        id, project_id, category, title, content, source_session_id, verified, auto_learned, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (mem_id, project_id, clean_cat, clean_title, clean_content, source_session_id, 1 if verified else 0, now, now),
+                    (mem_id, project_id, clean_cat, clean_title, clean_content, source_session_id, 1 if verified else 0, 1 if auto_learned else 0, now, now),
                 )
                 if max_per_project > 0:
                     conn.execute(
@@ -1254,9 +1547,7 @@ class Storage:
                     )
             row = conn.execute("SELECT * FROM project_memories WHERE id = ?", (mem_id,)).fetchone()
         assert row is not None
-        out = dict(row)
-        out["verified"] = bool(out.get("verified", 1))
-        return out
+        return self._decode_project_memory(row)
 
     def list_project_memories(
         self,
@@ -1289,12 +1580,7 @@ class Storage:
                 f"SELECT * FROM project_memories WHERE {where_sql} ORDER BY updated_at DESC, rowid DESC LIMIT ?",
                 tuple(params),
             ).fetchall()
-        out: list[dict[str, Any]] = []
-        for r in rows:
-            item = dict(r)
-            item["verified"] = bool(item.get("verified", 1))
-            out.append(item)
-        return out
+        return [self._decode_project_memory(r) for r in rows]
 
     def delete_project_memory(self, project_id: str, memory_id: str) -> bool:
         with self._connect() as conn:
@@ -1303,6 +1589,153 @@ class Storage:
                 (project_id, memory_id),
             )
             return int(cur.rowcount or 0) > 0
+
+    # --- Global User Memories (persistent profile/preferences across ALL projects) ---
+    def get_user_memory_by_title(self, title: str) -> dict[str, Any] | None:
+        clean_title = " ".join(str(title or "").split()).strip()[:120]
+        if not clean_title:
+            return None
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM user_memories WHERE lower(trim(title)) = lower(trim(?)) LIMIT 1",
+                (clean_title,),
+            ).fetchone()
+        return self._decode_user_memory(row) if row is not None else None
+
+    def get_user_memory(self, memory_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM user_memories WHERE id = ? LIMIT 1",
+                (memory_id,),
+            ).fetchone()
+        return self._decode_user_memory(row) if row is not None else None
+
+    def upsert_user_memory(
+        self,
+        *,
+        title: str,
+        content: str,
+        category: str = "preference",
+        source_session_id: str | None = None,
+        auto_learned: bool = False,
+        max_entries: int = 40,
+    ) -> dict[str, Any]:
+        """Guarda o actualiza una preferencia o dato global del usuario valido en todos los proyectos."""
+        clean_title = " ".join(str(title or "").split()).strip()[:120]
+        clean_content = str(content or "").strip()[:1200]
+        clean_cat = str(category or "preference").strip().lower()[:32] or "preference"
+        if not clean_title or not clean_content:
+            raise ValueError("title y content son obligatorios para guardar memoria de usuario.")
+        now = utc_now()
+        with self._connect() as conn:
+            existing = conn.execute(
+                "SELECT id FROM user_memories WHERE lower(trim(title)) = lower(trim(?)) LIMIT 1",
+                (clean_title,),
+            ).fetchone()
+            if existing is not None:
+                mem_id = str(existing["id"])
+                conn.execute(
+                    """
+                    UPDATE user_memories
+                    SET category = ?, title = ?, content = ?, source_session_id = ?, auto_learned = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (clean_cat, clean_title, clean_content, source_session_id, 1 if auto_learned else 0, now, mem_id),
+                )
+            else:
+                mem_id = new_id()
+                conn.execute(
+                    """
+                    INSERT INTO user_memories (
+                        id, category, title, content, source_session_id, auto_learned, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (mem_id, clean_cat, clean_title, clean_content, source_session_id, 1 if auto_learned else 0, now, now),
+                )
+                if max_entries > 0:
+                    conn.execute(
+                        """
+                        DELETE FROM user_memories
+                        WHERE id NOT IN (
+                            SELECT id FROM user_memories
+                            ORDER BY updated_at DESC, rowid DESC
+                            LIMIT ?
+                        )
+                        """,
+                        (max_entries,),
+                    )
+            row = conn.execute("SELECT * FROM user_memories WHERE id = ?", (mem_id,)).fetchone()
+        assert row is not None
+        return self._decode_user_memory(row)
+
+    def list_user_memories(
+        self,
+        *,
+        query: str | None = None,
+        category: str | None = None,
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        """Lista o busca memorias globales del usuario ordenadas por mas recientes."""
+        eff_limit = max(1, min(50, int(limit or 20)))
+        clauses: list[str] = ["1 = 1"]
+        params: list[Any] = []
+        if category and str(category).strip():
+            clauses.append("lower(category) = lower(?)")
+            params.append(str(category).strip())
+        if query and str(query).strip():
+            terms = [t for t in str(query).strip().lower().split() if len(t) >= 2][:6]
+            if terms:
+                term_sql = []
+                for term in terms:
+                    like = f"%{term}%"
+                    term_sql.append("(lower(title) LIKE ? OR lower(content) LIKE ? OR lower(category) LIKE ?)")
+                    params.extend([like, like, like])
+                clauses.append("(" + " OR ".join(term_sql) + ")")
+        where_sql = " AND ".join(clauses)
+        params.append(eff_limit)
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM user_memories WHERE {where_sql} ORDER BY updated_at DESC, rowid DESC LIMIT ?",
+                tuple(params),
+            ).fetchall()
+        return [self._decode_user_memory(r) for r in rows]
+
+    def delete_user_memory(self, memory_id: str) -> bool:
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM user_memories WHERE id = ?", (memory_id,))
+            return int(cur.rowcount or 0) > 0
+
+    def update_session_memory_review_state(
+        self,
+        session_id: str,
+        *,
+        turns_since: int | None = None,
+        owed: bool | None = None,
+        iters_since_skill: int | None = None,
+        skill_owed: bool | None = None,
+    ) -> None:
+        sets: list[str] = []
+        params: list[Any] = []
+        if turns_since is not None:
+            sets.append("turns_since_memory_review = ?")
+            params.append(max(0, int(turns_since)))
+        if owed is not None:
+            sets.append("memory_review_owed = ?")
+            params.append(1 if owed else 0)
+        if iters_since_skill is not None:
+            sets.append("iters_since_skill_review = ?")
+            params.append(max(0, int(iters_since_skill)))
+        if skill_owed is not None:
+            sets.append("skill_review_owed = ?")
+            params.append(1 if skill_owed else 0)
+        if not sets:
+            return
+        params.append(session_id)
+        with self._connect() as conn:
+            conn.execute(
+                f"UPDATE sessions SET {', '.join(sets)} WHERE id = ?",
+                tuple(params),
+            )
 
     def maintain(self, *, run_vacuum: bool = False) -> None:
         """Ejecuta optimizacion y checkpoint WAL sobre SQLite (y VACUUM opcional)."""

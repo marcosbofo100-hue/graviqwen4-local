@@ -13,13 +13,15 @@ from pathlib import Path
 from typing import Any
 
 from .models import EditorContextIn
+from .project_recipes import build_verification_hint_for_files, format_project_facts_block
+from .skill_manager import discover_global_skills_catalog
 from .tools import extract_file_outline_sync
 from .workspace import WorkspaceSecurityError, list_all_files, read_project_rules, resolve_safe_path
 
-_DISCOVERY_TOOLS = {"list_dir", "find_files", "grep_search", "read_file", "file_outline", "inspect_image", "render_preview", "search_memory"}
+_DISCOVERY_TOOLS = {"list_dir", "find_files", "grep_search", "read_file", "file_outline", "inspect_image", "render_preview", "search_memory", "search_sessions"}
 _CONSULTATIVE_READONLY_TOOLS = frozenset(_DISCOVERY_TOOLS)
 _BROAD_DISCOVERY_TOOLS = {"list_dir", "find_files", "grep_search"}
-_PRODUCTIVE_ACTION_TOOLS = {"write_file", "edit_file", "delete_file", "run_subagent", "ask_question", "save_artifact", "present_preview", "remember_fact"}
+_PRODUCTIVE_ACTION_TOOLS = {"write_file", "edit_file", "delete_file", "run_subagent", "ask_question", "save_artifact", "present_preview", "remember_fact", "skill_manage"}
 _VERIFIABLE_CODE_EXTENSIONS = frozenset({
     ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
     ".ps1", ".psm1", ".go", ".rs", ".java", ".cs", ".c", ".cpp", ".h", ".hpp",
@@ -39,36 +41,8 @@ def _is_verification_command(command: str) -> bool:
 
 
 def _detect_project_verification_hint(project_root: Path, edited_files: list[str]) -> str | None:
-    """Detecta si el proyecto tiene suite de tests o build aplicable a los archivos editados."""
-    if not edited_files or not project_root.exists():
-        return None
-    exts = {Path(p).suffix.lower() for p in edited_files}
-    hints: list[str] = []
-
-    if ".py" in exts:
-        has_py_suite = any(
-            (project_root / marker).exists()
-            for marker in ("tests", "backend/tests", "pytest.ini", "pyproject.toml", "setup.cfg", "tox.ini")
-        )
-        if has_py_suite:
-            hints.append("pytest (o compilacion/tests de los modulos Python modificados)")
-
-    if exts & {".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"}:
-        has_js_suite = any(
-            (project_root / marker).exists()
-            for marker in ("package.json", "frontend/package.json", "tsconfig.json", "frontend/tsconfig.json")
-        )
-        if has_js_suite:
-            hints.append("build/typecheck o tests del proyecto JS/TS (`npm run build` / `tsc --noEmit`)")
-
-    if ".rs" in exts and (project_root / "Cargo.toml").exists():
-        hints.append("`cargo check` / `cargo test`")
-    if ".go" in exts and (project_root / "go.mod").exists():
-        hints.append("`go test ./...`")
-    if (exts & {".ps1", ".psm1"}) and any((project_root / m).exists() for m in ("tests", "backend/tests")):
-        hints.append("validacion sintactica/pruebas de PowerShell")
-
-    return " y ".join(hints) if hints else None
+    """Detecta comandos reales de tests/build aplicables a los archivos editados."""
+    return build_verification_hint_for_files(project_root, edited_files)
 _SHELL_PIPE_DISPLAY_VERBS = {
     "select-object",
     "select",
@@ -706,6 +680,33 @@ def _format_editor_context_note(editor_context: EditorContextIn | None) -> str:
     return "\n\n[Contexto del editor IDE: " + " | ".join(parts) + "]"
 
 
+def _format_user_memory_note(memories: list[dict[str, Any]] | None, *, max_chars: int = 1200) -> str:
+    """Formatea preferencias y perfil global del usuario (valido en todos los proyectos)."""
+    if not memories:
+        return ""
+    lines: list[str] = []
+    used = 0
+    for m in memories:
+        cat = str(m.get("category") or "preference").strip()
+        title = str(m.get("title") or "").strip()
+        content = " ".join(str(m.get("content") or "").split()).strip()
+        if not title or not content:
+            continue
+        entry = f"- [{cat}] {title}: {content[:240]}"
+        if used + len(entry) + 1 > max_chars and lines:
+            break
+        lines.append(entry)
+        used += len(entry) + 1
+    if not lines:
+        return ""
+    return (
+        f"\n\n[Perfil y preferencias globales del usuario ({len(lines)} entradas; referencia personal — "
+        "respeta siempre el lenguaje, stack y requisitos del proyecto o peticion actual):\n"
+        + "\n".join(lines)
+        + "]"
+    )
+
+
 def _format_project_memory_note(memories: list[dict[str, Any]] | None, *, max_chars: int = 1600) -> str:
     """Formatea memorias verificadas del proyecto de forma compacta para inyeccion en turno inicial."""
     if not memories:
@@ -758,12 +759,16 @@ def _extract_slash_directive(user_text: str) -> tuple[str | None, str]:
     return None, user_text
 
 
-def build_system_prefix(project_root: Path) -> str:
+def build_system_prefix(project_root: Path, *, global_skills_dir: Path | None = None) -> str:
     """Construye un system prompt determinista e inmutable para maximizar Prefix Caching."""
     rules_text = read_project_rules(project_root)
+    global_skills = discover_global_skills_catalog(global_skills_dir) if global_skills_dir is not None else []
+    facts_line = format_project_facts_block(project_root)
     base = (
         "Eres un agente local de ingenieria de software estilo Antigravity ejecutandose en Windows 11.\n"
-        f"Proyecto activo (raiz confinada): {project_root}\n\n"
+        f"Proyecto activo (raiz confinada): {project_root}\n"
+        + (f"{facts_line}\n" if facts_line else "")
+        + "\n"
         "Reglas operativas obligatorias:\n"
         "1. Todas las rutas de archivos son relativas a la raiz del proyecto; nunca salgas de ella.\n"
         "2. Inspecciona siempre el codigo real con `list_dir`, `find_files`, `grep_search`, `file_outline` o `read_file` antes de editar; en archivos grandes (>300 lineas) usa `file_outline(path)` o `grep_search` primero en lugar de leer bloques secuenciales a ciegas. Agrupa lecturas o busquedas independientes en lotes compactos (2-4 archivos o rangos puntuales por turno, no 8-10 archivos completos a la vez para evitar recortes de contexto) y evita releer lo ya visible. NUNCA uses `run_command` (`python -c`, `Get-Content`, `Select-String`) para leer o buscar archivos.\n"
@@ -777,9 +782,23 @@ def build_system_prefix(project_root: Path) -> str:
         "10. Si al analizar la peticion y el codigo real detectas discrepancias, reglas de negocio ambiguas o multiples arquitecturas/flujos validos (que no deban adivinarse), llama a `ask_question` con 1 a 4 preguntas y opciones concretas (marcando la recomendada con `(Recomendada)`) antes de editar. Si el usuario responde a una pregunta tuya con otra pregunta, pide tu recomendacion o expresa dudas en lugar de confirmar, NO edites ni ejecutes cambios: analiza su duda (usando solo lectura si necesitas comprobar datos), respondelo en el chat con analisis, opciones y recomendacion clara, y espera su confirmacion. Si todo es inequivoco o trivial, actua sin preguntar.\n"
         "11. Si `edit_file`/`write_file` devuelve `syntax_warning`, corrigelo de inmediato antes de seguir. Si necesitas analisis numerico o multimedia en Python (cv2, ffprobe, JSON), ejecuta UN solo script completo que imprima todas las metricas juntas en lugar de multiples llamadas cortas y no dejes scripts temporales `_tmp_*` sin borrar en el proyecto. Antes de cerrar tu respuesta final o ejecutar `git commit`, verifica sintaxis/tests en verde (`exit_code == 0`) y marca todos los pasos de `update_steps` como `done`; NUNCA hagas `git commit` si los tests fallaron o se colgaron por timeout.\n"
         "12. En modo Ejecutar, `run_subagent` admite `mode='readonly'` (solo para aislar investigacion extensa o diagnosticos pesados exigiendo rutas, lineas, simbolos y cifras exactas) y `mode='review'` (auditoria adversarial independiente con contexto limpio sobre los diffs aplicados antes de cerrar cambios complejos o en 2+ archivos criticos); aplica siempre tu mismo todas las ediciones de codigo.\n"
-        "13. Usa `remember_fact` unicamente para guardar hechos verificados utiles para futuras sesiones del proyecto (comandos de test/build confirmados en verde, restricciones estrictas del usuario o causas raiz resueltas); consulta `search_memory` cuando necesites revisar conocimiento previo del proyecto.\n"
+        "13. Usa `remember_fact` para hechos verificados (`scope='project'` o `scope='user'`), `search_memory` para consultarlos, `search_sessions` para recordar chats pasados (FTS5) y `skill_manage` (`list`/`view`/`create`/`patch`) para leer o mejorar habilidades reutilizables.\n"
         "14. Cuando el usuario pida disenos web, plantillas o varias alternativas visuales (ej. 3 o 5 variantes de una pagina, landing o dashboard), crea cada alternativa como un archivo `.html` (o `.svg`) autocontenido (CSS/JS nativo inline para funcionar tambien offline) usando `write_file` y al terminar llama SIEMPRE a `present_preview` con la lista de archivos para abrir automaticamente la pestana interactiva en el IDE."
     )
+    if global_skills:
+        skill_lines = [
+            "Skills globales del usuario disponibles bajo demanda "
+            "(usa `skill_manage(action='view', name='...')` SOLO cuando la tarea aplique):"
+        ]
+        used = len(skill_lines[0])
+        for sk in global_skills:
+            line = f"- [skill global] `{sk['name']}`: {sk['description']}"
+            if used + len(line) + 1 > 1600 and len(skill_lines) > 1:
+                skill_lines.append("- ...(usa `skill_manage(action='list')` para ver mas)")
+                break
+            skill_lines.append(line)
+            used += len(line) + 1
+        base += "\n\n" + "\n".join(skill_lines)
     if rules_text:
         base += f"\n\nReglas del proyecto (AGENTS.md):\n{rules_text}"
     return base

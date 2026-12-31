@@ -24,6 +24,7 @@ DEFAULT_UI_SETTINGS: dict[str, Any] = {
     "diff_policy": "auto",
     "auto_approve_readonly_cmds": True,
     "auto_yield_gpu": False,
+    "auto_learn_memory": True,
     "command_policy": "smart",
     "allowed_command_prefixes": [],
     "keep_original_image": False,

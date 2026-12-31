@@ -19,6 +19,7 @@ param(
     [int]$MaxRunning = 1,
     [int]$IdleUnloadSeconds = 0,
     [string]$ApiKeyFile = "",
+    [string]$Adapter = "",
     [switch]$AllowLan,
     [switch]$NoExpertProfileSave,
     [switch]$NoVision,
@@ -73,6 +74,40 @@ function Resolve-BasaltDir([string]$Explicit, [string]$PackHint = "") {
         }
     }
     if ($candidates.Count -gt 0) { return $candidates[0] }
+    return ""
+}
+
+function Resolve-BasaltAdapter([string]$Explicit, [string]$ModelFileName) {
+    $val = if ($Explicit) { $Explicit.Trim() } else { "" }
+    if (-not $val -or $val -eq "off" -or $val -eq "none") {
+        return ""
+    }
+    if ($val -ne "auto") {
+        if (-not (Test-Path $val)) {
+            throw "No se encontro el adaptador LoRA especificado: $val"
+        }
+        return (Resolve-Path $val).Path
+    }
+    $modelsRoot = if ($env:QWEN4_MODELS_DIR) { $env:QWEN4_MODELS_DIR } else { "C:\models" }
+    $adaptersDir = Join-Path $modelsRoot "basalt\adapters"
+    if (-not (Test-Path $adaptersDir)) {
+        return ""
+    }
+    $patterns = @()
+    if ($ModelFileName -match "muse[-_]?glimmer") {
+        $patterns = @("*Muse*Hermes*LoRA*.gguf", "*Muse*LoRA*.gguf", "*Muse*.gguf")
+    } elseif ($ModelFileName -match "qwen4|flash[-_]?next") {
+        $patterns = @("*Qwen4*LoRA*.gguf", "*Qwen4*.gguf")
+    } elseif ($ModelFileName -match "mistral[-_]?5|nemochonk") {
+        $patterns = @("*Mistral*5*LoRA*.gguf", "*Mistral*5*.gguf")
+    }
+    foreach ($pat in $patterns) {
+        $found = Get-ChildItem $adaptersDir -Filter $pat -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.Length -gt 0 } |
+            Sort-Object LastWriteTime -Descending |
+            Select-Object -First 1
+        if ($found) { return $found.FullName }
+    }
     return ""
 }
 
@@ -204,6 +239,11 @@ $profileFile = Join-Path $profilesDir "$safeStem.prof"
 $isDenseMuse = ($modelName -match "muse[-_]?glimmer")
 $isMistral5 = ($modelName -match "mistral[-_]?5|nemochonk")
 $isQwen4 = ($modelName -match "qwen4|flash[-_]?next")
+$adapterInput = if ($PSBoundParameters.ContainsKey("Adapter")) { $Adapter } elseif ($env:BASALT_ADAPTER) { $env:BASALT_ADAPTER } else { "" }
+$resolvedAdapter = Resolve-BasaltAdapter $adapterInput $modelName
+if ($adapterInput -eq "auto" -and -not $resolvedAdapter) {
+    Write-Host "  Aviso LoRA : -Adapter auto solicitado, pero no hay .gguf compatible en C:\models\basalt\adapters." -ForegroundColor Yellow
+}
 $effectiveHost = $ListenHost
 $effectiveApiKeyFile = $ApiKeyFile
 $effectiveMaxRunning = $MaxRunning
@@ -432,6 +472,10 @@ if (-not $effNoVision) {
     $argsList += @("--vision", "dynamic")
 }
 
+if ($resolvedAdapter) {
+    $argsList += @("--adapter", $resolvedAdapter)
+}
+
 # Persistir perfil de expertos aprendido solo en modelos qwen4exp que soportan --expert-profile-save
 $profileTag = if ($isDenseMuse) { "dense" } elseif ($isQwen4) { "default" } else { "none" }
 if (-not $NoExpertProfileSave -and $isQwen4) {
@@ -482,6 +526,11 @@ if ($effIdleUnload -gt 0) {
 Write-Host "Iniciando Basalt en http://${effectiveHost}:${Port}..." -ForegroundColor Cyan
 Write-Host "  Motor      : Basalt ($resolvedDir)"
 Write-Host "  Modelo     : $modelName"
+if ($resolvedAdapter) {
+    $adapterName = [System.IO.Path]::GetFileName($resolvedAdapter)
+    $adapterMiB = [Math]::Round((Get-Item $resolvedAdapter).Length / 1MB, 1)
+    Write-Host "  LoRA       : $adapterName ($adapterMiB MiB)" -ForegroundColor Magenta
+}
 $idleTag = if ($effIdleUnload -gt 0) { " | IdleUnload=${effIdleUnload}s" } else { "" }
 $cacheTag = if ($ConversationCacheMiB -gt 0) { " | ConvCache=${ConversationCacheMiB}MiB" } else { "" }
 $diskCacheTag = if ($ConversationCacheDiskMiB -gt 0) { " | DiskKV=${ConversationCacheDiskMiB}MiB" } else { "" }

@@ -21,6 +21,7 @@ export interface UiSettings {
   diff_policy: DiffPolicy;
   auto_approve_readonly_cmds: boolean;
   auto_yield_gpu?: boolean;
+  auto_learn_memory?: boolean;
   command_policy: CommandPolicy;
   allowed_command_prefixes: string[];
   keep_original_image: boolean;
@@ -547,6 +548,7 @@ export interface WsEvent {
   restore_chat?: boolean;
   reverted_paths?: string[];
   gpu_yield?: Record<string, unknown>;
+  items?: AutoLearnedMemoryItem[];
 }
 
 export interface PendingQuestionItem {
@@ -635,4 +637,58 @@ export interface BtwItem {
 export interface SessionForkResponse {
   session: Session;
   copied_messages: number;
+}
+
+export type MemoryScope = 'user' | 'project';
+export type SkillScope = 'global' | 'project';
+export type MemoryModalTab = 'user' | 'project' | 'skills';
+
+export interface MemoryItem {
+  id: string;
+  scope: MemoryScope;
+  project_id?: string | null;
+  category: string;
+  title: string;
+  content: string;
+  source_session_id?: string | null;
+  auto_learned?: boolean;
+  verified?: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SkillItem {
+  id: string;
+  name: string;
+  slug: string;
+  scope: SkillScope;
+  description: string;
+  body?: string;
+  state: 'active' | 'stale' | 'archived';
+  archived: boolean;
+  locked: boolean;
+  auto_learned: boolean;
+  uses: number;
+  last_used_at?: string | null;
+  updated_at: string;
+  path?: string;
+}
+
+export interface AutoLearnedMemoryItem {
+  kind?: 'memory' | 'skill';
+  id: string;
+  scope: 'user' | 'project' | 'global';
+  project_id?: string | null;
+  name?: string;
+  category: string;
+  title: string;
+  content: string;
+  action: 'created' | 'updated';
+  previous?: {
+    category?: string;
+    title?: string;
+    content?: string;
+    auto_learned?: boolean;
+  } | null;
+  previous_content?: string | null;
 }
