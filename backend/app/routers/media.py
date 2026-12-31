@@ -12,9 +12,9 @@ from fastapi.responses import FileResponse
 
 from ..config import load_ui_settings
 from ..multimodal import process_image_frames, process_pdf, process_video
-from ..speech import refine_dictation_with_llm
+from ..speech import collect_project_symbols, rank_project_files, refine_dictation_with_llm
 from ..storage import new_id
-from ..workspace import list_directory_children
+from ..workspace import list_all_files
 from .deps import AppState
 
 
@@ -170,6 +170,8 @@ def register(app: FastAPI, st: AppState) -> None:
     async def transcribe_audio(
         file: UploadFile = File(...),
         project_id: str | None = Form(None),
+        session_id: str | None = Form(None),
+        draft_context: str | None = Form(None),
         language: str = Form("es"),
         model_size: str | None = Form(None),
         interim: bool = Form(False),
@@ -181,16 +183,6 @@ def register(app: FastAPI, st: AppState) -> None:
 
         ui_cfg = load_ui_settings(cfg.ui_settings_path)
         chosen_model = model_size or str(ui_cfg.get("whisper_model") or cfg.whisper_model)
-
-        project_hints: list[str] = []
-        if project_id:
-            proj = storage.get_project(project_id)
-            if proj:
-                try:
-                    entries = list_directory_children(Path(proj["root_path"]), ".", max_entries=30)
-                    project_hints = [e["name"] for e in entries]
-                except Exception:
-                    project_hints = []
 
         result = await asyncio.to_thread(
             speech_transcriber.transcribe_bytes,
@@ -207,10 +199,57 @@ def register(app: FastAPI, st: AppState) -> None:
         if not interim and refine and raw_text and not orchestrator.is_inference_busy:
             health = await llama.health()
             if health.get("online"):
+                # Contexto real para el refinado: archivos recursivos
+                # rankeados por el dictado + historial de la sesion +
+                # borrador ya escrito. Antes solo se pasaban los 30
+                # hijos de la raiz, sin historial ni borrador.
+                project_files: list[str] = []
+                project_root: Path | None = None
+                recent_context: list[dict[str, str]] = []
+                extra_terms: list[str] = []
+                if project_id:
+                    proj = storage.get_project(project_id)
+                    if proj:
+                        try:
+                            project_root = Path(proj["root_path"])
+                            project_files = list_all_files(project_root, max_files=5000)
+                        except Exception:
+                            project_files = []
+                            project_root = None
+                if session_id:
+                    try:
+                        sess = storage.get_session(session_id)
+                        if not sess or not sess.get("project_id") or not project_id or sess["project_id"] == project_id:
+                            msgs, _, _ = storage.list_messages_page(session_id, limit=6)
+                            for msg in msgs:
+                                role = str(msg.get("role") or "")
+                                content = str(msg.get("content") or "").strip()
+                                if role in {"user", "assistant"} and content:
+                                    recent_context.append({"role": role, "content": content})
+                                    extra_terms.append(content)
+                    except Exception:
+                        recent_context = []
+                project_symbols: list[dict[str, str]] = []
+                if project_root and project_files:
+                    try:
+                        project_symbols = await asyncio.to_thread(
+                            collect_project_symbols,
+                            project_root,
+                            project_files,
+                            raw_text,
+                            extra_terms=extra_terms,
+                            limit=25,
+                        )
+                    except Exception:
+                        project_symbols = []
                 final_text, refined = await refine_dictation_with_llm(
                     llama,
                     raw_text,
-                    project_hints=project_hints,
+                    project_files=rank_project_files(project_files, raw_text, extra_terms=extra_terms),
+                    project_symbols=project_symbols,
+                    recent_context=recent_context,
+                    draft_context=(draft_context or "")[:1500] or None,
+                    language=language,
                 )
 
         return {

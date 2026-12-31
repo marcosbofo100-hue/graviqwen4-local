@@ -401,6 +401,8 @@ export const ChatComposer = memo(function ChatComposer({
       try {
         const res = await api.transcribeAudio(wav, {
           projectId,
+          sessionId,
+          draftContext: baseDraftRef.current,
           language: dictationLanguage,
           interim: false,
           refine: autoRefineVoice,

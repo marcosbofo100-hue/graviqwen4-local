@@ -1,0 +1,255 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>GraviQwen 4 — Cómic de mejoras estilo Antigravity</title>
+<style>
+  :root {
+    --bg: #0b1220; --panel: #111a2e; --panel2: #16233d; --border: #24344f;
+    --text: #e6edf7; --muted: #93a5c4; --accent: #38bdf8; --emerald: #34d399;
+    --rose: #fb7185; --amber: #fbbf24; --violet: #c084fc;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+    font-family: "Segoe UI", system-ui, Arial, sans-serif; }
+  header { max-width: 1180px; margin: 0 auto; padding: 36px 20px 8px; }
+  header h1 { margin: 0 0 6px; font-size: 34px; letter-spacing: .2px; }
+  header h1 .q { color: var(--accent); }
+  header p { margin: 0; color: var(--muted); font-size: 15px; max-width: 760px; line-height: 1.55; }
+  .grid { max-width: 1180px; margin: 0 auto; padding: 20px;
+    display: grid; grid-template-columns: repeat(2, 1fr); gap: 18px; }
+  @media (max-width: 760px) { .grid { grid-template-columns: 1fr; } }
+  .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 14px;
+    overflow: hidden; display: flex; flex-direction: column; }
+  .panel.wide { grid-column: 1 / -1; }
+  .art { background: var(--panel2); padding: 16px; min-height: 190px;
+    display: flex; align-items: center; justify-content: center; }
+  .art svg { max-width: 100%; height: auto; }
+  .body { padding: 14px 16px 16px; }
+  .num { display: inline-block; background: var(--accent); color: #06202e; font-weight: 700;
+    font-size: 12px; border-radius: 999px; padding: 3px 9px; margin-bottom: 8px; }
+  h2 { margin: 0 0 8px; font-size: 19px; }
+  .comment { margin: 0; color: var(--muted); font-size: 14px; line-height: 1.6; }
+  .comment b { color: var(--text); }
+  .tag { display: inline-block; margin-top: 10px; font-size: 11.5px; color: var(--accent);
+    border: 1px solid var(--border); border-radius: 999px; padding: 3px 9px; }
+  .bubble { background: #0e1830; border: 1px solid var(--border); border-radius: 12px;
+    padding: 10px 12px; font-size: 13.5px; line-height: 1.55; margin-top: 10px; }
+  .bubble::before { content: "💬 "; }
+  footer { max-width: 1180px; margin: 0 auto; padding: 8px 20px 36px; color: var(--muted);
+    font-size: 13px; line-height: 1.6; }
+  code { font-family: Consolas, monospace; color: var(--amber); font-size: 12.5px; }
+</style>
+</head>
+<body>
+<header>
+  <h1><span class="q">GraviQwen 4</span> — El camino hacia Antigravity</h1>
+  <p>Un cómic técnico con comentarios profesionales de los ajustes aplicados a la presentación
+     de cambios, al editor y al dictado por voz. Cada viñeta resume <b>qué se hizo</b>, <b>por qué</b>
+     y <b>qué impacto</b> tiene en la experiencia del desarrollador.</p>
+</header>
+
+<main class="grid">
+
+  <!-- 1 -->
+  <section class="panel">
+    <div class="art">
+      <svg width="420" height="150" viewBox="0 0 420 150" role="img" aria-label="Diff plano anterior">
+        <rect x="10" y="10" width="400" height="130" rx="8" fill="#0b1220" stroke="#24344f"/>
+        <text x="24" y="36" fill="#fb7185" font-family="Consolas,monospace" font-size="13">- def old_name(x):</text>
+        <text x="24" y="62" fill="#34d399" font-family="Consolas,monospace" font-size="13">+ def new_name(x):</text>
+        <text x="24" y="88" fill="#93a5c4" font-family="Consolas,monospace" font-size="13">    return x * 2  # todo teñido</text>
+        <text x="24" y="114" fill="#93a5c4" font-family="Consolas,monospace" font-size="13">    # un solo tramo resaltado</text>
+      </svg>
+    </div>
+    <div class="body">
+      <span class="num">Viñeta 1 · El diagnóstico</span>
+      <h2>El diff era un volcado de texto</h2>
+      <p class="comment">El visor anterior pintaba <b>toda la línea</b> de verde o rojo y solo resaltaba
+        <b>un único tramo contiguo</b>. Resultado: se perdía la sintaxis del lenguaje y era difícil
+        distinguir qué palabra concreta cambió. El problema no era el color: era la granularidad.</p>
+      <div class="bubble">“Si el diff no respeta la sintaxis, el desarrollador lee ruido, no código.”</div>
+      <span class="tag">UnifiedDiffView.tsx · styles.css</span>
+    </div>
+  </section>
+
+  <!-- 2 -->
+  <section class="panel">
+    <div class="art">
+      <svg width="420" height="150" viewBox="0 0 420 150" role="img" aria-label="Diff por palabras">
+        <rect x="10" y="10" width="400" height="130" rx="8" fill="#0b1220" stroke="#24344f"/>
+        <text x="24" y="40" fill="#e6edf7" font-family="Consolas,monospace" font-size="13">- def <tspan fill="#fb7185" font-weight="bold">old_name</tspan>(x, <tspan fill="#fb7185" font-weight="bold">timeout=5</tspan>):</text>
+        <text x="24" y="70" fill="#e6edf7" font-family="Consolas,monospace" font-size="13">+ def <tspan fill="#34d399" font-weight="bold">new_name</tspan>(x, <tspan fill="#34d399" font-weight="bold">timeout=30</tspan>):</text>
+        <text x="24" y="100" fill="#93a5c4" font-family="Consolas,monospace" font-size="13">    return x * 2  # solo lo cambiado</text>
+        <text x="24" y="126" fill="#38bdf8" font-family="Consolas,monospace" font-size="12">LCS por tokens · varios tramos por línea</text>
+      </svg>
+    </div>
+    <div class="body">
+      <span class="num">Viñeta 2 · La solución</span>
+      <h2>Diff por palabras, no por líneas</h2>
+      <p class="comment">Se implementó un <b>diff LCS por tokens</b> (<code>computeWordDiff</code>) que
+        compara palabra a palabra y marca <b>varios fragmentos</b> por línea. El fondo de la línea se
+        suavizó al 10 % y el signo <code>+</code>/<code>-</code> y el número de línea llevan el color:
+        el código se lee con su propia sintaxis y solo lo cambiado “grita”.</p>
+      <div class="bubble">“Resaltar lo que cambió, no lo que no cambió: menos ruido, más señal.”</div>
+      <span class="tag">computeWordDiff · renderSegs</span>
+    </div>
+  </section>
+
+  <!-- 3 -->
+  <section class="panel">
+    <div class="art">
+      <svg width="420" height="150" viewBox="0 0 420 150" role="img" aria-label="Resaltado por extensión">
+        <rect x="10" y="10" width="400" height="130" rx="8" fill="#0b1220" stroke="#24344f"/>
+        <text x="24" y="40" fill="#c084fc" font-family="Consolas,monospace" font-size="13">import</text>
+        <text x="86" y="40" fill="#e6edf7" font-family="Consolas,monospace" font-size="13"> os, </text>
+        <text x="140" y="40" fill="#86efac" font-family="Consolas,monospace" font-size="13">"speech"</text>
+        <text x="24" y="70" fill="#e5c07b" font-family="Consolas,monospace" font-size="13">.msg-footer-btn {</text>
+        <text x="24" y="100" fill="#82aaff" font-family="Consolas,monospace" font-size="13">  width</text>
+        <text x="76" y="100" fill="#e6edf7" font-family="Consolas,monospace" font-size="13">: </text>
+        <text x="92" y="100" fill="#c3e88d" font-family="Consolas,monospace" font-size="13">28px</text>
+        <text x="24" y="126" fill="#93c5fd" font-family="Consolas,monospace" font-size="12"># Markdown: títulos, negritas, enlaces</text>
+      </svg>
+    </div>
+    <div class="body">
+      <span class="num">Viñeta 3 · Lenguajes</span>
+      <h2>El color viene de la extensión</h2>
+      <p class="comment">El parser ahora registra la <b>extensión del archivo</b> y aplica resaltado
+        específico: código (keywords, strings, números, comentarios) y <b>Markdown</b> (títulos,
+        negritas, código, enlaces). En el editor, el <b>CSS</b> tiene su propio resaltador:
+        selectores, propiedades y valores con colores propios.</p>
+      <div class="bubble">“Comprender el tipo de archivo es lo que hace agradable la vista, no un filtro de color.”</div>
+      <span class="tag">fileExt · highlightPlain · highlightCssLine</span>
+    </div>
+  </section>
+
+  <!-- 4 -->
+  <section class="panel">
+    <div class="art">
+      <svg width="420" height="150" viewBox="0 0 420 150" role="img" aria-label="Modo adaptativo">
+        <rect x="10" y="10" width="180" height="130" rx="8" fill="#0b1220" stroke="#24344f"/>
+        <text x="24" y="36" fill="#93a5c4" font-family="Consolas,monospace" font-size="12">ambos paneles</text>
+        <text x="24" y="62" fill="#34d399" font-family="Consolas,monospace" font-size="13">- línea vieja</text>
+        <text x="24" y="88" fill="#34d399" font-family="Consolas,monospace" font-size="13">+ línea nueva</text>
+        <text x="24" y="114" fill="#38bdf8" font-family="Consolas,monospace" font-size="12">unificado</text>
+        <rect x="230" y="10" width="180" height="130" rx="8" fill="#0b1220" stroke="#24344f"/>
+        <text x="244" y="36" fill="#93a5c4" font-family="Consolas,monospace" font-size="12">panel oculto</text>
+        <text x="244" y="62" fill="#fb7185" font-family="Consolas,monospace" font-size="13">antes | después</text>
+        <text x="244" y="88" fill="#34d399" font-family="Consolas,monospace" font-size="13">split lado a lado</text>
+        <text x="244" y="114" fill="#38bdf8" font-family="Consolas,monospace" font-size="12">side-by-side</text>
+      </svg>
+    </div>
+    <div class="body">
+      <span class="num">Viñeta 4 · Adaptación</span>
+      <h2>El modo sigue al espacio disponible</h2>
+      <p class="comment">Como Antigravity: con <b>explorador y chat abiertos</b> el centro es estrecho y
+        el diff va <b>unificado</b> (una columna con <code>+</code>/<code>-</code>); al ocultar uno o
+        ambos paneles hay ancho para el <b>split antes / después</b>. El interruptor manual sigue
+        disponible hasta el siguiente cambio de paneles.</p>
+      <div class="bubble">“La interfaz debe adaptarse al contexto, no obligar al usuario a adaptarse a ella.”</div>
+      <span class="tag">bothPanelsOpen · EditorPane</span>
+    </div>
+  </section>
+
+  <!-- 5 -->
+  <section class="panel wide">
+    <div class="art">
+      <svg width="720" height="150" viewBox="0 0 720 150" role="img" aria-label="Breadcrumb con símbolo">
+        <rect x="10" y="10" width="700" height="130" rx="8" fill="#0b1220" stroke="#24344f"/>
+        <text x="24" y="40" fill="#93a5c4" font-family="Consolas,monospace" font-size="13">backend › app › speech.py ›</text>
+        <text x="300" y="40" fill="#e6edf7" font-family="Consolas,monospace" font-size="13" font-weight="bold">transcribe_bytes</text>
+        <text x="24" y="72" fill="#93a5c4" font-family="Consolas,monospace" font-size="12">símbolo = primera línea visible (no el cursor)</text>
+        <text x="24" y="100" fill="#93a5c4" font-family="Consolas,monospace" font-size="12">minimapa: opcional, desactivado por defecto</text>
+        <text x="24" y="126" fill="#38bdf8" font-family="Consolas,monospace" font-size="12">sin popups sobre el código · sin coste si está off</text>
+      </svg>
+    </div>
+    <div class="body">
+      <span class="num">Viñeta 5 · El editor</span>
+      <h2>Contexto sin popups: el breadcrumb lo dice todo</h2>
+      <p class="comment">El símbolo que se muestra es el de la <b>primera línea visible</b> en el visor
+        (si la primera visible es la 2492 y la función empieza en la 2490, se muestra esa función),
+        integrado como último segmento del breadcrumb: <code>backend › app › speech.py › transcribe_bytes</code>.
+        Se eliminó el chip flotante sobre el código. El <b>minimapa</b> se dejó como opción
+        desactivada por defecto para no penalizar la performance.</p>
+      <div class="bubble">“La información contextual debe vivir en la navegación, no tapar el trabajo.”</div>
+      <span class="tag">findEnclosingSymbol · onSymbolChange · qwen4-editor-minimap</span>
+    </div>
+  </section>
+
+  <!-- 6 -->
+  <section class="panel">
+    <div class="art">
+      <svg width="420" height="150" viewBox="0 0 420 150" role="img" aria-label="Detalles de pulido">
+        <rect x="10" y="10" width="400" height="130" rx="8" fill="#0b1220" stroke="#24344f"/>
+        <circle cx="60" cy="55" r="14" fill="none" stroke="#38bdf8" stroke-width="2"/>
+        <circle cx="120" cy="55" r="14" fill="none" stroke="#38bdf8" stroke-width="2"/>
+        <circle cx="180" cy="55" r="14" fill="none" stroke="#38bdf8" stroke-width="2"/>
+        <text x="24" y="100" fill="#93a5c4" font-family="Consolas,monospace" font-size="12">iconos sueltos 28×28 · gap 18px</text>
+        <text x="24" y="126" fill="#93a5c4" font-family="Consolas,monospace" font-size="12">tarjeta sin doble padding · favicon Q</text>
+      </svg>
+    </div>
+    <div class="body">
+      <span class="num">Viñeta 6 · Pulido</span>
+      <h2>Los detalles que se notan al usarlo</h2>
+      <p class="comment">Pie de mensaje con <b>iconos sueltos de 28×28 px</b> y aire de 18 px (sin
+        botones inflados), tarjeta de archivos sin doble padding, separación de 28 px entre turnos y
+        un favicon propio. Y una corrección de fondo: un <code>useMemo</code> tras un
+        <code>return</code> condicional rompía las reglas de Hooks al cambiar el modo de diff;
+        ahora todos los hooks van antes de cualquier retorno.</p>
+      <div class="bubble">“La calidad percibida se construye en los 4 px y en el orden de los hooks.”</div>
+      <span class="tag">msg-footer-btn · Rules of Hooks · favicon.svg</span>
+    </div>
+  </section>
+
+  <!-- 7 -->
+  <section class="panel">
+    <div class="art">
+      <svg width="420" height="150" viewBox="0 0 420 150" role="img" aria-label="Dictado por voz">
+        <rect x="10" y="10" width="400" height="130" rx="8" fill="#0b1220" stroke="#24344f"/>
+        <circle cx="60" cy="75" r="18" fill="none" stroke="#fb7185" stroke-width="2"/>
+        <line x1="60" y1="57" x2="60" y2="93" stroke="#fb7185" stroke-width="2"/>
+        <text x="100" y="70" fill="#e6edf7" font-family="Consolas,monospace" font-size="13">“punto py” → .py</text>
+        <text x="100" y="96" fill="#93a5c4" font-family="Consolas,monospace" font-size="12">limpieza determinista + refinado</text>
+      </svg>
+    </div>
+    <div class="body">
+      <span class="num">Viñeta 7 · Voz</span>
+      <h2>Dictado que se entiende como código</h2>
+      <p class="comment">El refinado de dictado convierte la puntuación hablada (“punto py”, “nueva
+        línea”) en texto estructurado, con limpieza determinista sin LLM y refinado opcional.
+        El resultado: dictar una petición suena a escribirla, no a transcribirla.</p>
+      <div class="bubble">“La voz debe entrar al editor ya formateada, no como un borrador.”</div>
+      <span class="tag">speech.py · test_speech_refine.py</span>
+    </div>
+  </section>
+
+  <!-- 8 -->
+  <section class="panel wide">
+    <div class="art">
+      <svg width="720" height="130" viewBox="0 0 720 130" role="img" aria-label="Verificación">
+        <rect x="10" y="10" width="700" height="110" rx="8" fill="#0b1220" stroke="#24344f"/>
+        <text x="24" y="44" fill="#34d399" font-family="Consolas,monospace" font-size="14">✓ npm run build — 1870 módulos, exit 0</text>
+        <text x="24" y="74" fill="#34d399" font-family="Consolas,monospace" font-size="14">✓ pytest backend/tests broker/tests — 255 passed, 2 deselected</text>
+        <text x="24" y="104" fill="#38bdf8" font-family="Consolas,monospace" font-size="13">Nada se publica sin verificación en verde.</text>
+      </svg>
+    </div>
+    <div class="body">
+      <span class="num">Viñeta 8 · Cierre</span>
+      <h2>Verificado antes de publicar</h2>
+      <p class="comment">Cada ajuste se validó con el build del frontend y la suite de backend/broker
+        (excluyendo <code>ffmpeg</code> y tests en vivo, ausentes en este entorno). La regla de la
+        casa: <b>sin verde, sin commit</b>.</p>
+      <div class="bubble">“Un cambio bonito que rompe la suite no es un cambio: es una deuda.”</div>
+      <span class="tag">tsc --noEmit && vite build · pytest -q</span>
+    </div>
+  </section>
+
+</main>
+
+<footer>
+  GraviQwen 4 · Local · Cómic generado junto con los ajustes de UI estilo Antigravity y el refinado
+  de dictado por voz. Archivo autocontenido: funciona sin conexión.
+</footer>
+</body>
+</html>

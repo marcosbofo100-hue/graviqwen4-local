@@ -2990,6 +2990,7 @@ export function App() {
             onLoadPreviewFileContent={stableLoadPreviewFileContent}
             onBuildExternalPreviewUrl={stableBuildExternalPreviewUrl}
             onChoosePreviewDesign={stableChoosePreviewDesign}
+            bothPanelsOpen={sidebarOpen && chatOpen}
           />
 
           {terminalOpen && (

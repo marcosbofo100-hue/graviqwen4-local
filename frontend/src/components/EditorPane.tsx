@@ -97,6 +97,8 @@ interface EditorPaneProps {
   onLoadPreviewFileContent?: (path: string) => Promise<string>;
   onBuildExternalPreviewUrl?: (path: string) => string | null;
   onChoosePreviewDesign?: (item: PreviewGalleryItem, galleryTitle: string) => void;
+  /** True cuando explorador y chat están ambos visibles: el diff va unificado. */
+  bothPanelsOpen?: boolean;
 }
 
 function basename(path: string): string {
@@ -130,8 +132,92 @@ function resolvePreviewBaseUrl(
 const TOKEN_RE =
   /(\/\/.*$|#.*$|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|\b\d+(?:\.\d+)?\b|\b(?:import|from|export|default|const|let|var|function|async|await|return|if|else|elif|for|while|break|continue|try|except|finally|raise|class|def|pass|with|as|in|not|and|or|is|True|False|None|true|false|null|undefined|interface|type|extends|implements|new|throw|catch|switch|case|break|yield|lambda|self|cls)\b)/gm;
 
+/** Símbolo que envuelve la primera línea visible (selector CSS, def/class, función...).
+ *  Se busca hacia arriba desde esa línea: si la primera visible es 2492 y la
+ *  clase/función empieza en 2490, se muestra esa clase/función. */
+function findEnclosingSymbol(lines: string[], firstVisibleLine: number, ext: string): string | null {
+  const idx = Math.max(0, Math.min(firstVisibleLine - 1, lines.length - 1));
+  if (ext === 'css' || ext === 'scss' || ext === 'less') {
+    for (let i = idx; i >= 0; i -= 1) {
+      const t = lines[i].trim();
+      if (!t || t.startsWith('/*')) continue;
+      if (t.includes('{')) return t.replace(/\s*\{\s*$/, '').trim() || null;
+      if (t === '}') continue;
+      if (/^[a-z-]+\s*:/.test(t)) continue;
+      return null;
+    }
+    return null;
+  }
+  for (let i = idx; i >= 0; i -= 1) {
+    const t = lines[i].trim();
+    const m =
+      /^(?:async\s+)?def\s+([A-Za-z_]\w*)/.exec(t) ||
+      /^class\s+([A-Za-z_]\w*)/.exec(t) ||
+      /^(?:export\s+)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)/.exec(t) ||
+      /^(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=/.exec(t) ||
+      /^(?:export\s+)?(?:interface|type|enum)\s+([A-Za-z_$][\w$]*)/.exec(t);
+    if (m) return m[1];
+    if (/^\S/.test(lines[i]) && i < idx && !t.startsWith('#') && !t.startsWith('//')) {
+      // Línea de nivel superior sin símbolo: no seguir hacia arriba.
+      if (!/^(?:import|from|export|return|if|for|while|try|except|with)\b/.test(t)) return null;
+    }
+  }
+  return null;
+}
+
+function highlightCssLine(line: string): ReactNode {
+  const parts: ReactNode[] = [];
+  let key = 0;
+  const push = (text: string, cls?: string) => {
+    if (!text) return;
+    parts.push(cls ? <span key={key++} className={cls}>{text}</span> : text);
+  };
+  const trimmed = line.trim();
+  if (trimmed.startsWith('/*')) return <span className="tok-com">{line}</span>;
+  // At-rules: @keyframes name { / @media ...
+  const atMatch = /^(\s*)(@[\w-]+)(\s*)([^\{]*?)(\s*\{)?/.exec(line);
+  if (atMatch && line.includes('{')) {
+    push(atMatch[1]);
+    push(atMatch[2], 'tok-kw');
+    push(atMatch[3]);
+    push(atMatch[4] ?? '', 'tok-css-selector');
+    push(atMatch[5] ?? '');
+    return parts;
+  }
+  if (line.includes('{') && !line.includes(':') || line.includes('{') && /^[\s.#:*>+~\[\]]/.test(line)) {
+    // Selector: todo hasta la llave.
+    const brace = line.indexOf('{');
+    push(line.slice(0, brace), 'tok-css-selector');
+    push(line.slice(brace));
+    return parts;
+  }
+  const propMatch = /^(\s*)([a-z-]+)(\s*:\s*)(.*)$/.exec(line);
+  if (propMatch) {
+    push(propMatch[1]);
+    push(propMatch[2], 'tok-css-property');
+    push(propMatch[3]);
+    const rest = propMatch[4];
+    const semi = rest.endsWith(';') ? ';' : '';
+    const value = semi ? rest.slice(0, -1) : rest;
+    // Colorear números/unidades dentro del valor.
+    const numRe = /(\b\d+(?:\.\d+)?(?:px|rem|em|%|vh|vw|s|ms|fr|deg)?\b|var\([^)]+\)|#[0-9a-fA-F]{3,8}|rgba?\([^)]+\)|"[^"]*"|'[^']*')/g;
+    let last = 0;
+    let m: RegExpExecArray | null;
+    while ((m = numRe.exec(value)) !== null) {
+      push(value.slice(last, m.index));
+      push(m[0], m[0].startsWith('#') || m[0].startsWith('var') ? 'tok-css-value' : 'tok-num');
+      last = m.index + m[0].length;
+    }
+    push(value.slice(last));
+    if (semi) push(semi);
+    return parts;
+  }
+  return line;
+}
+
 function highlightLine(line: string, ext: string): ReactNode {
   if (!line) return ' ';
+  if (ext === 'css' || ext === 'scss' || ext === 'less') return highlightCssLine(line);
   if (ext === 'txt' || ext === 'log') return line;
   const parts: ReactNode[] = [];
   let lastIndex = 0;
@@ -266,6 +352,7 @@ const CodeTextEditor = memo(function CodeTextEditor({
   initialScrollTop,
   onCursorChange,
   onScrollChange,
+  onSymbolChange,
   wordWrap,
 }: {
   tabId: string;
@@ -281,6 +368,7 @@ const CodeTextEditor = memo(function CodeTextEditor({
   initialScrollTop?: number;
   onCursorChange?: (offset: number, selectionLen: number) => void;
   onScrollChange?: (top: number) => void;
+  onSymbolChange?: (symbol: string | null, firstVisibleLine: number) => void;
   wordWrap?: boolean;
 }) {
   const shellRef = useRef<HTMLDivElement | null>(null);
@@ -594,6 +682,67 @@ const CodeTextEditor = memo(function CodeTextEditor({
   const topPadPx = startIdx * EDITOR_LINE_HEIGHT;
   const bottomPadPx = Math.max(0, lines.length - endIdx) * EDITOR_LINE_HEIGHT;
 
+  const minimapCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  // Minimapa opcional: desactivado por defecto, se activa desde el editor.
+  const [showMinimap, setShowMinimap] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('qwen4-editor-minimap') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const toggleMinimap = useCallback(() => {
+    setShowMinimap((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem('qwen4-editor-minimap', next ? '1' : '0');
+      } catch {
+        // localStorage no disponible: se ignora.
+      }
+      return next;
+    });
+  }, []);
+  // Primera línea visible en el visor (no la del cursor): define el símbolo.
+  const [firstVisibleLine, setFirstVisibleLine] = useState<number>(() => {
+    const st = initialScrollTop ?? 0;
+    return Math.floor(Math.max(0, st - EDITOR_PADDING_Y) / EDITOR_LINE_HEIGHT) + 1;
+  });
+  const [minimapView, setMinimapView] = useState({ topPct: 0, heightPct: 100 });
+  const currentSymbol = useMemo(
+    () => findEnclosingSymbol(lines, firstVisibleLine, ext),
+    [lines, firstVisibleLine, ext],
+  );
+  // El símbolo vive en el breadcrumb del EditorPane, no como popup sobre el código.
+  useEffect(() => {
+    onSymbolChange?.(currentSymbol, firstVisibleLine);
+  }, [currentSymbol, firstVisibleLine, onSymbolChange]);
+
+  useEffect(() => {
+    const canvas = minimapCanvasRef.current;
+    if (!showMinimap || !canvas || lines.length <= 30) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    const W = canvas.width;
+    const H = canvas.height;
+    ctx.clearRect(0, 0, W, H);
+    const rowH = H / lines.length;
+    for (let i = 0; i < lines.length; i += 1) {
+      const ln = lines[i];
+      const t = ln.trim();
+      if (!t) continue;
+      const w = Math.min(W, Math.max(3, ln.length * 1.1));
+      let color = '#6b7280';
+      if (t.startsWith('//') || t.startsWith('#') || t.startsWith('/*')) color = '#6a9955';
+      else if (t.startsWith('.') || t.startsWith('#') || t.startsWith('@') || /^[a-z][a-z0-9-]*\s*\{/.test(t)) color = '#569cd6';
+      else if (/^(def |class |function |async )/.test(t)) color = '#c586c0';
+      else if (t.includes(':')) color = '#9cdcfe';
+      ctx.fillStyle = color;
+      ctx.globalAlpha = 0.75;
+      ctx.fillRect(0, i * rowH, w, Math.max(1, rowH * 0.7));
+    }
+    ctx.globalAlpha = 1;
+  }, [lines, showMinimap]);
+
   const renderGutterLines = () =>
     visibleLines.map((_, idx) => {
       const lineNo = startIdx + idx + 1;
@@ -626,11 +775,24 @@ const CodeTextEditor = memo(function CodeTextEditor({
     });
 
   return (
-    <div
-      ref={shellRef}
-      className={`code-editor-shell${wordWrap ? ' word-wrap' : ''}`}
-      onScroll={handleScroll}
-    >
+    <div style={{ display: 'flex', flex: 1, minHeight: 0, position: 'relative' }}>
+      <div
+        ref={shellRef}
+        className={`code-editor-shell${wordWrap ? ' word-wrap' : ''}`}
+        onScroll={(e) => {
+          handleScroll();
+          const el = e.currentTarget;
+          const first = Math.floor(Math.max(0, el.scrollTop - EDITOR_PADDING_Y) / EDITOR_LINE_HEIGHT) + 1;
+          setFirstVisibleLine((prev) => (prev === first ? prev : first));
+          if (showMinimap && el.scrollHeight > 0) {
+            setMinimapView({
+              topPct: (el.scrollTop / el.scrollHeight) * 100,
+              heightPct: Math.max(4, (el.clientHeight / el.scrollHeight) * 100),
+            });
+          }
+        }}
+        style={{ flex: 1, minWidth: 0 }}
+      >
       <div className="code-editor-gutter" ref={gutterRef} aria-hidden="true">
         {isVirtualized ? (
           <div style={{ paddingTop: `${topPadPx}px`, paddingBottom: `${bottomPadPx}px` }}>
@@ -677,7 +839,9 @@ const CodeTextEditor = memo(function CodeTextEditor({
             );
           }}
           onKeyDown={handleKeyDown}
-          onSelect={handleSelect}
+          onSelect={() => {
+            handleSelect();
+          }}
           onBlur={() => {
             // Persistir al perder el foco
             const ta = taRef.current;
@@ -689,6 +853,65 @@ const CodeTextEditor = memo(function CodeTextEditor({
           aria-label={`Editor de ${path}`}
         />
       </div>
+      </div>
+      {lines.length > 30 && (
+        <button
+          type="button"
+          onClick={toggleMinimap}
+          aria-pressed={showMinimap}
+          title={showMinimap ? 'Ocultar minimapa' : 'Mostrar minimapa'}
+          style={{
+            position: 'absolute',
+            top: 6,
+            right: 8,
+            zIndex: 6,
+            fontFamily: 'var(--font-mono)',
+            fontSize: '11px',
+            color: 'var(--text-muted)',
+            background: 'var(--bg-surface)',
+            border: '1px solid var(--border)',
+            borderRadius: 4,
+            padding: '2px 7px',
+            cursor: 'pointer',
+          }}
+        >
+          Minimapa: {showMinimap ? 'on' : 'off'}
+        </button>
+      )}
+      {showMinimap && lines.length > 30 && (
+        <div
+          style={{
+            width: 110,
+            flexShrink: 0,
+            position: 'relative',
+            overflow: 'hidden',
+            borderLeft: '1px solid var(--border)',
+            background: 'var(--bg-canvas)',
+            cursor: 'pointer',
+          }}
+          title="Minimapa: clic para saltar a la línea"
+          onClick={(e) => {
+            const rect = e.currentTarget.getBoundingClientRect();
+            const ratio = (e.clientY - rect.top) / rect.height;
+            const shell = shellRef.current;
+            if (shell) shell.scrollTop = ratio * shell.scrollHeight;
+          }}
+        >
+          <canvas ref={minimapCanvasRef} width={110} height={800} style={{ width: '100%', height: '100%', display: 'block' }} />
+          <div
+            style={{
+              position: 'absolute',
+              left: 0,
+              right: 0,
+              top: `${minimapView.topPct}%`,
+              height: `${minimapView.heightPct}%`,
+              border: '1px solid var(--accent, #38bdf8)',
+              background: 'rgba(56, 189, 248, 0.08)',
+              pointerEvents: 'none',
+            }}
+          />
+        </div>
+      )}
     </div>
   );
 });
@@ -752,6 +975,7 @@ export const EditorPane = memo(function EditorPane({
   onLoadPreviewFileContent,
   onBuildExternalPreviewUrl,
   onChoosePreviewDesign,
+  bothPanelsOpen,
 }: EditorPaneProps) {
   const [savingId, setSavingId] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -771,6 +995,22 @@ export const EditorPane = memo(function EditorPane({
   const [activeMatchIdx, setActiveMatchIdx] = useState<number>(0);
   const [tabContextMenu, setTabContextMenu] = useState<{ x: number; y: number; tabId: string } | null>(null);
   // Word wrap global (Alt+Z), persistido en localStorage.
+  // Símbolo de la primera línea visible, reportado por CodeTextEditor para el breadcrumb.
+  const [breadcrumbSymbol, setBreadcrumbSymbol] = useState<{
+    tabId: string;
+    symbol: string | null;
+    firstVisibleLine: number;
+  } | null>(null);
+  const handleSymbolChange = useCallback(
+    (tabId: string, symbol: string | null, firstVisibleLine: number) => {
+      setBreadcrumbSymbol((prev) =>
+        prev?.tabId === tabId && prev.symbol === symbol && prev.firstVisibleLine === firstVisibleLine
+          ? prev
+          : { tabId, symbol, firstVisibleLine },
+      );
+    },
+    [],
+  );
   const [wordWrap, setWordWrap] = useState<boolean>(() => {
     try {
       return localStorage.getItem('qwen4-editor-word-wrap') === '1';
@@ -809,6 +1049,20 @@ export const EditorPane = memo(function EditorPane({
       // localStorage no disponible: se ignora.
     }
   }, []);
+
+  // Como Antigravity: con explorador y chat abiertos el centro es estrecho y el
+  // diff va unificado (una sola columna con + / -); al ocultar uno o ambos
+  // paneles laterales hay ancho para el split antes / después.
+  useEffect(() => {
+    if (bothPanelsOpen === undefined) return;
+    const autoMode: DiffViewMode = bothPanelsOpen ? 'unified' : 'side-by-side';
+    setDiffViewMode(autoMode);
+    try {
+      localStorage.setItem('qwen4-diff-view-mode', autoMode);
+    } catch {
+      // localStorage no disponible: se ignora.
+    }
+  }, [bothPanelsOpen]);
 
   // Cerrar menú contextual al hacer clic fuera o presionar Esc
   useEffect(() => {
@@ -1267,6 +1521,21 @@ export const EditorPane = memo(function EditorPane({
           <div className="editor-breadcrumb-bar">
             <span className="editor-breadcrumb-text" title={activeTab.path}>
               {activeTab.path.split('/').join(' › ')}
+              {breadcrumbSymbol?.tabId === activeTab.id && breadcrumbSymbol.symbol && (
+                <>
+                  {' › '}
+                  <span
+                    style={{
+                      fontWeight: 600,
+                      color: 'var(--text-primary)',
+                      fontFamily: 'var(--font-mono)',
+                    }}
+                    title={`Primera línea visible: ${breadcrumbSymbol.firstVisibleLine}`}
+                  >
+                    {breadcrumbSymbol.symbol}
+                  </span>
+                </>
+              )}
               {activeTab.line ? ` (L${activeTab.line})` : ''}
             </span>
             {showSearchIndicator && (
@@ -1479,6 +1748,9 @@ export const EditorPane = memo(function EditorPane({
                   targetLine={activeTab.line}
                   scrollNonce={activeTab.scrollNonce}
                   readOnly={false}
+                  onSymbolChange={(symbol, line) =>
+                    handleSymbolChange(activeTab.id, symbol, line)
+                  }
                   onChange={handleChangeContent}
                   matchHighlights={findBarVisible ? matchHighlights : undefined}
                   activeMatchIdx={findBarVisible ? activeMatchIdx : undefined}
@@ -1513,6 +1785,9 @@ export const EditorPane = memo(function EditorPane({
                 targetLine={activeTab.line}
                 scrollNonce={activeTab.scrollNonce}
                 readOnly={activeTab.fileKind !== 'text'}
+                onSymbolChange={(symbol, line) =>
+                  handleSymbolChange(activeTab.id, symbol, line)
+                }
                 onChange={handleChangeContent}
                 matchHighlights={findBarVisible ? matchHighlights : undefined}
                 activeMatchIdx={findBarVisible ? activeMatchIdx : undefined}

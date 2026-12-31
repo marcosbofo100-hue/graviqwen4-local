@@ -2142,9 +2142,9 @@ export const ChatPane = memo(function ChatPane({
                                 aria-label="Copiar respuesta"
                               >
                                 {copiedMsgId === finalMsg.id ? (
-                                  <Check size={13} />
+                                  <Check size={15} />
                                 ) : (
-                                  <Copy size={13} />
+                                  <Copy size={15} />
                                 )}
                               </button>
                               {!isRunning && blk.userMsg?.content && (
@@ -2155,7 +2155,7 @@ export const ChatPane = memo(function ChatPane({
                                   title="Reintentar esta petición"
                                   aria-label="Reintentar esta petición"
                                 >
-                                  <RotateCcw size={12} />
+                                  <RotateCcw size={14} />
                                 </button>
                               )}
                               {!isRunning && onForkSession && (
@@ -2166,7 +2166,7 @@ export const ChatPane = memo(function ChatPane({
                                   title="Bifurcar conversación desde este turno"
                                   aria-label="Bifurcar desde este turno"
                                 >
-                                  <GitFork size={12} />
+                                  <GitFork size={14} />
                                 </button>
                               )}
                               {finalMsg.created_at && (

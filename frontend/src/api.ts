@@ -726,6 +726,8 @@ export const api = {
     blob: Blob,
     options?: {
       projectId?: string | null;
+      sessionId?: string | null;
+      draftContext?: string | null;
       language?: string;
       interim?: boolean;
       refine?: boolean;
@@ -735,6 +737,8 @@ export const api = {
     const form = new FormData();
     form.append('file', blob, 'dictation.wav');
     if (options?.projectId) form.append('project_id', options.projectId);
+    if (options?.sessionId) form.append('session_id', options.sessionId);
+    if (options?.draftContext?.trim()) form.append('draft_context', options.draftContext.trim());
     form.append('language', options?.language ?? 'es');
     form.append('interim', String(Boolean(options?.interim)));
     form.append('refine', String(options?.refine ?? true));
