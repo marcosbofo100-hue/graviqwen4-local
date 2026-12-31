@@ -208,10 +208,216 @@ function highlightMarkdownLine(line: string): ReactNode {
   return parts.length ? parts : line;
 }
 
+/* ------------------------------------------------------------------ */
+/* Python: resaltado específico (docstrings multilínea, def/class,    */
+/* tipos, builtins, decoradores, métodos y llamadas).                 */
+/* ------------------------------------------------------------------ */
+
+const PY_KEYWORDS = new Set([
+  'and', 'as', 'assert', 'async', 'await', 'break', 'case', 'class', 'continue',
+  'def', 'del', 'elif', 'else', 'except', 'finally', 'for', 'from', 'global',
+  'if', 'import', 'in', 'is', 'lambda', 'match', 'nonlocal', 'not', 'or',
+  'pass', 'raise', 'return', 'try', 'while', 'with', 'yield',
+  'True', 'False', 'None',
+]);
+
+const PY_BUILTINS = new Set([
+  'print', 'len', 'str', 'int', 'float', 'bool', 'bytes', 'bytearray', 'list',
+  'dict', 'set', 'tuple', 'frozenset', 'range', 'enumerate', 'zip', 'map',
+  'filter', 'sorted', 'reversed', 'abs', 'min', 'max', 'sum', 'round', 'any',
+  'all', 'isinstance', 'issubclass', 'type', 'super', 'object', 'id', 'hash',
+  'repr', 'input', 'open', 'vars', 'dir', 'getattr', 'setattr', 'hasattr',
+  'callable', 'iter', 'next', 'Exception', 'ValueError', 'TypeError',
+  'KeyError', 'IndexError', 'RuntimeError', 'NotImplementedError',
+  'AttributeError', 'ImportError', 'ModuleNotFoundError', 'OSError',
+  'FileNotFoundError', 'PermissionError', 'StopIteration', 'KeyboardInterrupt',
+  'SystemExit', 'BaseException', 'ArithmeticError', 'OverflowError',
+  'ZeroDivisionError', 'NameError', 'LookupError', 'AssertionError',
+]);
+
+/** Estado de triple-comilla tras procesar una línea (para docstrings). */
+function scanTripleState(line: string, inTriple: boolean): boolean {
+  let state = inTriple;
+  let i = 0;
+  while (i < line.length) {
+    if (state) {
+      if (line.startsWith('"""', i) || line.startsWith("'''", i)) {
+        state = false;
+        i += 3;
+      } else {
+        i += 1;
+      }
+      continue;
+    }
+    const c = line[i];
+    if (c === '#') break;
+    if (c === '"' || c === "'") {
+      if (line.startsWith(c.repeat(3), i)) {
+        state = true;
+        i += 3;
+      } else {
+        i += 1;
+        while (i < line.length && line[i] !== c) {
+          if (line[i] === '\\') i += 1;
+          i += 1;
+        }
+        i += 1;
+      }
+      continue;
+    }
+    i += 1;
+  }
+  return state;
+}
+
+/** Para cada línea, si empieza dentro de una triple-comilla (docstring). */
+export function computeTripleQuoteStates(lines: string[]): boolean[] {
+  const states: boolean[] = new Array(lines.length);
+  let inTriple = false;
+  for (let i = 0; i < lines.length; i += 1) {
+    states[i] = inTriple;
+    inTriple = scanTripleState(lines[i], inTriple);
+  }
+  return states;
+}
+
+function highlightPythonLine(line: string, inTriple: boolean): ReactNode {
+  const parts: ReactNode[] = [];
+  let key = 0;
+  const push = (text: string, cls?: string) => {
+    if (!text) return;
+    parts.push(cls ? <span key={key++} className={cls}>{text}</span> : text);
+  };
+  let i = 0;
+
+  // Continuación de docstring: todo string hasta el cierre de triple-comilla.
+  if (inTriple) {
+    const close = Math.min(
+      line.indexOf('"""'),
+      line.indexOf("'''"),
+    );
+    if (close === -1) return <span className="tok-str">{line}</span>;
+    push(line.slice(0, close + 3), 'tok-str');
+    i = close + 3;
+  }
+
+  while (i < line.length) {
+    const c = line[i];
+    if (c === ' ' || c === '\t') {
+      let j = i;
+      while (j < line.length && (line[j] === ' ' || line[j] === '\t')) j += 1;
+      push(line.slice(i, j));
+      i = j;
+      continue;
+    }
+    if (c === '#') {
+      push(line.slice(i), 'tok-com');
+      break;
+    }
+    // Decorador: @ident(.ident)*  -> tok-decorator
+    if (c === '@') {
+      const m = /^@[\w.]+/.exec(line.slice(i));
+      if (m) {
+        push(m[0], 'tok-decorator');
+        i += m[0].length;
+        continue;
+      }
+      push('@');
+      i += 1;
+      continue;
+    }
+    // String con prefijo opcional (r/b/f/u) o triple-comilla.
+    if (/[rRbBfFuU]/.test(c) && (line[i + 1] === '"' || line[i + 1] === "'")) {
+      const quote = line[i + 1];
+      const isTriple = line.startsWith(quote.repeat(3), i + 1);
+      const raw = c === 'r' || c === 'R';
+      if (isTriple) {
+        const close = line.indexOf(quote.repeat(3), i + 4);
+        if (close === -1) {
+          push(line.slice(i), 'tok-str');
+          i = line.length;
+        } else {
+          push(line.slice(i, close + 3), 'tok-str');
+          i = close + 3;
+        }
+      } else {
+        let j = i + 2;
+        while (j < line.length && line[j] !== quote) {
+          if (!raw && line[j] === '\\') j += 1;
+          j += 1;
+        }
+        push(line.slice(i, Math.min(j + 1, line.length)), 'tok-str');
+        i = Math.min(j + 1, line.length);
+      }
+      continue;
+    }
+    if (c === '"' || c === "'") {
+      const isTriple = line.startsWith(c.repeat(3), i);
+      if (isTriple) {
+        const close = line.indexOf(c.repeat(3), i + 3);
+        if (close === -1) {
+          push(line.slice(i), 'tok-str');
+          i = line.length;
+        } else {
+          push(line.slice(i, close + 3), 'tok-str');
+          i = close + 3;
+        }
+      } else {
+        let j = i + 1;
+        while (j < line.length && line[j] !== c) {
+          if (line[j] === '\\') j += 1;
+          j += 1;
+        }
+        push(line.slice(i, Math.min(j + 1, line.length)), 'tok-str');
+        i = Math.min(j + 1, line.length);
+      }
+      continue;
+    }
+    // Número.
+    if (/[0-9]/.test(c)) {
+      const m = /^(?:0[xX][0-9a-fA-F_]+|0[oO][0-7_]+|0[bB][01_]+|\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d+)?)/.exec(line.slice(i));
+      if (m) {
+        push(m[0], 'tok-num');
+        i += m[0].length;
+        continue;
+      }
+    }
+    // Identificador.
+    if (/[A-Za-z_]/.test(c)) {
+      const m = /^[A-Za-z_]\w*/.exec(line.slice(i));
+      if (!m) {
+        push(c);
+        i += 1;
+        continue;
+      }
+      const word = m[0];
+      const prev = line.slice(0, i).trimEnd();
+      const next = line.slice(i + word.length).trimStart();
+      let cls: string | undefined;
+      if (PY_KEYWORDS.has(word)) cls = 'tok-kw';
+      else if (word === 'self' || word === 'cls') cls = 'tok-var';
+      else if (PY_BUILTINS.has(word)) cls = 'tok-type';
+      else if (/^[A-Z]/.test(word)) cls = 'tok-type';
+      else if (/(?:^|\s)(?:async\s+)?def$/.test(prev)) cls = 'tok-func';
+      else if (/(?:^|\s)class$/.test(prev)) cls = 'tok-type';
+      else if (prev.endsWith('.')) cls = 'tok-func';
+      else if (next.startsWith('(')) cls = 'tok-func';
+      push(word, cls);
+      i += word.length;
+      continue;
+    }
+    push(c);
+    i += 1;
+  }
+  return parts.length ? parts : ' ';
+}
+
 /** Resalta una línea según la extensión (sin punto, en minúsculas). */
-export function highlightLineForExt(line: string, ext: string): ReactNode {
+export function highlightLineForExt(line: string, ext: string, inTriple = false): ReactNode {
   if (!line) return ' ';
   switch (ext.toLowerCase()) {
+    case 'py':
+      return highlightPythonLine(line, inTriple);
     case 'css':
     case 'scss':
     case 'less':

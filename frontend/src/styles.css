@@ -3840,6 +3840,12 @@ button:disabled {
 .tok-type {
   color: #a5b4fc;
 }
+.tok-func {
+  color: #9cdcfe;
+}
+.tok-decorator {
+  color: #ffd866;
+}
 
 .media-stage {
   flex: 1;

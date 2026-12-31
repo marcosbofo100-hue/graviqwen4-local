@@ -1,5 +1,5 @@
 import { memo, useMemo, type ReactNode } from 'react';
-import { highlightLineForExt } from '../utils/syntaxHighlight';
+import { computeTripleQuoteStates, highlightLineForExt } from '../utils/syntaxHighlight';
 
 /**
  * Vista de diff reutilizable con soporte para modo unificado (inline) y modo
@@ -214,13 +214,18 @@ function renderSegs(
   text: string,
   ext: string,
   markClass: string,
+  inTriple = false,
 ): ReactNode {
-  if (!segs) return highlightLineForExt(text, ext);
+  if (!segs) return highlightLineForExt(text, ext, inTriple);
   return segs.map((seg, idx) =>
     seg.changed ? (
       <mark key={idx} className={markClass}>
         {seg.text}
       </mark>
+    ) : inTriple ? (
+      <span key={idx} className="tok-str">
+        {seg.text}
+      </span>
     ) : (
       <span key={idx}>{highlightLineForExt(seg.text, ext)}</span>
     ),
@@ -320,6 +325,14 @@ export const UnifiedDiffView = memo(function UnifiedDiffView({
   // Todos los hooks van antes de cualquier return condicional: si el modo
   // cambia (p. ej. al ocultar un panel lateral) el orden de hooks no debe variar.
   const unifiedRows = useMemo(() => buildUnifiedRows(parsed), [parsed]);
+  // Estado de triple-comilla por línea parseada (docstrings Python en diff).
+  const tripleStateByItem = useMemo(() => {
+    const map = new Map<ParsedDiffLine, boolean>();
+    const lineItems = parsed.filter((p) => p.kind !== 'meta' && p.kind !== 'hunk');
+    const states = computeTripleQuoteStates(lineItems.map((p) => p.text));
+    lineItems.forEach((item, idx) => map.set(item, states[idx]));
+    return map;
+  }, [parsed]);
 
   if (mode === 'side-by-side') {
     const isNewFile = isNewFileDiff(diffText);
@@ -368,7 +381,7 @@ export const UnifiedDiffView = memo(function UnifiedDiffView({
                     <span className="diff-sbs-code">
                       {!left
                         ? ' '
-                        : renderSegs(oldSegs, left.text, left.fileExt, 'diff-inline-del')}
+                        : renderSegs(oldSegs, left.text, left.fileExt, 'diff-inline-del', tripleStateByItem.get(left))}
                     </span>
                   </div>
                 )}
@@ -383,7 +396,7 @@ export const UnifiedDiffView = memo(function UnifiedDiffView({
                   <span className="diff-sbs-code">
                     {!right
                       ? ' '
-                      : renderSegs(newSegs, right.text, right.fileExt, 'diff-inline-add')}
+                      : renderSegs(newSegs, right.text, right.fileExt, 'diff-inline-add', tripleStateByItem.get(right))}
                   </span>
                 </div>
               </div>
@@ -423,7 +436,7 @@ export const UnifiedDiffView = memo(function UnifiedDiffView({
             <span className="diff-gutter-num">{item.newNum ?? ''}</span>
             <span className="diff-sign">{sign}</span>
             <span className="diff-u-code">
-              {renderSegs(row.segs, item.text, item.fileExt, markClass)}
+              {renderSegs(row.segs, item.text, item.fileExt, markClass, tripleStateByItem.get(item))}
             </span>
           </div>
         );

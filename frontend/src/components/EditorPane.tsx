@@ -37,7 +37,7 @@ import {
   type PreviewViewport,
 } from './HtmlPreviewFrame';
 import { loadEditorPosition, saveEditorPosition } from '../utils/editorPositions';
-import { highlightLineForExt } from '../utils/syntaxHighlight';
+import { computeTripleQuoteStates, highlightLineForExt } from '../utils/syntaxHighlight';
 import type { EditorTab, PreviewGalleryItem, Project } from '../types';
 
 export const DEFAULT_EDITOR_SHORTCUTS: Record<string, string> = {
@@ -172,6 +172,7 @@ function findEnclosingSymbol(lines: string[], firstVisibleLine: number, ext: str
 interface HighlightedCodeLineProps {
   line: string;
   ext: string;
+  inTriple?: boolean;
   isTarget: boolean;
   lineMatches?: MatchHighlight[];
   activeMatchCol: number | null;
@@ -180,6 +181,7 @@ interface HighlightedCodeLineProps {
 const HighlightedCodeLine = memo(function HighlightedCodeLine({
   line,
   ext,
+  inTriple,
   isTarget,
   lineMatches,
   activeMatchCol,
@@ -213,7 +215,7 @@ const HighlightedCodeLine = memo(function HighlightedCodeLine({
           })()}
         </span>
       ) : (
-        highlightLineForExt(line, ext)
+        highlightLineForExt(line, ext, inTriple)
       )}
     </div>
   );
@@ -674,6 +676,12 @@ const CodeTextEditor = memo(function CodeTextEditor({
       );
     });
 
+  // Estado de triple-comilla por línea (docstrings Python) para el resaltado.
+  const tripleStates = useMemo(
+    () => (ext === 'py' ? computeTripleQuoteStates(lines) : []),
+    [ext, lines],
+  );
+
   const renderHighlightLines = () =>
     visibleLines.map((ln, idx) => {
       const lineNo = startIdx + idx + 1;
@@ -685,6 +693,7 @@ const CodeTextEditor = memo(function CodeTextEditor({
           key={lineNo}
           line={ln}
           ext={ext}
+          inTriple={tripleStates[startIdx + idx]}
           isTarget={targetLine === lineNo}
           lineMatches={lineMatches}
           activeMatchCol={activeMatchCol}
