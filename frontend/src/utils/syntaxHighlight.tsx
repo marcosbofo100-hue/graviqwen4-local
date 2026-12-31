@@ -235,14 +235,17 @@ const PY_BUILTINS = new Set([
   'ZeroDivisionError', 'NameError', 'LookupError', 'AssertionError',
 ]);
 
+/** Delimitador de triple-comilla activo ('"' o "'"), o null si no hay. */
+export type TripleQuoteState = '"' | "'" | null;
+
 /** Estado de triple-comilla tras procesar una línea (para docstrings). */
-function scanTripleState(line: string, inTriple: boolean): boolean {
-  let state = inTriple;
+export function scanTripleState(line: string, state: TripleQuoteState): TripleQuoteState {
+  let current: TripleQuoteState = state;
   let i = 0;
   while (i < line.length) {
-    if (state) {
-      if (line.startsWith('"""', i) || line.startsWith("'''", i)) {
-        state = false;
+    if (current) {
+      if (line.startsWith(current.repeat(3), i)) {
+        current = null;
         i += 3;
       } else {
         i += 1;
@@ -253,7 +256,7 @@ function scanTripleState(line: string, inTriple: boolean): boolean {
     if (c === '#') break;
     if (c === '"' || c === "'") {
       if (line.startsWith(c.repeat(3), i)) {
-        state = true;
+        current = c;
         i += 3;
       } else {
         i += 1;
@@ -267,13 +270,13 @@ function scanTripleState(line: string, inTriple: boolean): boolean {
     }
     i += 1;
   }
-  return state;
+  return current;
 }
 
-/** Para cada línea, si empieza dentro de una triple-comilla (docstring). */
-export function computeTripleQuoteStates(lines: string[]): boolean[] {
-  const states: boolean[] = new Array(lines.length);
-  let inTriple = false;
+/** Para cada línea, el delimitador de triple-comilla activo al empezar la línea. */
+export function computeTripleQuoteStates(lines: string[]): TripleQuoteState[] {
+  const states: TripleQuoteState[] = new Array(lines.length);
+  let inTriple: TripleQuoteState = null;
   for (let i = 0; i < lines.length; i += 1) {
     states[i] = inTriple;
     inTriple = scanTripleState(lines[i], inTriple);
@@ -281,7 +284,7 @@ export function computeTripleQuoteStates(lines: string[]): boolean[] {
   return states;
 }
 
-function highlightPythonLine(line: string, inTriple: boolean): ReactNode {
+function highlightPythonLine(line: string, inTriple: TripleQuoteState = null): ReactNode {
   const parts: ReactNode[] = [];
   let key = 0;
   const push = (text: string, cls?: string) => {
@@ -290,12 +293,9 @@ function highlightPythonLine(line: string, inTriple: boolean): ReactNode {
   };
   let i = 0;
 
-  // Continuación de docstring: todo string hasta el cierre de triple-comilla.
+  // Continuación de docstring: todo string hasta el cierre del mismo delimitador.
   if (inTriple) {
-    const close = Math.min(
-      line.indexOf('"""'),
-      line.indexOf("'''"),
-    );
+    const close = line.indexOf(inTriple.repeat(3));
     if (close === -1) return <span className="tok-str">{line}</span>;
     push(line.slice(0, close + 3), 'tok-str');
     i = close + 3;
@@ -413,7 +413,11 @@ function highlightPythonLine(line: string, inTriple: boolean): ReactNode {
 }
 
 /** Resalta una línea según la extensión (sin punto, en minúsculas). */
-export function highlightLineForExt(line: string, ext: string, inTriple = false): ReactNode {
+export function highlightLineForExt(
+  line: string,
+  ext: string,
+  inTriple: TripleQuoteState = null,
+): ReactNode {
   if (!line) return ' ';
   switch (ext.toLowerCase()) {
     case 'py':

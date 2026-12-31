@@ -37,7 +37,11 @@ import {
   type PreviewViewport,
 } from './HtmlPreviewFrame';
 import { loadEditorPosition, saveEditorPosition } from '../utils/editorPositions';
-import { computeTripleQuoteStates, highlightLineForExt } from '../utils/syntaxHighlight';
+import {
+  computeTripleQuoteStates,
+  highlightLineForExt,
+  type TripleQuoteState,
+} from '../utils/syntaxHighlight';
 import type { EditorTab, PreviewGalleryItem, Project } from '../types';
 
 export const DEFAULT_EDITOR_SHORTCUTS: Record<string, string> = {
@@ -172,7 +176,7 @@ function findEnclosingSymbol(lines: string[], firstVisibleLine: number, ext: str
 interface HighlightedCodeLineProps {
   line: string;
   ext: string;
-  inTriple?: boolean;
+  inTriple?: TripleQuoteState;
   isTarget: boolean;
   lineMatches?: MatchHighlight[];
   activeMatchCol: number | null;
