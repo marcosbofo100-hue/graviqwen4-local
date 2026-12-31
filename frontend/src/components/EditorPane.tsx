@@ -37,6 +37,7 @@ import {
   type PreviewViewport,
 } from './HtmlPreviewFrame';
 import { loadEditorPosition, saveEditorPosition } from '../utils/editorPositions';
+import { highlightLineForExt } from '../utils/syntaxHighlight';
 import type { EditorTab, PreviewGalleryItem, Project } from '../types';
 
 export const DEFAULT_EDITOR_SHORTCUTS: Record<string, string> = {
@@ -129,8 +130,7 @@ function resolvePreviewBaseUrl(
   return url.replace(/[^/]*$/, '');
 }
 
-const TOKEN_RE =
-  /(\/\/.*$|#.*$|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|\b\d+(?:\.\d+)?\b|\b(?:import|from|export|default|const|let|var|function|async|await|return|if|else|elif|for|while|break|continue|try|except|finally|raise|class|def|pass|with|as|in|not|and|or|is|True|False|None|true|false|null|undefined|interface|type|extends|implements|new|throw|catch|switch|case|break|yield|lambda|self|cls)\b)/gm;
+// Resaltado por lenguaje: ../utils/syntaxHighlight (highlightLineForExt).
 
 /** Símbolo que envuelve la primera línea visible (selector CSS, def/class, función...).
  *  Se busca hacia arriba desde esa línea: si la primera visible es 2492 y la
@@ -165,91 +165,9 @@ function findEnclosingSymbol(lines: string[], firstVisibleLine: number, ext: str
   return null;
 }
 
-function highlightCssLine(line: string): ReactNode {
-  const parts: ReactNode[] = [];
-  let key = 0;
-  const push = (text: string, cls?: string) => {
-    if (!text) return;
-    parts.push(cls ? <span key={key++} className={cls}>{text}</span> : text);
-  };
-  const trimmed = line.trim();
-  if (trimmed.startsWith('/*')) return <span className="tok-com">{line}</span>;
-  // At-rules: @keyframes name { / @media ...
-  const atMatch = /^(\s*)(@[\w-]+)(\s*)([^\{]*?)(\s*\{)?/.exec(line);
-  if (atMatch && line.includes('{')) {
-    push(atMatch[1]);
-    push(atMatch[2], 'tok-kw');
-    push(atMatch[3]);
-    push(atMatch[4] ?? '', 'tok-css-selector');
-    push(atMatch[5] ?? '');
-    return parts;
-  }
-  if (line.includes('{') && !line.includes(':') || line.includes('{') && /^[\s.#:*>+~\[\]]/.test(line)) {
-    // Selector: todo hasta la llave.
-    const brace = line.indexOf('{');
-    push(line.slice(0, brace), 'tok-css-selector');
-    push(line.slice(brace));
-    return parts;
-  }
-  const propMatch = /^(\s*)([a-z-]+)(\s*:\s*)(.*)$/.exec(line);
-  if (propMatch) {
-    push(propMatch[1]);
-    push(propMatch[2], 'tok-css-property');
-    push(propMatch[3]);
-    const rest = propMatch[4];
-    const semi = rest.endsWith(';') ? ';' : '';
-    const value = semi ? rest.slice(0, -1) : rest;
-    // Colorear números/unidades dentro del valor.
-    const numRe = /(\b\d+(?:\.\d+)?(?:px|rem|em|%|vh|vw|s|ms|fr|deg)?\b|var\([^)]+\)|#[0-9a-fA-F]{3,8}|rgba?\([^)]+\)|"[^"]*"|'[^']*')/g;
-    let last = 0;
-    let m: RegExpExecArray | null;
-    while ((m = numRe.exec(value)) !== null) {
-      push(value.slice(last, m.index));
-      push(m[0], m[0].startsWith('#') || m[0].startsWith('var') ? 'tok-css-value' : 'tok-num');
-      last = m.index + m[0].length;
-    }
-    push(value.slice(last));
-    if (semi) push(semi);
-    return parts;
-  }
-  return line;
-}
 
-function highlightLine(line: string, ext: string): ReactNode {
-  if (!line) return ' ';
-  if (ext === 'css' || ext === 'scss' || ext === 'less') return highlightCssLine(line);
-  if (ext === 'txt' || ext === 'log') return line;
-  const parts: ReactNode[] = [];
-  let lastIndex = 0;
-  TOKEN_RE.lastIndex = 0;
-  let match: RegExpExecArray | null;
-  let keyIdx = 0;
 
-  while ((match = TOKEN_RE.exec(line)) !== null) {
-    if (match.index > lastIndex) {
-      parts.push(line.slice(lastIndex, match.index));
-    }
-    const tok = match[0];
-    let cls = 'tok-kw';
-    if (tok.startsWith('//') || tok.startsWith('#')) {
-      cls = 'tok-com';
-    } else if (tok.startsWith('"') || tok.startsWith("'") || tok.startsWith('`')) {
-      cls = 'tok-str';
-    } else if (/^\d/.test(tok)) {
-      cls = 'tok-num';
-    }
-    parts.push(
-      <span key={keyIdx++} className={cls}>
-        {tok}
-      </span>,
-    );
-    lastIndex = match.index + tok.length;
-  }
-  if (lastIndex < line.length) {
-    parts.push(line.slice(lastIndex));
-  }
-  return parts.length > 0 ? parts : ' ';
-}
+
 
 interface HighlightedCodeLineProps {
   line: string;
@@ -295,7 +213,7 @@ const HighlightedCodeLine = memo(function HighlightedCodeLine({
           })()}
         </span>
       ) : (
-        highlightLine(line, ext)
+        highlightLineForExt(line, ext)
       )}
     </div>
   );

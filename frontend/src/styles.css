@@ -3825,6 +3825,21 @@ button:disabled {
   color: var(--syn-com);
   font-style: italic;
 }
+.tok-tag {
+  color: #7dd3fc;
+}
+.tok-attr {
+  color: #fbbf24;
+}
+.tok-key {
+  color: #93c5fd;
+}
+.tok-var {
+  color: #f472b6;
+}
+.tok-type {
+  color: #a5b4fc;
+}
 
 .media-stage {
   flex: 1;

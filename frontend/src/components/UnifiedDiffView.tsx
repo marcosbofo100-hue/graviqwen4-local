@@ -1,4 +1,5 @@
 import { memo, useMemo, type ReactNode } from 'react';
+import { highlightLineForExt } from '../utils/syntaxHighlight';
 
 /**
  * Vista de diff reutilizable con soporte para modo unificado (inline) y modo
@@ -206,62 +207,7 @@ function computeWordDiff(
   return { oldSegs, newSegs };
 }
 
-const CODE_TOKEN_RE =
-  /(\/\/.*$|#.*$|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|\b\d+(?:\.\d+)?\b|\b(?:import|from|export|default|const|let|var|function|async|await|return|if|else|elif|for|while|break|continue|try|except|finally|raise|class|def|pass|with|as|in|not|and|or|is|True|False|None|true|false|null|undefined|interface|type|extends|implements|new|throw|catch|switch|case|yield|lambda|self|cls)\b)/g;
-
-function highlightMarkdown(line: string): ReactNode {
-  if (/^#{1,6}\s/.test(line)) return <span className="tok-md-heading">{line}</span>;
-  const parts: ReactNode[] = [];
-  const re = /(\*\*[^*]+\*\*|`[^`]+`|\[[^\]]+\]\([^)]+\)|\*[^*]+\*)/g;
-  let last = 0;
-  let m: RegExpExecArray | null;
-  let k = 0;
-  while ((m = re.exec(line)) !== null) {
-    if (m.index > last) parts.push(line.slice(last, m.index));
-    const cls = m[0].startsWith('**')
-      ? 'tok-md-bold'
-      : m[0].startsWith('`')
-        ? 'tok-md-code'
-        : m[0].startsWith('[')
-          ? 'tok-md-link'
-          : 'tok-md-italic';
-    parts.push(
-      <span key={k++} className={cls}>
-        {m[0]}
-      </span>,
-    );
-    last = m.index + m[0].length;
-  }
-  if (last < line.length) parts.push(line.slice(last));
-  return parts.length ? parts : line;
-}
-
-function highlightPlain(text: string, ext: string): ReactNode {
-  if (!text) return ' ';
-  if (ext === 'md' || ext === 'markdown') return highlightMarkdown(text);
-  if (ext === 'txt' || ext === 'log') return text;
-  const parts: ReactNode[] = [];
-  let lastIndex = 0;
-  let keyIdx = 0;
-  CODE_TOKEN_RE.lastIndex = 0;
-  let match: RegExpExecArray | null;
-  while ((match = CODE_TOKEN_RE.exec(text)) !== null) {
-    if (match.index > lastIndex) parts.push(text.slice(lastIndex, match.index));
-    const tok = match[0];
-    let cls = 'tok-kw';
-    if (tok.startsWith('//') || tok.startsWith('#')) cls = 'tok-com';
-    else if (tok.startsWith('"') || tok.startsWith("'") || tok.startsWith('`')) cls = 'tok-str';
-    else if (/^\d/.test(tok)) cls = 'tok-num';
-    parts.push(
-      <span key={keyIdx++} className={cls}>
-        {tok}
-      </span>,
-    );
-    lastIndex = match.index + tok.length;
-  }
-  if (lastIndex < text.length) parts.push(text.slice(lastIndex));
-  return parts.length ? parts : ' ';
-}
+// Resaltado por lenguaje: ../utils/syntaxHighlight (highlightLineForExt).
 
 function renderSegs(
   segs: DiffSeg[] | null,
@@ -269,14 +215,14 @@ function renderSegs(
   ext: string,
   markClass: string,
 ): ReactNode {
-  if (!segs) return highlightPlain(text, ext);
+  if (!segs) return highlightLineForExt(text, ext);
   return segs.map((seg, idx) =>
     seg.changed ? (
       <mark key={idx} className={markClass}>
         {seg.text}
       </mark>
     ) : (
-      <span key={idx}>{highlightPlain(seg.text, ext)}</span>
+      <span key={idx}>{highlightLineForExt(seg.text, ext)}</span>
     ),
   );
 }

@@ -108,6 +108,15 @@ export const FileTypeIcon = memo(function FileTypeIcon({ name, size = 13 }: File
   if (lower.endsWith('.ps1') || lower.endsWith('.bat') || lower.endsWith('.cmd') || lower.endsWith('.sh')) {
     return <Terminal size={size} style={{ color: '#38bdf8', flexShrink: 0 }} />;
   }
+  if (lower.endsWith('.php')) {
+    return <FileCode2 size={size} style={{ color: '#a78bfa', flexShrink: 0 }} />;
+  }
+  if (lower.endsWith('.lua')) {
+    return <FileCode2 size={size} style={{ color: '#60a5fa', flexShrink: 0 }} />;
+  }
+  if (lower.endsWith('.java')) {
+    return <FileCode2 size={size} style={{ color: '#fb923c', flexShrink: 0 }} />;
+  }
   if (/\.(png|jpe?g|webp|gif|svg|bmp)$/.test(lower)) {
     return <ImageIcon size={size} style={{ color: '#34d399', flexShrink: 0 }} />;
   }
