@@ -37,6 +37,10 @@ function Sort-BasaltVersionDirs($Dirs) {
                 [version]::new(0, 0, 0)
             }
         }; Descending = $true },
+        @{ Expression = {
+            $exePath = Join-Path $_.FullName "bin\basalt.exe"
+            if (Test-Path $exePath) { (Get-Item $exePath).LastWriteTimeUtc } else { $_.LastWriteTimeUtc }
+        }; Descending = $true },
         @{ Expression = { $_.Name }; Descending = $true }
     )
 }
@@ -121,6 +125,10 @@ function Resolve-BasaltModel([string]$Explicit, [string]$PackHint) {
     $modelsRoot = if ($env:QWEN4_MODELS_DIR) { $env:QWEN4_MODELS_DIR } else { "C:\models" }
     if ($PackHint -eq "muse") {
         $musePreferred = @(
+            (Join-Path $modelsRoot "basalt\Muse-Glimmer-1.5-30B-STQ-3.50bpw-Attn4.00-STQDrafter.basalt"),
+            (Join-Path $modelsRoot "Muse-Glimmer-1.5-30B-STQ-3.50bpw-Attn4.00-STQDrafter.basalt"),
+            (Join-Path $modelsRoot "basalt\Muse-Glimmer-1.5-30B-STQ-3.00bpw-Attn3.50-STQDrafter.basalt"),
+            (Join-Path $modelsRoot "Muse-Glimmer-1.5-30B-STQ-3.00bpw-Attn3.50-STQDrafter.basalt"),
             (Join-Path $modelsRoot "basalt\Muse-Glimmer-1.5-30B-STQ-3.00bpw-Attn3.50.basalt"),
             (Join-Path $modelsRoot "Muse-Glimmer-1.5-30B-STQ-3.00bpw-Attn3.50.basalt")
         )

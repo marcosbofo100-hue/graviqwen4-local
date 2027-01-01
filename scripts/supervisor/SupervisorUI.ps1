@@ -172,7 +172,10 @@ function Test-BasaltReady {
 
 function Test-BasaltMuseReady {
     $b = Test-BasaltReady
-    $pack = Get-BasaltPackFile "*Muse*STQ*.basalt"
+    $pack = Get-BasaltPackFile "*Muse*3.50bpw*STQDrafter*.basalt"
+    if ($null -eq $pack) { $pack = Get-BasaltPackFile "*Muse*3.00bpw*STQDrafter*.basalt" }
+    if ($null -eq $pack) { $pack = Get-BasaltPackFile "*Muse*3.00bpw*.basalt" }
+    if ($null -eq $pack) { $pack = Get-BasaltPackFile "*Muse*STQ*.basalt" }
     $hasMuseStq = ($null -ne $pack)
     return [PSCustomObject]@{
         Ready    = ($b.HasExe -and $hasMuseStq)

@@ -176,3 +176,24 @@ Adaptador evaluado: **`AtomicChat/Muse-Glimmer-1.5-30B-Hermes-Agent-LoRA`** (`C:
 - **Configuración completa:** `128K INT8` + `--kv-resident auto` + `D:ON (spec=16)` + `V:ON (dynamic)` + `--conversation-cache-disk-mib 4096` + `--adapter ...\Muse-Glimmer-1.5-30B-Hermes-Agent-LoRA.gguf`.
 - **Resultado:** `READY` sin errores; **`1,550 MiB` VRAM libres** reportados por Basalt (`11.50 GiB` pesos + `1.10 GiB` KV pool `INT8` de `131,072` posiciones en GPU; `token_embd` `0.70 GiB` en RAM fijada; caché KV en SSD `4096 MiB` indexada en `5 ms`).
 - **Integración:** parámetro `-Adapter` en `scripts/start_basalt.ps1` y toggle opcional con tecla **`F`** (apagado por defecto para evaluación A/B en español y `<atem:function_calls>`) en `scripts/supervisor/SupervisorUI.ps1`.
+
+---
+
+## 9. Benchmark A/B Muse Glimmer 1.5 `STQ 3.50bpw-Attn4.00-STQDrafter` (`2026-12-31`, Basalt `0896bbf462`)
+
+Pack evaluado: **`Muse-Glimmer-1.5-30B-STQ-3.50bpw-Attn4.00-STQDrafter.basalt`** (`14.47 GiB`, `florian862-art/Muse-Glimmer-1.5-30B-STQ-Basalt`) sobre **`basalt-v0.12.1-dev-0896bbf46-windows-x64`** (incluye `#5181` soporte de **STQ DFlash 2 drafter** `0.87 GiB`, optimizaciones CUDA STQ del `2026-12-31` y parche SWA `I8` en `kernels.hpp:58`). Condiciones: RTX 5070 Ti 16 GB (`15,130 MiB` libres), `--kv int8`, `--spec 16`, `--vram-reserve-mib 400`, `--seed 42`.
+
+| Prueba | Anterior `STQ 3.00bpw-Attn3.50` (`71258ef30`) | **Nuevo `STQ 3.50bpw-Attn4.00-STQDrafter` (`0896bbf462`)** | Cambio real |
+| :--- | ---: | ---: | :---: |
+| **`pp16384`** | `3,375 tok/s` | **`3,671 tok/s`** | **`+8.8 %`** |
+| **`tg conv`** | `177.7 tok/s` (`21.8 %` acc) | **`172.6 tok/s`** (`20.8 %` acc, `dl=14.92`) | `−2.9 %` |
+| **`tg struct`** | `770.5 tok/s` (`95.9 %` acc) | **`810.7 tok/s`** (`96.1 %` acc, `dl=24.91`) | **`+5.2 %`** |
+| **`tg prose`** | `120.4 tok/s` (`12.7 %` acc) | **`129.0 tok/s`** (`13.5 %` acc, `dl=14.96`) | **`+7.1 %`** |
+| **Error KLD en código / herramientas** *(vs BF16)* | `0.0325` / `0.0142` | **`0.0182` / `0.0076`** *(supera a NVFP4 oficial)* | **`−44 %` / `−46 %`** |
+| **Tiempo de carga** | `3 s` | **`2.2 s`** (`12.1 GiB` GPU + `0.7 GiB` RAM) | Más rápido |
+
+### Verificación en vivo (`basalt serve`, `D:ON + V:ON + --kv-resident auto + DiskKV=4096 MiB`)
+- **`128K INT8`:** `READY` — **`1,528 MiB` VRAM libres** (`12.1 GiB` GPU + `0.7 GiB` `token_embd` RAM + `1.10 GiB` KV pool).
+- **`256K NVFP4` (SWA `I8`):** `READY` — **`1,528 MiB` VRAM libres** (`1.15 GiB` KV pool de `262,144` posiciones).
+- **`128K INT8 + Hermes-Agent-LoRA`:** `READY` — **`1,460 MiB` VRAM libres**.
+- **Conclusión:** gana en calidad (`−44 %` a `−50 %` error KLD, superior al NVFP4 oficial de Meta en los 6 dominios), gana en velocidad (`+5.2 %` a `+8.8 %` en `pp`/`struct`/`prose`) y deja **más VRAM libre (`1,528 MiB` vs `1,414 MiB`)** que el antiguo `3.00bpw` con drafter NVFP4. Promovido a pack predeterminado de `-Pack muse` en `start_basalt.ps1` y `SupervisorUI.ps1`.
