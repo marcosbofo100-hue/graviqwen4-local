@@ -636,12 +636,14 @@ class GpuYieldManager:
         profile_path: Path,
         repo_root: Path,
         vram_clear_max_used_mib: int = 4500,
+        auto_restore_cooldown_s: float = 12.0,
         is_remote: bool = False,
     ) -> None:
         self.llama = llama_client
         self.profile_path = profile_path
         self.repo_root = repo_root
         self.vram_clear_max_used_mib = vram_clear_max_used_mib
+        self.auto_restore_cooldown_s = max(0.0, float(auto_restore_cooldown_s))
         self.is_remote = is_remote
 
         self._lock = asyncio.Lock()
@@ -654,6 +656,7 @@ class GpuYieldManager:
         self.last_error: str | None = None
         self.external_apps: list[dict[str, Any]] = []
         self._active_leases: int = 0
+        self._idle_since: float | None = None
         self._comfy_monitor_task: asyncio.Task[Any] | None = None
         self.comfy_url: str = os.environ.get("QWEN4_COMFYUI_URL", "http://127.0.0.1:8188").rstrip("/")
 
@@ -836,6 +839,7 @@ class GpuYieldManager:
             self.state = "yielded"
             self.manual = manual
             self.yielded_at = time.time()
+            self._idle_since = None
             if not manual:
                 self._active_leases += 1
 
@@ -1040,6 +1044,7 @@ class GpuYieldManager:
             self.manual = False
             self.yielded_at = None
             self.last_error = None
+            self._idle_since = None
             await self._emit(
                 emit_event,
                 {
@@ -1072,32 +1077,121 @@ class GpuYieldManager:
         is_enabled: Callable[[], bool],
         is_llm_busy: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
-        """Consulta una vez GET /queue de ComfyUI y cede la GPU solo si hay cola activa y el LLM esta libre."""
+        """Monitor bidireccional:
+        - Si state=='active': consulta GET /queue de ComfyUI y cede la GPU si hay cola activa y el LLM esta libre.
+        - Si state=='yielded' (cesion automatica, manual=False): vigila si ComfyUI termino/cerro y la GPU
+          quedo libre de forma sostenida durante `auto_restore_cooldown_s` (default 12s) para recargar el LLM
+          automaticamente sin thrashing entre renders consecutivos.
+        """
         if self.is_remote or not is_enabled():
-            return {"online": False, "yielded": False, "skipped": "disabled"}
+            self._idle_since = None
+            return {"online": False, "yielded": False, "restored": False, "skipped": "disabled"}
+
+        if self.state == "yielded":
+            if self.manual:
+                self._idle_since = None
+                return {"online": False, "yielded": False, "restored": False, "skipped": "manual_yield"}
+            if is_llm_busy is not None and is_llm_busy():
+                # Hay un turno/comando del agente en curso: no interferir con comandos GPU encadenados.
+                self._idle_since = None
+                return {"online": False, "yielded": False, "restored": False, "deferred": "agent_active"}
+
+            comfy_online = False
+            comfy_busy = False
+            try:
+                async with httpx.AsyncClient(timeout=0.8) as client:
+                    r = await client.get(f"{self.comfy_url}/queue")
+                    if r.status_code == 200:
+                        data = r.json()
+                        comfy_online = True
+                        running = data.get("queue_running") or []
+                        pending = data.get("queue_pending") or []
+                        comfy_busy = bool(running or pending)
+            except (httpx.HTTPError, ValueError):
+                comfy_online = False
+
+            if comfy_busy:
+                self._idle_since = None
+                return {"online": True, "busy": True, "yielded": False, "restored": False}
+
+            # Si ComfyUI ya cerro (offline), verificar que ningun otro proceso CUDA (p. ej. PyTorch/TTS)
+            # siga usando la GPU y que la VRAM real este libre antes de empezar el cooldown.
+            if not comfy_online:
+                ext_apps = await asyncio.to_thread(find_active_external_cuda_apps)
+                vram_snap = await asyncio.to_thread(query_gpu_vram_realtime)
+                vram_used = int(vram_snap.get("vram_used_mib") or 0)
+                vram_high = bool(vram_snap.get("gpu_available")) and vram_used > self.vram_clear_max_used_mib
+                if ext_apps or vram_high:
+                    self._idle_since = None
+                    return {
+                        "online": False,
+                        "busy": True,
+                        "yielded": False,
+                        "restored": False,
+                        "external_apps": ext_apps,
+                    }
+
+            now = time.monotonic()
+            if self._idle_since is None:
+                self._idle_since = now
+            elapsed = now - self._idle_since
+            if elapsed < self.auto_restore_cooldown_s:
+                return {
+                    "online": comfy_online,
+                    "busy": False,
+                    "yielded": False,
+                    "restored": False,
+                    "cooldown_remaining_s": round(self.auto_restore_cooldown_s - elapsed, 1),
+                }
+
+            # Cooldown de calma cumplido: restaurar el LLM (si ComfyUI sigue online ocioso,
+            # _wait_external_gpu_clear le pide POST /free para vaciar modelos cacheados antes de cargar).
+            self._idle_since = None
+            res = await self.restore_gpu(
+                wait_for_external_gpu=True,
+                max_wait_gpu_s=30.0,
+                force=True,
+            )
+            return {
+                "online": comfy_online,
+                "busy": False,
+                "yielded": False,
+                "restored": bool(res.get("ok")),
+                "result": res,
+            }
+
         if self.state != "active":
-            return {"online": True, "yielded": False, "skipped": f"state:{self.state}"}
+            self._idle_since = None
+            return {"online": True, "yielded": False, "restored": False, "skipped": f"state:{self.state}"}
+
+        self._idle_since = None
         try:
             async with httpx.AsyncClient(timeout=0.8) as client:
                 r = await client.get(f"{self.comfy_url}/queue")
                 if r.status_code != 200:
-                    return {"online": False, "yielded": False}
+                    return {"online": False, "yielded": False, "restored": False}
                 data = r.json()
         except (httpx.HTTPError, ValueError):
-            return {"online": False, "yielded": False}
+            return {"online": False, "yielded": False, "restored": False}
 
         running = data.get("queue_running") or []
         pending = data.get("queue_pending") or []
         if not running and not pending:
-            return {"online": True, "busy": False, "yielded": False}
+            return {"online": True, "busy": False, "yielded": False, "restored": False}
 
         # Nunca interrumpir una generacion activa del agente/LLM en mitad de un turno.
         if is_llm_busy is not None and is_llm_busy():
-            return {"online": True, "busy": True, "yielded": False, "deferred": "llm_busy"}
+            return {"online": True, "busy": True, "yielded": False, "restored": False, "deferred": "llm_busy"}
         try:
             slots = await self.llama.slots_status()
             if slots.get("is_processing"):
-                return {"online": True, "busy": True, "yielded": False, "deferred": "llm_slot_processing"}
+                return {
+                    "online": True,
+                    "busy": True,
+                    "yielded": False,
+                    "restored": False,
+                    "deferred": "llm_slot_processing",
+                }
         except Exception:
             pass
 
@@ -1107,7 +1201,7 @@ class GpuYieldManager:
             reason="comfyui_queue_active",
             manual=False,
         )
-        return {"online": True, "busy": True, "yielded": bool(res.get("ok")), "result": res}
+        return {"online": True, "busy": True, "yielded": bool(res.get("ok")), "restored": False, "result": res}
 
     def start_comfyui_monitor(
         self,
@@ -1131,7 +1225,9 @@ class GpuYieldManager:
                         is_enabled=is_enabled,
                         is_llm_busy=is_llm_busy,
                     )
-                    if info.get("online") and not info.get("skipped"):
+                    if self.state == "yielded" and not self.manual:
+                        delay = min(idle_interval_s, 2.0)
+                    elif info.get("online") and not info.get("skipped"):
                         delay = online_interval_s
                 except asyncio.CancelledError:
                     raise

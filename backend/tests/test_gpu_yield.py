@@ -599,3 +599,109 @@ async def test_tool_executor_live_vram_contention_yields_during_command(
     assert "auto_yield_vram_contention_live" in parsed.get("gpu_yield", "")
     assert mgr.state == "yielded"
     storage.close()
+
+
+@pytest.mark.asyncio
+async def test_comfyui_monitor_auto_restores_after_cooldown_and_respects_guards(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_client = _FakeBasaltClient()
+    comfy_state: dict[str, Any] = {"online": True, "running": [["job-1"]], "pending": []}
+    vram_state: dict[str, Any] = {"gpu_available": True, "vram_used_mib": 1100, "vram_free_mib": 15200, "vram_total_mib": 16303}
+    ext_cuda: list[dict[str, Any]] = []
+    calls: list[str] = []
+
+    class _MockAsyncClient:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> "_MockAsyncClient":
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            return None
+
+        async def get(self, url: str, **kwargs: Any) -> httpx.Response:
+            if url.endswith("/queue"):
+                if not comfy_state["online"]:
+                    raise httpx.ConnectError("ComfyUI offline")
+                return httpx.Response(
+                    200,
+                    json={"queue_running": comfy_state["running"], "queue_pending": comfy_state["pending"]},
+                )
+            return httpx.Response(404)
+
+        async def post(self, url: str, **kwargs: Any) -> httpx.Response:
+            calls.append(url)
+            if url.endswith("/v1/unload"):
+                fake_client.loaded = False
+                return httpx.Response(200, json={"status": "unloaded"})
+            if url.endswith("/v1/load"):
+                fake_client.loaded = True
+                return httpx.Response(200, json={"status": "loaded"})
+            return httpx.Response(404)
+
+    fake_clock = {"t": 100.0}
+    monkeypatch.setattr("app.gpu_yield.httpx.AsyncClient", _MockAsyncClient)
+    monkeypatch.setattr("app.gpu_yield.time.monotonic", lambda: fake_clock["t"])
+    monkeypatch.setattr("app.gpu_yield.query_gpu_vram_realtime", lambda: dict(vram_state))
+    monkeypatch.setattr("app.gpu_yield.find_active_external_cuda_apps", lambda: list(ext_cuda))
+    monkeypatch.setattr("app.gpu_yield.find_external_gpu_compute_apps", lambda: [])
+    monkeypatch.setattr(
+        "app.gpu_yield._check_comfyui_queue_and_free",
+        lambda *a, **kw: {"online": comfy_state["online"], "busy": bool(comfy_state["running"]), "freed": False},
+    )
+
+    mgr = GpuYieldManager(
+        llama_client=fake_client,  # type: ignore[arg-type]
+        profile_path=tmp_path / "llama_profile.json",
+        repo_root=tmp_path,
+        auto_restore_cooldown_s=12.0,
+    )
+
+    # 1) Ida: ComfyUI con trabajo -> cede GPU
+    r1 = await mgr.poll_comfyui_once(is_enabled=lambda: True, is_llm_busy=lambda: False)
+    assert r1["yielded"] is True and mgr.state == "yielded"
+
+    # 2) Termina trabajo 1 y ComfyUI queda ocioso -> inicia cooldown (t=100)
+    comfy_state["running"] = []
+    r2 = await mgr.poll_comfyui_once(is_enabled=lambda: True, is_llm_busy=lambda: False)
+    assert r2["restored"] is False and r2["cooldown_remaining_s"] == 12.0
+
+    # 3) A los 8s entra trabajo 2 -> reinicia cooldown (cero thrashing entre renders!)
+    fake_clock["t"] = 108.0
+    comfy_state["running"] = [["job-2"]]
+    r3 = await mgr.poll_comfyui_once(is_enabled=lambda: True, is_llm_busy=lambda: False)
+    assert r3["busy"] is True and r3["restored"] is False and mgr._idle_since is None
+
+    # 4) ComfyUI cierra (offline) pero hay un script CUDA externo -> NO inicia cooldown
+    comfy_state["online"] = False
+    comfy_state["running"] = []
+    ext_cuda.append({"pid": 99999, "name": "python.exe", "used_mib": 0})
+    r4 = await mgr.poll_comfyui_once(is_enabled=lambda: True, is_llm_busy=lambda: False)
+    assert r4["busy"] is True and r4["restored"] is False and mgr._idle_since is None
+
+    # 5) Termina el script CUDA pero el agente esta activo -> difiere
+    ext_cuda.clear()
+    r5 = await mgr.poll_comfyui_once(is_enabled=lambda: True, is_llm_busy=lambda: True)
+    assert r5["deferred"] == "agent_active" and r5["restored"] is False
+
+    # 6) Todo libre y agente ocioso -> empieza cooldown en t=120, espera a t=132 y auto-recarga Basalt
+    fake_clock["t"] = 120.0
+    r6 = await mgr.poll_comfyui_once(is_enabled=lambda: True, is_llm_busy=lambda: False)
+    assert r6["restored"] is False and r6["cooldown_remaining_s"] == 12.0
+
+    fake_clock["t"] = 132.5
+    r7 = await mgr.poll_comfyui_once(is_enabled=lambda: True, is_llm_busy=lambda: False)
+    assert r7["restored"] is True
+    assert mgr.state == "active"
+    assert fake_client.loaded is True
+    assert any(u.endswith("/v1/load") for u in calls)
+
+    # 7) Cesion manual (manual=True) -> NUNCA auto-recarga por monitor
+    await mgr.yield_gpu(owner="usuario (manual)", manual=True)
+    fake_clock["t"] = 200.0
+    r8 = await mgr.poll_comfyui_once(is_enabled=lambda: True, is_llm_busy=lambda: False)
+    assert r8["skipped"] == "manual_yield" and r8["restored"] is False
+    assert mgr.state == "yielded"
