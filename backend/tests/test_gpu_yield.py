@@ -15,6 +15,8 @@ from app.gpu_yield import (
     GpuYieldManager,
     detect_command_needs_gpu,
     detect_cuda_oom_in_output,
+    detect_live_vram_contention,
+    monitor_vram_contention_and_yield,
 )
 from app.storage import Storage
 from app.tools import ToolExecutor
@@ -427,3 +429,173 @@ async def test_remote_llm_config_and_gpu_yield_disabled(tmp_path: Path) -> None:
     res_r = await mgr.restore_gpu(force=True)
     assert res_y["ok"] is False and "remoto" in res_y["error"].lower()
     assert res_r["ok"] is False and "remoto" in res_r["error"].lower()
+
+
+# --- Vigilante en vivo de contencion CUDA/VRAM (Windows WDDM Sysmem Fallback) ---
+
+
+def test_detect_live_vram_contention_windows_wddm_and_zero_false_positives(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+
+    my_pid = os.getpid()
+
+    # 1) VRAM holgada (1500 MiB libres) aunque haya python.exe en GPU -> NO hay contencion
+    monkeypatch.setattr(
+        "app.gpu_yield.query_gpu_vram_realtime",
+        lambda: {"gpu_available": True, "vram_used_mib": 14500, "vram_free_mib": 1500, "vram_total_mib": 16303},
+    )
+    monkeypatch.setattr(
+        "app.gpu_yield.query_gpu_compute_apps",
+        lambda: [
+            {"pid": my_pid, "name": "python.exe", "used_mib": 0},
+            {"pid": 22800, "name": "basalt.exe", "used_mib": 0},
+        ],
+    )
+    assert detect_live_vram_contention()["contended"] is False
+
+    # 2) VRAM baja (200 MiB libres) pero solo basalt.exe y apps de escritorio ignoradas -> 0% falsos positivos
+    monkeypatch.setattr(
+        "app.gpu_yield.query_gpu_vram_realtime",
+        lambda: {"gpu_available": True, "vram_used_mib": 15800, "vram_free_mib": 200, "vram_total_mib": 16303},
+    )
+    monkeypatch.setattr(
+        "app.gpu_yield.query_gpu_compute_apps",
+        lambda: [
+            {"pid": my_pid, "name": "basalt.exe", "used_mib": 0},
+            {"pid": my_pid, "name": "msedge.exe", "used_mib": 0},
+            {"pid": my_pid, "name": "Antigravity IDE.exe", "used_mib": 0},
+        ],
+    )
+    assert detect_live_vram_contention()["contended"] is False
+
+    # 3) VRAM saturada (76 MiB libres) + python.exe CUDA con used_mib=0 (Windows WDDM [N/A]) -> SI detecta contencion
+    monkeypatch.setattr(
+        "app.gpu_yield.query_gpu_compute_apps",
+        lambda: [
+            {"pid": my_pid, "name": "basalt.exe", "used_mib": 0},
+            {"pid": my_pid, "name": "python.exe", "used_mib": 0},
+        ],
+    )
+    probe = detect_live_vram_contention()
+    assert probe["contended"] is True
+    assert len(probe["apps"]) == 1
+    assert probe["apps"][0]["name"] == "python.exe"
+
+
+@pytest.mark.asyncio
+async def test_monitor_vram_contention_requires_sustained_hits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Secuencia: 1 pico aislado -> recupera -> 2 muestras sostenidas -> cede GPU
+    probes = iter(
+        [
+            {"contended": True, "vram": {"vram_free_mib": 120}, "apps": [{"pid": 1, "name": "python.exe"}]},
+            {"contended": False, "vram": {"vram_free_mib": 1500}, "apps": []},
+            {"contended": True, "vram": {"vram_free_mib": 90}, "apps": [{"pid": 1, "name": "python.exe"}]},
+            {"contended": True, "vram": {"vram_free_mib": 76}, "apps": [{"pid": 1, "name": "python.exe"}]},
+        ]
+    )
+    monkeypatch.setattr(
+        "app.gpu_yield.detect_live_vram_contention",
+        lambda **kw: next(probes, {"contended": False, "vram": {"vram_free_mib": 1500}, "apps": []}),
+    )
+
+    calls: list[dict[str, Any]] = []
+
+    class _StubMgr:
+        state = "active"
+
+        async def yield_gpu(self, **kwargs: Any) -> dict[str, Any]:
+            self.state = "yielded"
+            calls.append(kwargs)
+            return {"ok": True}
+
+    notified: list[dict[str, Any]] = []
+    res = await monitor_vram_contention_and_yield(
+        gpu_yield=_StubMgr(),
+        owner="generate_milo_emotional_ref.py",
+        on_yielded=notified.append,
+        poll_interval_s=0.01,
+        consecutive_hits=2,
+    )
+    assert res is not None and res["yielded"] is True
+    assert res["vram_free_mib"] == 76
+    assert res["app_names"] == "python.exe"
+    assert len(calls) == 1 and calls[0]["reason"] == "vram_contention_live"
+    assert len(notified) == 1
+
+
+@pytest.mark.asyncio
+async def test_tool_executor_live_vram_contention_yields_during_command(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time as _time
+
+    storage = Storage(tmp_path / "test_live.sqlite")
+    proj = storage.create_or_get_project(str(tmp_path), "Demo")
+    sess = storage.create_session(proj["id"], "S1", "execute", "high")
+    approvals = ApprovalManager()
+
+    monkeypatch.setattr("app.tools.VRAM_CONTENTION_POLL_INTERVAL_S", 0.02)
+    monkeypatch.setattr(
+        "app.gpu_yield.detect_live_vram_contention",
+        lambda **kw: {
+            "contended": True,
+            "vram": {"gpu_available": True, "vram_free_mib": 76, "vram_used_mib": 15920},
+            "apps": [{"pid": 29480, "name": "python.exe", "used_mib": 0}],
+        },
+    )
+
+    yield_reasons: list[str] = []
+
+    class _StubMgr:
+        def __init__(self) -> None:
+            self.state = "active"
+
+        async def yield_gpu(self, **kwargs: Any) -> dict[str, Any]:
+            self.state = "yielded"
+            yield_reasons.append(str(kwargs.get("reason") or ""))
+            return {"ok": True}
+
+    def _slow_wddm_exec(
+        project_root: Path, cwd_rel: str, command: str, timeout_s: int, on_output: Any
+    ) -> tuple[int, str, str]:
+        # Simula un script PyTorch que NO falla con CUDA OOM (Windows Sysmem Fallback)
+        # pero tarda lo suficiente como para que el vigilante NVML lo rescate en vivo.
+        _time.sleep(0.12)
+        return 0, "audio_ok", ""
+
+    monkeypatch.setattr("app.tools.execute_powershell_command", _slow_wddm_exec)
+
+    events: list[dict[str, Any]] = []
+
+    async def _emit(ev: dict[str, Any]) -> None:
+        events.append(ev)
+
+    mgr = _StubMgr()
+    executor = ToolExecutor(
+        project_id=proj["id"],
+        project_root=tmp_path,
+        session_id=sess["id"],
+        storage=storage,
+        approvals=approvals,
+        emit_event=_emit,
+        command_policy="workspace_auto",
+        gpu_yield=mgr,  # type: ignore[arg-type]
+        auto_yield_gpu=True,
+    )
+
+    raw = await executor.execute(
+        "run_command",
+        {"command": "python tools/generate_milo_emotional_ref.py", "summary": "VoiceDesign Milo"},
+    )
+    parsed = json.loads(raw)
+    assert parsed["ok"] is True
+    assert parsed["stdout"] == "audio_ok"
+    assert yield_reasons == ["vram_contention_live"]
+    assert "auto_yield_vram_contention_live" in parsed.get("gpu_yield", "")
+    assert mgr.state == "yielded"
+    storage.close()

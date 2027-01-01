@@ -371,6 +371,114 @@ def query_gpu_compute_apps() -> list[dict[str, Any]]:
     return apps
 
 
+def find_active_external_cuda_apps(
+    *,
+    ignore_pids: set[int] | None = None,
+) -> list[dict[str, Any]]:
+    """Devuelve procesos CUDA externos vivos en la GPU, soportando Windows WDDM ([N/A] -> used_mib=0).
+
+    Excluye apps de sistema/escritorio (_IGNORED_GPU_PROCESS_NAMES) y al propio motor LLM
+    (basalt / llama-server). Pensado para usarse junto con un umbral de VRAM libre bajo
+    (detect_live_vram_contention) para garantizar 0% falsos positivos.
+    """
+    ignored = ignore_pids or set()
+    active: list[dict[str, Any]] = []
+    for app in query_gpu_compute_apps():
+        pid = int(app.get("pid") or 0)
+        if pid <= 0 or pid in ignored:
+            continue
+        lname = str(app.get("name") or "").lower()
+        if lname in _IGNORED_GPU_PROCESS_NAMES:
+            continue
+        if any(tok in lname for tok in ("basalt", "llama-server")):
+            continue
+        if psutil.pid_exists(pid):
+            active.append(app)
+    return active
+
+
+def detect_live_vram_contention(
+    *,
+    free_threshold_mib: int = 512,
+    ignore_pids: set[int] | None = None,
+) -> dict[str, Any]:
+    """Detecta contencion real de VRAM (ej. PyTorch/TTS en Windows WDDM Sysmem Fallback).
+
+    Exige DOBLE evidencia de hardware simultanea para evitar falsos positivos:
+      1) VRAM libre real <= free_threshold_mib (default 512 MiB), Y
+      2) Al menos un proceso CUDA externo vivo distinto del motor LLM y apps de escritorio.
+    """
+    vram = query_gpu_vram_realtime()
+    if not vram.get("gpu_available"):
+        return {"contended": False, "vram": vram, "apps": []}
+    free_mib = int(vram.get("vram_free_mib") or 0)
+    if free_mib > free_threshold_mib:
+        return {"contended": False, "vram": vram, "apps": []}
+    apps = find_active_external_cuda_apps(ignore_pids=ignore_pids)
+    return {
+        "contended": bool(apps),
+        "vram": vram,
+        "apps": apps,
+    }
+
+
+async def monitor_vram_contention_and_yield(
+    *,
+    gpu_yield: Any,
+    owner: str,
+    emit_event: EmitCallback | None = None,
+    on_yielded: Callable[[dict[str, Any]], None] | None = None,
+    poll_interval_s: float = 1.5,
+    consecutive_hits: int = 2,
+    free_threshold_mib: int = 512,
+) -> dict[str, Any] | None:
+    """Vigila en vivo la VRAM durante un comando y cede el LLM si hay contencion CUDA sostenida.
+
+    Espera primero `poll_interval_s` para que comandos cortos (<1.5s) tengan overhead cero.
+    Solo actua tras `consecutive_hits` muestras seguidas con VRAM saturada y un proceso CUDA externo.
+    """
+    hits = 0
+    while True:
+        await asyncio.sleep(poll_interval_s)
+        if getattr(gpu_yield, "state", None) != "active":
+            return None
+        probe = await asyncio.to_thread(
+            detect_live_vram_contention,
+            free_threshold_mib=free_threshold_mib,
+        )
+        if probe.get("contended"):
+            hits += 1
+        else:
+            hits = 0
+            continue
+        if hits < consecutive_hits:
+            continue
+
+        apps = probe.get("apps") or []
+        vram = probe.get("vram") or {}
+        app_names = ", ".join(sorted({str(a.get("name") or f"pid:{a.get('pid')}") for a in apps[:3]})) or "cuda"
+        free_mib = int(vram.get("vram_free_mib") or 0)
+        yield_res = await gpu_yield.yield_gpu(
+            owner=owner,
+            reason="vram_contention_live",
+            manual=False,
+            emit_event=emit_event,
+        )
+        info = {
+            "yielded": bool(yield_res.get("ok")),
+            "apps": apps,
+            "app_names": app_names,
+            "vram_free_mib": free_mib,
+            "error": yield_res.get("error"),
+        }
+        if on_yielded is not None:
+            try:
+                on_yielded(info)
+            except Exception:
+                pass
+        return info
+
+
 def find_external_gpu_compute_apps(
     *,
     ignore_pids: set[int] | None = None,

@@ -55,7 +55,11 @@ from .tools_diff import (
     extract_file_outline_sync,
     revert_diff_on_disk,
 )
-from .gpu_yield import GpuYieldManager, detect_cuda_oom_in_output
+from .gpu_yield import (
+    GpuYieldManager,
+    detect_cuda_oom_in_output,
+    monitor_vram_contention_and_yield,
+)
 from .tools_exec import BACKEND_VENV_DIR, _clean_child_env, execute_powershell_command, spill_large_output
 from .tools_preview import render_preview_sync
 from .tools_prompts import assistant_message_asked_question, detect_consultative_question
@@ -63,6 +67,7 @@ from .workspace import IGNORED_DIRS, WorkspaceSecurityError, resolve_safe_path
 
 
 MAX_READ_CHARS = 36_000
+VRAM_CONTENTION_POLL_INTERVAL_S = 1.5
 
 
 TOOLS_SCHEMA: list[dict[str, Any]] = [
@@ -1327,25 +1332,63 @@ class ToolExecutor:
                 return -1, "", f"{type(exc).__name__}: {exc}"
 
         # Ejecucion directa sin pre-descarga heuristica (0% falsos positivos, preserva KV cache).
+        # Mientras corre el comando, un vigilante NVML ligero detecta contencion real de VRAM
+        # (Windows WDDM Sysmem Fallback donde PyTorch/TTS satura la GPU sin lanzar CUDA OOM)
+        # y cede el LLM en caliente solo tras contencion sostenida.
         was_already_yielded = bool(self.gpu_yield is not None and self.gpu_yield.state != "active")
-        exit_code, stdout, stderr = await _exec_once(eff_timeout_s)
+        gpu_yielded = False
+        gpu_yield_note: str | None = None
+        owner_label = summary or command[:60]
+
+        def _on_live_yield(info: dict[str, Any]) -> None:
+            nonlocal gpu_yielded, gpu_yield_note
+            if info.get("yielded"):
+                gpu_yielded = True
+                app_names = info.get("app_names") or "cuda"
+                free_mib = info.get("vram_free_mib", 0)
+                gpu_yield_note = f"auto_yield_vram_contention_live ({app_names}, {free_mib} MiB libres)"
+                _on_cmd_output(
+                    "stderr",
+                    f"\n[Auto-Yield] Contencion de VRAM en vivo ({app_names}, {free_mib} MiB libres): "
+                    "liberando GPU del LLM para evitar thrashing...\n",
+                )
+            elif info.get("error"):
+                gpu_yield_note = f"auto_yield_warning: {info['error']}"
+
+        vram_watch_task: asyncio.Task[Any] | None = None
+        if self.auto_yield_gpu and self.gpu_yield is not None and not was_already_yielded:
+            vram_watch_task = asyncio.create_task(
+                monitor_vram_contention_and_yield(
+                    gpu_yield=self.gpu_yield,
+                    owner=owner_label,
+                    emit_event=self.emit_event,
+                    on_yielded=_on_live_yield,
+                    poll_interval_s=VRAM_CONTENTION_POLL_INTERVAL_S,
+                )
+            )
+        try:
+            exit_code, stdout, stderr = await _exec_once(eff_timeout_s)
+        finally:
+            if vram_watch_task is not None:
+                if not vram_watch_task.done():
+                    vram_watch_task.cancel()
+                await asyncio.gather(vram_watch_task, return_exceptions=True)
+
         cmd_cancelled = exit_code == -2 or bool(self.cancel_event and self.cancel_event.is_set())
 
         # Reintento reactivo ante CUDA OOM real + Restauracion Perezosa (Lazy Restore):
         # solo si el comando fallo por falta de VRAM mientras el LLM ocupaba la GPU,
         # se descarga el LLM y se reintenta una vez. El LLM permanece cedido hasta que
         # _inference_turn necesite inferencia (evita recargar entre multiples comandos seguidos).
-        gpu_yielded = False
-        gpu_yield_note: str | None = None
         if (
             self.auto_yield_gpu
             and self.gpu_yield is not None
             and not was_already_yielded
+            and not gpu_yielded
             and not cmd_cancelled
             and exit_code != 0
             and detect_cuda_oom_in_output(stdout, stderr)
         ):
-            owner_label = summary or command[:60]
             _on_cmd_output("stderr", "\n[Auto-Yield] CUDA OOM detectado: liberando GPU y reintentando comando...\n")
             yield_res = await self.gpu_yield.yield_gpu(
                 owner=owner_label,
